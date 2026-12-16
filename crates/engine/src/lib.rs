@@ -22,7 +22,7 @@ use taillight_core::{
 };
 use tailscale::{
     AuthState, Config, Device, DnsConfig, DnsResolver, DnsResolverAddr, NodeInfo, PacketSender,
-    PacketTunnel, RoutePrefs, StableNodeId,
+    PacketTunnel, PeerPath, RoutePrefs, StableNodeId,
 };
 use tokio::{
     runtime::Runtime,
@@ -425,7 +425,17 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
             .map_err(|e| e.to_string())??;
         lock(&shared.applied).tunnel = Some(plan.tunnel);
     }
-    let me = peer(&me);
+    let me = this_mac(peer(&me));
+    let paths = shared.device.peer_paths().await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "the paths to the peers are unknown");
+        Vec::new()
+    });
+    let paths: Vec<(String, PeerPath)> = paths
+        .into_iter()
+        .map(|(key, path)| (key.to_string(), path))
+        .collect();
+    let mut peers = peers;
+    add_paths(&mut peers, &paths);
     let mut records = Records::new(&tailnet_dns.magic_domains());
     if tailnet_dns.magic_dns {
         for device in std::iter::once(&me.device).chain(peers.iter().map(|p| &p.device)) {
@@ -525,6 +535,29 @@ fn tailnet_dns(shared: &Shared, config: Option<DnsConfig>) -> TailnetDns {
 }
 
 /// A node of the netmap, as the engine plans with it.
+/// This Mac as the status shows it: control's view of the node says neither that it is online nor what it runs.
+fn this_mac(mut me: Peer) -> Peer {
+    me.device.online = true;
+    me.device.os = "macOS".into();
+    // As the fork announces it (`Config::format_client_name`).
+    me.device.app = format!("tailscale-rs ({CLIENT_NAME})");
+    me
+}
+
+/// Fills in how each peer is reached; `paths` are by node key, as [`ipc::Device::key`].
+fn add_paths(peers: &mut [Peer], paths: &[(String, PeerPath)]) {
+    for peer in peers {
+        let path = paths.iter().find(|(key, _)| *key == peer.device.key);
+        let (cur_addr, relay) = match path.map(|(_, path)| path) {
+            Some(PeerPath::Direct(address)) => (address.to_string(), String::new()),
+            Some(PeerPath::Relay(region)) => (String::new(), region.clone()),
+            None => (String::new(), String::new()),
+        };
+        peer.device.cur_addr = cur_addr;
+        peer.device.relay = relay;
+    }
+}
+
 fn peer(node: &NodeInfo) -> Peer {
     let dns_name = match &node.tailnet {
         Some(tailnet) => format!("{}.{tailnet}", node.hostname),
@@ -545,6 +578,8 @@ fn peer(node: &NodeInfo) -> Peer {
             os: node.os.clone(),
             app: node.app.clone(),
             user_id: node.user_id,
+            cur_addr: String::new(),
+            relay: String::new(),
         },
         subnet_routes,
     }
@@ -585,6 +620,44 @@ mod tests {
             });
             assert_eq!(login_answer(&runtime, &phase, LOGIN_WAIT), Response::Ok);
         });
+    }
+
+    #[test]
+    fn peers_say_how_they_are_reached() {
+        let mut peers = vec![
+            plan::tests::peer("nas", 2, false, &[]),
+            plan::tests::peer("phone", 3, false, &[]),
+            plan::tests::peer("idle", 4, false, &[]),
+        ];
+        for (peer, key) in peers
+            .iter_mut()
+            .zip(["nodekey:a", "nodekey:b", "nodekey:c"])
+        {
+            peer.device.key = key.into();
+        }
+        let paths = [
+            (
+                "nodekey:a".to_string(),
+                PeerPath::Direct("192.0.2.1:41641".parse().unwrap()),
+            ),
+            ("nodekey:b".to_string(), PeerPath::Relay("nyc".into())),
+        ];
+        add_paths(&mut peers, &paths);
+        let ways: Vec<(&str, &str)> = peers
+            .iter()
+            .map(|p| (p.device.cur_addr.as_str(), p.device.relay.as_str()))
+            .collect();
+        assert_eq!(ways, [("192.0.2.1:41641", ""), ("", "nyc"), ("", "")]);
+    }
+
+    #[test]
+    fn this_mac_is_online_and_says_what_it_runs() {
+        let mut me = plan::tests::peer("mac", 1, false, &[]);
+        me.device.online = false;
+        let me = this_mac(me);
+        assert!(me.device.online);
+        assert_eq!(me.device.os, "macOS");
+        assert_eq!(me.device.app, "tailscale-rs (Taillight)");
     }
 
     #[test]

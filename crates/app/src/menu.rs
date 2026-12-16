@@ -217,6 +217,8 @@ mod tests {
             os: String::new(),
             app: String::new(),
             user_id: 0,
+            cur_addr: String::new(),
+            relay: String::new(),
         }
     }
 

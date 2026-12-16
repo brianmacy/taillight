@@ -136,6 +136,10 @@ pub struct Device {
     pub app: String,
     /// The user who owns it.
     pub user_id: i64,
+    /// The address it is reached at directly (`ip:port`), as Go's `CurAddr`; empty if not.
+    pub cur_addr: String,
+    /// The DERP region it is reached through, as Go's `Relay`; empty when direct or idle.
+    pub relay: String,
 }
 
 /// A message as sent: the version, then the body.
@@ -210,6 +214,8 @@ mod tests {
             os: String::new(),
             app: String::new(),
             user_id: 0,
+            cur_addr: String::new(),
+            relay: String::new(),
         }
     }
 

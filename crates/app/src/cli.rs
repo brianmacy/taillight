@@ -147,6 +147,12 @@ pub fn format_status(status: &Status) -> String {
         } else {
             notes.push(if device.online { "online" } else { "offline" }.to_string());
         }
+        // As Go's `tailscale status` shows the way to a peer with recent traffic.
+        if !device.cur_addr.is_empty() {
+            notes.push(format!("direct {}", device.cur_addr));
+        } else if !device.relay.is_empty() {
+            notes.push(format!("relay \"{}\"", device.relay));
+        }
         if device.exit_node_option {
             notes.push("offers exit node".into());
         }
@@ -264,6 +270,8 @@ mod tests {
             os: String::new(),
             app: String::new(),
             user_id: 0,
+            cur_addr: String::new(),
+            relay: String::new(),
         }
     }
 
@@ -273,8 +281,15 @@ mod tests {
             state: State::Running,
             this_device: Some(device("macbook", 1, true, false, &[])),
             peers: vec![
-                device("mini", 2, true, true, &["192.168.50.0/24"]),
+                Device {
+                    cur_addr: "192.0.2.1:41641".into(),
+                    ..device("mini", 2, true, true, &["192.168.50.0/24"])
+                },
                 device("phone", 3, false, false, &[]),
+                Device {
+                    relay: "nyc".into(),
+                    ..device("nas", 4, true, false, &[])
+                },
             ],
             exit_node: Some("mini".into()),
             ..Status::default()
@@ -283,8 +298,9 @@ mod tests {
             format_status(&status),
             "Connected, exit node mini\n\
              100.64.0.1       macbook  this Mac\n\
-             100.64.0.2       mini     online, offers exit node, routes 192.168.50.0/24\n\
-             100.64.0.3       phone    offline\n"
+             100.64.0.2       mini     online, direct 192.0.2.1:41641, offers exit node, routes 192.168.50.0/24\n\
+             100.64.0.3       phone    offline\n\
+             100.64.0.4       nas      online, relay \"nyc\"\n"
         );
     }
 

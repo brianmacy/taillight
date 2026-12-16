@@ -104,12 +104,12 @@ pub fn status(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use taillight_core::routes::Routes;
 
     use super::*;
 
-    fn peer(name: &str, last: u8, exit: bool, routes: &[&str]) -> Peer {
+    pub(crate) fn peer(name: &str, last: u8, exit: bool, routes: &[&str]) -> Peer {
         Peer {
             device: Device {
                 id: format!("id-{name}"),
@@ -124,6 +124,8 @@ mod tests {
                 os: String::new(),
                 app: String::new(),
                 user_id: 0,
+                cur_addr: String::new(),
+                relay: String::new(),
             },
             subnet_routes: routes.iter().map(|r| r.parse().unwrap()).collect(),
         }
