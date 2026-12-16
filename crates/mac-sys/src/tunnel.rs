@@ -153,12 +153,7 @@ impl Provider {
     fn settings_yaml(&self) -> Option<String> {
         // SAFETY: the provider's configuration is set before macOS starts the tunnel.
         let protocol = unsafe { self.protocolConfiguration() };
-        let protocol = protocol.downcast::<NETunnelProviderProtocol>().ok()?;
-        // SAFETY: a getter on the configuration macOS gave the provider.
-        let config: Retained<NSDictionary<NSString, AnyObject>> =
-            unsafe { protocol.providerConfiguration() }?;
-        let value = config.objectForKey(&NSString::from_str(SETTINGS_KEY))?;
-        Some(value.downcast::<NSString>().ok()?.to_string())
+        crate::vpn::settings_yaml(&*protocol.downcast::<NETunnelProviderProtocol>().ok()?)
     }
 }
 

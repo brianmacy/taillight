@@ -313,7 +313,8 @@ out loopback, point-to-point links and IPv6 link-local; if it fails, `local` kee
 
 `system_extension::activate() -> Result<Activation, String>` (`Activated`, `NeedsApproval`, `NeedsReboot`);
 `vpn::Manager::load_or_create()`, `save_settings(yaml)`, `start()`, `stop()`, `status()`, `send(&[u8]) -> Result<Vec<u8>, String>`.
-**Test:** compiles; the configuration dictionary round-trips the settings text. The real test is task 3.5.
+**Test:** compiles; the configuration dictionary round-trips the settings text. The real test is task 3.5. `off_main::run`
+runs a command's work off the main thread, because macOS answers `saveToPreferences` there. **Done:** 9 mac-sys tests pass.
 
 ### Task 3.4: CLI and a first menu
 

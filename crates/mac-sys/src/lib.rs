@@ -2,4 +2,7 @@
 
 pub mod interfaces;
 mod network_settings;
+pub mod off_main;
+pub mod system_extension;
 pub mod tunnel;
+pub mod vpn;
