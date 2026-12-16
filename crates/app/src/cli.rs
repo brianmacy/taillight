@@ -13,7 +13,9 @@ usage: taillight <command>
   down               disconnect
   status [--json]    this Mac, the other devices and the exit node
   login              sign in: opens the sign-in page in the browser
-  exit-node NAME     send everything through NAME (name, MagicDNS name or address)
+  exit-node NAME...  send everything through the first healthy one of NAME... (names, MagicDNS names,
+                     addresses, or auto for any other); see docs/adr/0007-exit-node-failover.md
+  exit-node auto     any healthy exit node
   exit-node off      stop using an exit node
   exit-node list     the devices that offer themselves as exit nodes
   bypass list        what goes directly while an exit node is on
@@ -41,7 +43,7 @@ pub enum Command {
     /// Sign in.
     Login,
     /// Choose the exit node, or none.
-    ExitNode(Option<String>),
+    ExitNode(Vec<String>),
     /// List the exit nodes.
     ExitNodeList,
     /// Show or change the bypass list.
@@ -85,10 +87,14 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         ["status"] => Ok(Command::Status { json: false }),
         ["status", "--json"] => Ok(Command::Status { json: true }),
         ["login"] => Ok(Command::Login),
-        ["exit-node", "off"] => Ok(Command::ExitNode(None)),
+        ["exit-node", "off"] => Ok(Command::ExitNode(Vec::new())),
         ["exit-node", "list"] => Ok(Command::ExitNodeList),
-        ["exit-node", name] if !name.trim().is_empty() => {
-            Ok(Command::ExitNode(Some(name.trim().to_string())))
+        ["exit-node", names @ ..]
+            if !names.is_empty() && names.iter().all(|n| !n.trim().is_empty()) =>
+        {
+            Ok(Command::ExitNode(
+                names.iter().map(|n| n.trim().to_string()).collect(),
+            ))
         }
         ["bypass", "list"] => Ok(Command::Bypass(BypassCommand::List)),
         ["bypass", "add", entry] => Ok(Command::Bypass(BypassCommand::Add(entry.to_string()))),
@@ -182,7 +188,7 @@ pub fn format_exit_nodes(status: &Status) -> String {
     let width = offering.iter().map(|d| d.name.len()).max().unwrap_or(0);
     let mut out = String::new();
     for device in offering {
-        let mark = if status.exit_node.as_deref() == Some(device.name.as_str()) {
+        let mark = if status.exit_node_id.as_deref() == Some(device.id.as_str()) {
             "*"
         } else {
             " "
@@ -217,12 +223,17 @@ mod tests {
             ("status", Command::Status { json: false }),
             ("status --json", Command::Status { json: true }),
             ("login", Command::Login),
-            ("exit-node mini", Command::ExitNode(Some("mini".into()))),
+            ("exit-node mini", Command::ExitNode(vec!["mini".into()])),
             (
                 "exit-node 100.64.0.2",
-                Command::ExitNode(Some("100.64.0.2".into())),
+                Command::ExitNode(vec!["100.64.0.2".into()]),
             ),
-            ("exit-node off", Command::ExitNode(None)),
+            (
+                "exit-node nas mini auto",
+                Command::ExitNode(vec!["nas".into(), "mini".into(), "auto".into()]),
+            ),
+            ("exit-node auto", Command::ExitNode(vec!["auto".into()])),
+            ("exit-node off", Command::ExitNode(vec![])),
             ("exit-node list", Command::ExitNodeList),
             ("bypass list", Command::Bypass(BypassCommand::List)),
             (
@@ -246,17 +257,11 @@ mod tests {
 
     #[test]
     fn wrong_command_lines_get_the_usage() {
-        for line in [
-            "",
-            "help",
-            "status --yaml",
-            "exit-node",
-            "up now",
-            "exit-node a b",
-        ] {
+        for line in ["", "help", "status --yaml", "exit-node", "up now"] {
             assert_eq!(parse(&args(line)), Err(USAGE.to_string()), "{line:?}");
         }
         assert!(parse(&["exit-node".into(), "  ".into()]).is_err());
+        assert!(parse(&["exit-node".into(), "a".into(), " ".into()]).is_err());
     }
 
     fn device(name: &str, last: u8, online: bool, exit: bool, routes: &[&str]) -> Device {
@@ -323,7 +328,8 @@ mod tests {
                 device("phone", 3, true, false, &[]),
                 device("pi", 4, false, true, &[]),
             ],
-            exit_node: Some("mini".into()),
+            exit_node: Some("mini (first choice)".into()),
+            exit_node_id: Some("id-mini".into()),
             ..Status::default()
         };
         assert_eq!(

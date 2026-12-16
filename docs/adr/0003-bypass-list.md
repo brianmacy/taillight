@@ -9,7 +9,8 @@ holds IPv4 and IPv6 CIDRs and the word `local`. It is stored in `settings.yaml` 
 
 ```yaml
 # ~/Library/Application Support/Taillight/settings.yaml
-exit_node: ""            # a device's name or tailnet address; empty for none
+exit_nodes: []           # names or tailnet addresses, tried in order; auto for any other; ADR 0007
+when_no_exit_node: block # block or direct, while none of them is healthy
 accept_routes: true      # use other devices' subnet routes
 accept_dns: true         # use the tailnet's DNS settings and MagicDNS
 bypass:                  # goes directly while an exit node is on

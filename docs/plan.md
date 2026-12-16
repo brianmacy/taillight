@@ -48,7 +48,7 @@ Each phase ends with a test that shows it works. Points marked **owner** need th
 | 1 | Fork: `packet-overlay`, `route-policy`, `status-api` | fork tests: a packet put into the overlay comes out of WireGuard to the right peer; route choice per exit node | |
 | 2 | `mac-sys`, `tunnel`, `app` skeleton; packaging with entitlements; IPC messages | ad-hoc signed bundle passes `codesign --verify --deep --strict`, `plutil -lint`; IPC round trip in a unit test | |
 | 3 | First light on the MacBook: sign in, reach a peer, on/off from menu and CLI | owner: Apple steps of ADR 0001, install, approvals, sign in; then `taillight status` shows peers and `ping` of a peer's tailnet address works | **owner** |
-| 4 | Exit nodes and the bypass list in tunnel, menu and CLI | the exit node and bypass rows of ADR 0005's soak table | |
+| 4 | Exit nodes and the bypass list in tunnel, menu and CLI; exit node `auto` and fail-over (ADR 0007) | the exit node and bypass rows of ADR 0005's soak table | |
 | 5 | Fork `dns-config`, `exit-node-dns`; MagicDNS and split DNS in the engine | resolver tests on real sockets; names resolve on the MacBook | |
 | 6 | Menu complete, start at login, connect at boot, sleep/wake, network changes; `status --json` and `whois --json` for Porthole; the traffic window | Porthole's viewer finds the mini through Taillight; restart test | |
 | 7 | Fork `login-states`, `retry-after`: sign out, approval, key expiry | fork tests on the register state machine; sign out and in on the MacBook | |
@@ -282,7 +282,7 @@ The code is written while the owner does the Apple steps; only task 3.5 waits fo
 | `crates/mac-sys/src/vpn.rs` | app side: `NETunnelProviderManager` load or create, save, start, stop, `sendProviderMessage` |
 | `crates/mac-sys/src/system_extension.rs` | `OSSystemExtensionRequest` activation, waiting for the user's approval |
 | `crates/tunnel/src/main.rs` | `TunnelHandler` over `Engine`; `Os` over `mac_sys::tunnel::Tunnel` |
-| `crates/app/src/cli.rs`, `run.rs` | `taillight install | up | down | status [--json] | login | exit-node NAME|off | version` |
+| `crates/app/src/cli.rs`, `run.rs` | `taillight install | up | down | status [--json] | login | exit-node NAME...|auto|off | version` |
 | `crates/app/src/menu.rs`, `crates/mac-sys/src/menu_bar.rs` | the menu bar item: state lines, Install / Connect / Disconnect / Sign In, Quit |
 
 ### Task 3.1: engine
@@ -349,6 +349,19 @@ An *Exit Node* submenu: *None*, then each peer that offers itself, offline ones 
 menu's actions carry data (`ExitNode(Option<String>)`), so the menu bar keeps each build's actions in a list and a click finds its
 action by the item's tag. *Settings → Bypass* (ADR 0003) comes with the settings window in phase 6.
 **Tests:** the submenu for a status with two exit nodes, one in use and one offline. **Done:** 13 app tests pass.
+
+### Task 4.3: exit node `auto` and fail-over (ADR 0007)
+
+Settings `exit_nodes` (ordered, with `auto`; the old `exit_node` is read as a list of one) and `when_no_exit_node: block|direct`.
+`engine/src/failover.rs` chooses, from the peers, the probe results and the time, which node is used and why; `refresh` applies
+its choice, and `watch_exit_node` probes the node in use through it (a DNS query for the root to the exit node resolvers, every
+2 s while this Mac sends and 10 s when idle; failed after 2 rounds without an answer). Status carries the label, the id in use and
+the list; the CLI takes `exit-node NAME... | auto | off`, the menu shows *In use: …*, *None*, *Auto* and the nodes.
+**Tests:** settings (list, old key, refused entries); fail-over table: order, fail-over in place, fail-back after 60 s, backoff
+30 s doubling to 5 min, a stale netmap, a lost path, none healthy with `block` and `direct`, `auto` without flapping; the probe
+through the tunnel (answered, unanswered, bypassed resolver); CLI and menu.
+**Done (build 49):** 30 engine and 52 core tests pass. **Still to do:** the live tests of ADR 0007 with two exit nodes; the
+fork's signals (handshake, path lost, disco ping) and `auto`'s latency rule, see ADR 0007's *As built*.
 
 ## Phase 5: DNS
 

@@ -24,6 +24,7 @@ MacBook has switched, before the mini does. **No** rows are left out; each says 
 | **Subnet routes:** use them, switch | must | always used, no switch; `primary_routes` is parsed (`ts_control_serde/src/node.rs:145`) but not used | fork `route-policy`: switch, and Go's rule of primary routes | 4 |
 | **MagicDNS:** device names, search domain | must | DNS config is parsed and dropped (`StateUpdate` has no DNS); README lists it as unsupported | fork `dns-config` carries it; engine answers at 100.100.100.100 | 5 |
 | Split DNS (routes per domain), extra records | must | same | same | 5 |
+| Exit node `auto` and fail-over: an ordered list, health checked through the node, fail-over in place and back, `block` or `direct` when none is healthy | must | Go has `auto:any` only, from the netmap and DERP regions, with no check that the node forwards | ADR 0007, engine | 4 |
 | DNS through the exit node | must | none | for now plain DNS through the exit node to `exit_node_resolvers` (phase 5, task 5.4); later fork `exit-node-dns`: the exit node's peer API, as Go | 5 |
 | **CLI:** `status`, `status --json`, `whois --json`, `up`, `down`, `login`, `logout`, `ip`, `set --exit-node --accept-routes --accept-dns`, `exit-node list`, `version` | must | none | app in CLI mode. `status --json` and `whois --json` in Go's shape, because Porthole's viewer reads them | 3, 4, 6 |
 | `ping`, `netcheck` | should | path info is coming with `path-changes` (gap-design) | fork `status-api` | 6 |

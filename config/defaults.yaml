@@ -1,5 +1,6 @@
 # The settings of a new install. See docs/adr/0003-bypass-list.md.
-exit_node: ""            # a device's name or tailnet address; empty for none
+exit_nodes: []           # names or tailnet addresses, tried in order; auto for any other healthy one; empty for none
+when_no_exit_node: block # block or direct, while exit nodes are wanted and none is healthy (ADR 0007)
 accept_routes: true      # use other devices' subnet routes
 accept_dns: true         # use the tailnet's DNS settings and MagicDNS
 bypass:                  # goes directly while an exit node is on

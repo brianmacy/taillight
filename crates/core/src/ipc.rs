@@ -101,8 +101,15 @@ pub struct Status {
     pub this_device: Option<Device>,
     /// The other devices, sorted by name.
     pub peers: Vec<Device>,
-    /// The exit node in use: a peer's name, if any.
+    /// The exit node in use and why, such as `mini (nas failed: no reply through it)`, or that none is
+    /// healthy; `None` when no exit node is wanted.
     pub exit_node: Option<String>,
+    /// The stable id of the exit node in use, if any.
+    #[serde(default)]
+    pub exit_node_id: Option<String>,
+    /// The exit nodes wanted, as in the settings: names, addresses and `auto`.
+    #[serde(default)]
+    pub exit_nodes: Vec<String>,
     /// The users who own this device and the peers.
     pub users: Vec<User>,
     /// The tailnet's MagicDNS domain, such as `example.ts.net`; empty if unknown.
@@ -265,7 +272,9 @@ mod tests {
                 state: State::Running,
                 this_device: Some(device("this")),
                 peers: vec![device("mini")],
-                exit_node: None,
+                exit_node: Some("mini (first choice)".into()),
+                exit_node_id: Some("id-mini".into()),
+                exit_nodes: vec!["mini".into(), "auto".into()],
                 users: vec![User {
                     id: 7,
                     login_name: "someone@example.com".into(),

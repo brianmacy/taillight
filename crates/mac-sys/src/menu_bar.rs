@@ -63,8 +63,8 @@ pub enum MenuAction {
     Disconnect,
     /// Sign in in the browser.
     SignIn,
-    /// Use this exit node, by name, or none.
-    ExitNode(Option<String>),
+    /// Want these exit nodes, in order: names and `auto`; empty for none.
+    ExitNode(Vec<String>),
 }
 
 /// The app's side of the menu. Both are called on threads other than the main thread.

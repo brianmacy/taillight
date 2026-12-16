@@ -19,6 +19,8 @@ pub struct Direction {
     longest_us: AtomicU64,
     /// Batches that were refused, with their packets.
     refused: AtomicU64,
+    /// Packets since the engine started, never taken.
+    total: AtomicU64,
 }
 
 /// What a [`Direction`] counted, as taken.
@@ -39,6 +41,7 @@ impl Direction {
         let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
         self.batches.fetch_add(1, Relaxed);
         self.packets.fetch_add(packets as u64, Relaxed);
+        self.total.fetch_add(packets as u64, Relaxed);
         self.bytes.fetch_add(bytes as u64, Relaxed);
         self.largest.fetch_max(packets as u64, Relaxed);
         self.busy_us.fetch_add(us, Relaxed);
@@ -46,6 +49,11 @@ impl Direction {
         if refused {
             self.refused.fetch_add(packets as u64, Relaxed);
         }
+    }
+
+    /// The packets since the engine started.
+    pub fn total(&self) -> u64 {
+        self.total.load(Relaxed)
     }
 
     /// The counts since the last time, which start again from zero.

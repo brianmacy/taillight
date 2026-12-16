@@ -24,6 +24,8 @@ Nothing has run on a tailnet yet: first light needs a notarized build, see [ADR 
 | [0003](docs/adr/0003-bypass-list.md) | The bypass list |
 | [0004](docs/adr/0004-fixes-and-security.md) | The fixes and security improvements |
 | [0005](docs/adr/0005-rollout.md) | The MacBook first, the mini last |
+| [0006](docs/adr/0006-speed.md) | Speed against the official app |
+| [0007](docs/adr/0007-exit-node-failover.md) | Exit nodes in order of preference, `auto`, and fail-over |
 
 ## Building
 
@@ -53,7 +55,9 @@ up                 connect
 down               disconnect
 status [--json]    this Mac, the other devices and the exit node
 login              sign in: opens the sign-in page in the browser
-exit-node NAME     send everything through NAME (name, MagicDNS name or address)
+exit-node NAME...  send everything through the first healthy one of NAME... (names, MagicDNS
+                   names, addresses, or auto for any other); fails over and back by itself
+exit-node auto     any healthy exit node
 exit-node off      stop using an exit node
 exit-node list     the devices that offer themselves as exit nodes
 bypass list        what goes directly while an exit node is on

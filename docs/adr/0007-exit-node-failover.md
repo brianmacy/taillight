@@ -1,6 +1,6 @@
 # ADR 0007: Exit node "auto" with fail-over
 
-- **Status:** decided 2026-12-16; to build in phase 4 (task 4.3).
+- **Status:** decided 2026-12-16; built in phase 4 (task 4.3), build 49; live tests to do.
 - **Why:** with Tailscale's own app, rolling outages of an exit node end in broken connections and a tunnel that has to be
   restarted. The exit node must be chosen and changed without the user, and a failed one noticed within seconds.
 
@@ -63,6 +63,18 @@ Go's `--exit-node=auto:any` takes the node that control's suggestion or the near
 in `ipn/ipnlocal/local.go`), picking among the peers that the netmap says are reachable. It looks again when the netmap or the
 network changes. It does not measure whether the node forwards traffic, so a node that is online in the netmap but not forwarding
 stays in use. It has no preference list and no direct fallback. Its blackhole without a node is the same as our `block`.
+
+## As built (build 49)
+
+- Settings, choice, fail-over in place, fail-back, backoff, `block` and `direct`, and the status labels are as above. Labels read
+  "mini (nas failed: no reply through it)" and "none healthy, blocking: gone not found".
+- Health: the probe *through* the node is a DNS query for the root's name servers to the `exit_node_resolvers`, sent into the
+  tunnel from our tailnet address, every 2 s while this Mac sends and every 10 s when idle; two rounds in a row without an answer
+  fail the node, so a failure under traffic is noticed in 4 to 7 s. A resolver on the bypass list is not asked; with none left the
+  node is not judged.
+- Not yet: the fork's own signals (handshake not completed, nothing received while sending, path lost, disco ping). The engine has
+  `Failover::fail` for them; the fork does not report them yet. Within `auto`, the order is direct paths first, then by name, and
+  the node in use is kept until it fails: no switch for latency alone.
 
 ## Tests
 

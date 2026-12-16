@@ -176,6 +176,26 @@ impl Dns {
         udp::build(server, client, &reply)
     }
 
+    /// Asks `resolver`, through the tunnel, for the root's name servers: the probe through the exit node
+    /// (ADR 0007). Returns `None` if the probe can't be sent through the tunnel, such as when the
+    /// resolver is on the bypass list, so it says nothing about the exit node.
+    pub async fn probe(
+        &self,
+        send: &(dyn Fn(Vec<u8>) -> Result<(), String> + Sync),
+        resolver: SocketAddr,
+        wait: Duration,
+    ) -> Option<bool> {
+        let view = lock(&self.view).clone();
+        if view.addresses.is_none() || !view.routes.carries(resolver.ip()) {
+            return None;
+        }
+        let query = root_query(self.next_port.load(Ordering::Relaxed));
+        let asked = self
+            .ask_through_tunnel(&view, resolver, &query, send, wait)
+            .await;
+        Some(matches!(asked, Ok(reply) if answers(&reply, &query)))
+    }
+
     /// Asks each resolver in turn until one answers.
     async fn forward(
         &self,
@@ -245,6 +265,15 @@ impl Dns {
         drop(claim);
         Ok(reply)
     }
+}
+
+/// A query for the root's name servers, with this id: a header asking for recursion with one question,
+/// the root name, type NS, class IN.
+fn root_query(id: u16) -> Vec<u8> {
+    let mut query = id.to_be_bytes().to_vec();
+    query.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+    query.extend_from_slice(&[0, 0, 2, 0, 1]);
+    query
 }
 
 /// Asks a resolver from an ordinary socket, which macOS keeps out of the tunnel.
@@ -413,6 +442,58 @@ mod tests {
 
     /// A resolver the tunnel carries is asked with a packet from this device's tailnet address,
     /// and its answer is taken out of what the tunnel gives back.
+    #[tokio::test]
+    async fn the_probe_goes_through_the_exit_node() {
+        let resolver = addr("9.9.9.9:53");
+        let through_exit = Routes {
+            included: vec!["0.0.0.0/0".parse().unwrap()],
+            excluded: vec![],
+        };
+        let dns = Arc::new(Dns::default());
+        dns.set_view(view(magic(), through_exit));
+        let (into_tunnel, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let send = move |packet: Vec<u8>| into_tunnel.send(packet).map_err(|e| e.to_string());
+        let wait = Duration::from_millis(500);
+
+        let probing = {
+            let (dns, send) = (dns.clone(), send.clone());
+            tokio::spawn(async move { dns.probe(&send, resolver, wait).await })
+        };
+        let packet = sent.recv().await.unwrap();
+        let out = udp::parse(&packet).unwrap();
+        assert_eq!(out.dst, resolver);
+        let mut reply = out.payload.to_vec();
+        reply[2] |= 0x80;
+        assert!(dns.take_reply(&udp::build(resolver, out.src, &reply).unwrap()));
+        assert_eq!(probing.await.unwrap(), Some(true));
+
+        // No answer is a failed probe, and the port is free again.
+        assert_eq!(dns.probe(&send, resolver, wait).await, Some(false));
+        assert!(lock(&dns.waiting).is_empty());
+
+        // A resolver on the bypass list is not reached through the exit node: no verdict.
+        let bypassed = Routes {
+            included: vec!["0.0.0.0/0".parse().unwrap()],
+            excluded: vec!["9.9.9.0/24".parse().unwrap()],
+        };
+        dns.set_view(view(magic(), bypassed));
+        assert_eq!(dns.probe(&send, resolver, wait).await, None);
+    }
+
+    #[test]
+    fn the_probe_asks_for_the_roots_name_servers() {
+        let query = root_query(0x1234);
+        let packet = Packet::parse(&query).unwrap();
+        assert_eq!(packet.id(), 0x1234);
+        assert!(packet.has_flags(PacketFlag::RECURSION_DESIRED));
+        let [question] = &packet.questions[..] else {
+            panic!("one question")
+        };
+        assert_eq!(question.qname.to_string(), "");
+        assert_eq!(question.qtype, QTYPE::TYPE(TYPE::NS));
+        assert_eq!(question.qclass, QCLASS::CLASS(CLASS::IN));
+    }
+
     #[tokio::test]
     async fn forwards_through_the_tunnel() {
         let resolver = addr("100.64.0.53:53");

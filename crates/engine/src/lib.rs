@@ -2,6 +2,7 @@
 //! settings current, carries packets between macOS and the tailnet, and answers the app's messages.
 
 pub mod dns;
+mod failover;
 pub mod plan;
 mod traffic;
 
@@ -48,6 +49,11 @@ const SIGN_IN_RETRY: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often the traffic's counts are logged, while there is traffic: often enough to see a stall in a short download.
 const TRAFFIC_LOG: Duration = Duration::from_secs(1);
+/// How often the exit node in use is probed while this Mac sends, and while it is idle: ADR 0007.
+const PROBE_BUSY: Duration = Duration::from_secs(2);
+const PROBE_IDLE: Duration = Duration::from_secs(10);
+/// How long a probe waits for its answer.
+const PROBE_WAIT: Duration = Duration::from_millis(1500);
 
 /// What the engine needs from macOS.
 pub trait Os: Send + Sync + 'static {
@@ -92,6 +98,8 @@ struct Shared {
     refresh: Notify,
     dns: dns::Dns,
     traffic: traffic::Traffic,
+    /// Which exit node is used: ADR 0007.
+    failover: Mutex<failover::Failover>,
 }
 
 impl Shared {
@@ -167,6 +175,7 @@ impl Engine {
             refresh: Notify::new(),
             dns: dns::Dns::default(),
             traffic: traffic::Traffic::default(),
+            failover: Mutex::new(failover::Failover::default()),
         });
         runtime.spawn(bring_up(shared.clone()));
         Ok(Engine { runtime, shared })
@@ -354,6 +363,7 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
     refresh(shared).await?;
     shared.phase.send_replace(Phase::Running);
     tokio::spawn(keep_current(shared.clone()));
+    tokio::spawn(watch_exit_node(shared.clone()));
     Ok(())
 }
 
@@ -440,6 +450,46 @@ async fn keep_current(shared: Arc<Shared>) {
     }
 }
 
+/// Probes the exit node in use through it, and makes the choice again when it fails: ADR 0007. A
+/// round answers if any of the exit node resolvers does; resolvers on the bypass list are not asked,
+/// and with none left the node is not judged.
+async fn watch_exit_node(shared: Arc<Shared>) {
+    let mut seen = shared.traffic.from_mac.total();
+    loop {
+        let total = shared.traffic.from_mac.total();
+        let busy = total != seen;
+        seen = total;
+        tokio::time::sleep(if busy { PROBE_BUSY } else { PROBE_IDLE }).await;
+        let Some(node) = lock(&shared.failover).current().map(str::to_owned) else {
+            continue;
+        };
+        let resolvers = lock(&shared.settings).exit_node_resolvers.clone();
+        let send = |packet| shared.send_or_drop(vec![packet]);
+        let mut answered = None;
+        for ip in resolvers {
+            match shared
+                .dns
+                .probe(&send, SocketAddr::new(ip, PORT), PROBE_WAIT)
+                .await
+            {
+                Some(true) => {
+                    answered = Some(true);
+                    break;
+                }
+                Some(false) => answered = Some(false),
+                None => {}
+            }
+        }
+        let Some(answered) = answered else {
+            continue;
+        };
+        let now = tokio::time::Instant::now();
+        if lock(&shared.failover).probed(&node, answered, now) {
+            shared.refresh.notify_one();
+        }
+    }
+}
+
 /// Reads the peers again, applies what changed, and updates the status.
 async fn refresh(shared: &Shared) -> Result<(), String> {
     let text = |e: tailscale::Error| e.to_string();
@@ -463,7 +513,15 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         me.tailnet_address.ipv6.addr(),
     );
     let tailnet_dns = tailnet_dns(shared, shared.device.dns_config().await.map_err(text)?);
-    let plan = plan::plan(&settings, addresses, &peers, &local_networks, &tailnet_dns);
+    let choice = lock(&shared.failover).choose(&settings, &peers, tokio::time::Instant::now());
+    let plan = plan::plan(
+        &settings,
+        &choice,
+        addresses,
+        &peers,
+        &local_networks,
+        &tailnet_dns,
+    );
 
     let routes = plan.tunnel.routes.clone();
     let prefs = (plan.exit_node_id.clone(), plan.accept_subnet_routes);
@@ -543,6 +601,8 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         .map(|(_, suffix)| suffix.to_owned());
     *lock(&shared.status) = Status {
         users,
+        exit_node_id: plan.exit_node_id.clone(),
+        exit_nodes: settings.exit_nodes.clone(),
         magic_dns_suffix: magic_dns_suffix.unwrap_or_default(),
         ..plan::status(
             State::Running,

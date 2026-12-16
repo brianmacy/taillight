@@ -2,7 +2,10 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use taillight_core::ipc::{State, Status};
+use taillight_core::{
+    ipc::{State, Status},
+    settings::AUTO,
+};
 use taillight_mac_sys::{
     menu_bar::{MenuAction, MenuEntry, MenuHandler, MenuState},
     vpn::{Manager, VpnStatus},
@@ -63,7 +66,7 @@ impl MenuHandler for AppMenu {
             MenuAction::Disconnect => run::installed().and_then(|m| m.stop()),
             MenuAction::ExitNode(name) => run::load_settings().and_then(|settings| {
                 run::apply(&taillight_core::Settings {
-                    exit_node: name.unwrap_or_default(),
+                    exit_nodes: name,
                     ..settings
                 })
             }),
@@ -105,35 +108,40 @@ fn item(title: &str, action: MenuAction) -> MenuEntry {
     }
 }
 
-/// The Exit Node submenu: None, then each peer that offers itself; a check mark on the one in use.
+/// The Exit Node submenu: the node in use and why, None, Auto, then each peer that offers itself, with
+/// a check mark on the one in use (ADR 0007). Choosing a peer makes it the only one wanted.
 fn exit_node_menu(status: &Status) -> MenuEntry {
-    let current = status.exit_node.as_deref();
-    let mut entries = vec![MenuEntry::Item {
-        title: "None".into(),
-        action: MenuAction::ExitNode(None),
-        checked: current.is_none(),
-        enabled: true,
-    }];
-    let offering: Vec<_> = status.peers.iter().filter(|d| d.exit_node_option).collect();
-    if let Some(current) = current
-        && !offering.iter().any(|d| d.name == current)
-    {
-        // Set but not found: shown, so it is clear why nothing goes out.
+    let mut entries = Vec::new();
+    if let Some(label) = &status.exit_node {
         entries.push(MenuEntry::Item {
-            title: current.into(),
-            action: MenuAction::ExitNode(Some(current.into())),
-            checked: true,
+            title: format!("In use: {label}"),
+            action: MenuAction::ExitNode(status.exit_nodes.clone()),
+            checked: false,
             enabled: false,
         });
+        entries.push(MenuEntry::Separator);
     }
+    entries.push(MenuEntry::Item {
+        title: "None".into(),
+        action: MenuAction::ExitNode(Vec::new()),
+        checked: status.exit_nodes.is_empty(),
+        enabled: true,
+    });
+    entries.push(MenuEntry::Item {
+        title: "Auto".into(),
+        action: MenuAction::ExitNode(vec![AUTO.into()]),
+        checked: status.exit_nodes == [AUTO],
+        enabled: true,
+    });
+    let offering: Vec<_> = status.peers.iter().filter(|d| d.exit_node_option).collect();
     if !offering.is_empty() {
         entries.push(MenuEntry::Separator);
     }
     for device in offering {
         entries.push(MenuEntry::Item {
             title: device.name.clone(),
-            action: MenuAction::ExitNode(Some(device.name.clone())),
-            checked: current == Some(device.name.as_str()),
+            action: MenuAction::ExitNode(vec![device.name.clone()]),
+            checked: status.exit_node_id.as_deref() == Some(device.id.as_str()),
             enabled: device.online,
         });
     }
@@ -288,10 +296,10 @@ mod tests {
         }
     }
 
-    fn check(title: &str, name: Option<&str>, checked: bool, enabled: bool) -> MenuEntry {
+    fn check(title: &str, wanted: &[&str], checked: bool, enabled: bool) -> MenuEntry {
         MenuEntry::Item {
             title: title.into(),
-            action: MenuAction::ExitNode(name.map(Into::into)),
+            action: MenuAction::ExitNode(wanted.iter().map(|s| s.to_string()).collect()),
             checked,
             enabled,
         }
@@ -306,9 +314,10 @@ mod tests {
         ];
         let status = Status {
             state: State::Running,
-            this_device: None,
             peers,
-            exit_node: Some("mini".into()),
+            exit_node: Some("mini (nas failed: no reply through it)".into()),
+            exit_node_id: Some("id-mini".into()),
+            exit_nodes: vec!["nas".into(), "mini".into()],
             ..Status::default()
         };
         let MenuEntry::Submenu { title, entries } = exit_node_menu(&status) else {
@@ -318,21 +327,28 @@ mod tests {
         assert_eq!(
             entries,
             [
-                check("None", None, false, true),
+                check(
+                    "In use: mini (nas failed: no reply through it)",
+                    &["nas", "mini"],
+                    false,
+                    false
+                ),
                 MenuEntry::Separator,
-                check("mini", Some("mini"), true, true),
-                check("pi", Some("pi"), false, false),
+                check("None", &[], false, true),
+                check("Auto", &[AUTO], false, true),
+                MenuEntry::Separator,
+                check("mini", &["mini"], true, true),
+                check("pi", &["pi"], false, false),
             ]
         );
     }
 
     #[test]
-    fn missing_exit_node_is_shown_checked() {
+    fn none_healthy_is_shown_with_auto_checked() {
         let status = Status {
             state: State::Running,
-            this_device: None,
-            peers: vec![],
-            exit_node: Some("gone (not found)".into()),
+            exit_node: Some("none healthy, blocking".into()),
+            exit_nodes: vec![AUTO.into()],
             ..Status::default()
         };
         let MenuEntry::Submenu { entries, .. } = exit_node_menu(&status) else {
@@ -341,8 +357,10 @@ mod tests {
         assert_eq!(
             entries,
             [
-                check("None", None, false, true),
-                check("gone (not found)", Some("gone (not found)"), true, false)
+                check("In use: none healthy, blocking", &[AUTO], false, false),
+                MenuEntry::Separator,
+                check("None", &[], false, true),
+                check("Auto", &[AUTO], true, true),
             ]
         );
     }

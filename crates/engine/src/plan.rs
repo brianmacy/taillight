@@ -2,6 +2,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use crate::failover::Choice;
+
 use ipnet::IpNet;
 use taillight_core::{
     Settings,
@@ -47,19 +49,19 @@ pub fn find_exit_node<'a>(peers: &'a [Peer], wanted: &str) -> Option<&'a Peer> {
 /// Works out the route preferences and the tunnel's settings.
 pub fn plan(
     settings: &Settings,
+    choice: &Choice,
     addresses: (Ipv4Addr, Ipv6Addr),
     peers: &[Peer],
     local_networks: &[IpNet],
     tailnet_dns: &TailnetDns,
 ) -> Plan {
-    let wanted = settings.exit_node.trim();
-    let exit = (!wanted.is_empty()).then(|| find_exit_node(peers, wanted));
     let subnet_routes: Vec<IpNet> = peers
         .iter()
         .flat_map(|p| p.subnet_routes.iter().copied())
         .collect();
-    // Set but not found still sends everything into the tunnel, where nothing answers: no leak.
-    let exit_node = exit.is_some();
+    // Wanted but none healthy, with `block`, still sends everything into the tunnel, where nothing
+    // answers: no leak.
+    let exit_node = choice.default_routes;
     let dns = tailnet_dns.settings(exit_node, &settings.exit_node_resolvers);
     let facts = TunnelFacts {
         addresses,
@@ -70,13 +72,10 @@ pub fn plan(
     };
     let tunnel = tunnel_settings(settings, &facts);
     Plan {
-        exit_node_id: exit.flatten().map(|p| p.device.id.clone()),
+        exit_node_id: choice.node.clone(),
         accept_subnet_routes: settings.accept_routes,
         tunnel,
-        exit_node_label: exit.map(|found| match found {
-            Some(peer) => peer.device.name.clone(),
-            None => format!("{wanted} (not found)"),
-        }),
+        exit_node_label: choice.label.clone(),
     }
 }
 
@@ -108,6 +107,7 @@ pub(crate) mod tests {
     use taillight_core::routes::Routes;
 
     use super::*;
+    use crate::failover::Failover;
 
     pub(crate) fn peer(name: &str, last: u8, exit: bool, routes: &[&str]) -> Peer {
         Peer {
@@ -142,10 +142,33 @@ pub(crate) mod tests {
 
     fn settings(exit_node: &str, accept_routes: bool) -> Settings {
         Settings {
-            exit_node: exit_node.into(),
+            exit_nodes: [exit_node]
+                .into_iter()
+                .filter(|n| !n.is_empty())
+                .map(Into::into)
+                .collect(),
             accept_routes,
             ..Settings::defaults()
         }
+    }
+
+    /// The plan with the exit node that a fresh fail-over state chooses.
+    fn plan(
+        settings: &Settings,
+        addresses: (Ipv4Addr, Ipv6Addr),
+        peers: &[Peer],
+        local_networks: &[IpNet],
+        tailnet_dns: &TailnetDns,
+    ) -> Plan {
+        let choice = Failover::default().choose(settings, peers, tokio::time::Instant::now());
+        super::plan(
+            settings,
+            &choice,
+            addresses,
+            peers,
+            local_networks,
+            tailnet_dns,
+        )
     }
 
     const ME: (Ipv4Addr, Ipv6Addr) = (
@@ -194,7 +217,7 @@ pub(crate) mod tests {
             &TailnetDns::default(),
         );
         assert_eq!(plan.exit_node_id.as_deref(), Some("id-mini"));
-        assert_eq!(plan.exit_node_label.as_deref(), Some("mini"));
+        assert_eq!(plan.exit_node_label.as_deref(), Some("mini (first choice)"));
         assert!(has_default(&plan.tunnel.routes));
         // Apple's network goes direct, per the defaults.
         assert!(
@@ -238,7 +261,10 @@ pub(crate) mod tests {
             &TailnetDns::default(),
         );
         assert_eq!(plan.exit_node_id, None);
-        assert_eq!(plan.exit_node_label.as_deref(), Some("gone (not found)"));
+        assert_eq!(
+            plan.exit_node_label.as_deref(),
+            Some("none healthy, blocking: gone not found")
+        );
         assert!(has_default(&plan.tunnel.routes));
     }
 

@@ -55,13 +55,14 @@ fn execute(command: Command) -> Result<(), String> {
         }
         Command::Status { json } => status(json),
         Command::Login => login(),
-        Command::ExitNode(name) => {
+        Command::ExitNode(names) => {
             let mut settings = load_settings()?;
-            settings.exit_node = name.clone().unwrap_or_default();
+            settings.exit_nodes = names.clone();
             apply(&settings)?;
-            match name {
-                Some(name) => println!("Exit node: {name}"),
-                None => println!("No exit node"),
+            if names.is_empty() {
+                println!("No exit node");
+            } else {
+                println!("Exit nodes, in order: {}", names.join(", "));
             }
             Ok(())
         }
