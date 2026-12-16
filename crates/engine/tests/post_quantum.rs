@@ -35,10 +35,15 @@ const FROM: Source = Source::Udp(std::net::SocketAddr::new(
 /// Checked when the tests are built: without the feature, they don't build.
 #[test]
 fn the_classical_handshake_is_not_built_in() {
-    const { assert!(tailscale::POST_QUANTUM_ONLY, "built with the classical handshake") };
+    const {
+        assert!(
+            tailscale::POST_QUANTUM_ONLY,
+            "built with the classical handshake"
+        )
+    };
 }
 
-/// A classical handshake initiation, made by the fork built without `post-quantum-only` (`Endpoint::send` from key 0x11 to
+/// A classical handshake initiation, made by the fork built with the classical handshake (`Endpoint::send` from key 0x11 to
 /// key 0x22, to a peer with `hybrid = false`), gets no answer.
 #[test]
 fn a_classical_initiation_is_refused() {

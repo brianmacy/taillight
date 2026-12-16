@@ -9,7 +9,7 @@ security improvements, and a bypass list for exit nodes.
 **Architecture:** a Network Extension packet tunnel as a system extension runs the fork's node in packet mode; one app binary is the
 menu bar app and the CLI; settings are YAML. See [ADR 0001](adr/0001-packet-tunnel-system-extension.md).
 
-**Tech stack:** Rust 2024, the fork `tailscale` with `post-quantum-only`, `objc2` (NetworkExtension, AppKit, ServiceManagement),
+**Tech stack:** Rust 2024, the fork `tailscale`, post-quantum only (its default since `.14`), `objc2` (NetworkExtension, AppKit, ServiceManagement),
 `serde` + `serde-saphyr`, `ipnet`, `tokio`, `tracing`.
 
 **Spec:** [ADR 0001](adr/0001-packet-tunnel-system-extension.md) to [ADR 0005](adr/0005-rollout.md).
@@ -408,14 +408,6 @@ resolvers in the settings file's `exit_node_resolvers` (default Quad9: `9.9.9.9`
 nothing leaves this Mac outside the tunnel.
 **Deferred** (2026-12-16) until after first light: the interim above is built and keeps DNS in the tunnel, and TCP in packet
 mode is a piece of its own (a TCP client for the engine's own use, alongside the packets macOS sends).
-
-## Next fork release: `.14`
-
-When `0.8.0+brianmacy.14` is pushed: rebase the change sets onto it and rebuild `app-next`; drop `post-quantum-only` from the
-workspace dependency, since post-quantum only is the fork's default there (`classical-fallback` brings the classical handshake back,
-for the whole program, as soon as one crate asks for it, so no crate may); run clippy and the tests without features as well as
-with `--all-features`; keep the engine's `post_quantum` tests. `.11` to `.13` bring netcheck, the DERP home region and port mapping
-(`Device::shutdown` must be awaited before the extension ends).
 
 ## Phase 6: the rest of the app (tasks written so far)
 

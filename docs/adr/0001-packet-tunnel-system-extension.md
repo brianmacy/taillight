@@ -12,7 +12,7 @@
 2. **The node runs in a Network Extension packet tunnel, packaged as a system extension** (`NEPacketTunnelProvider`), signed with
    the owner's Developer ID and notarized. This is how Tailscale's own standalone macOS app works, which the owner runs today
    (its extension `io.tailscale.ipn.macsys.network-extension` is active on the MacBook).
-3. **The node is the fork of tailscale-rs**, built with `post-quantum-only`. No Go, no `tailscaled`.
+3. **The node is the fork of tailscale-rs**, post-quantum only (no classical WireGuard handshake). No Go, no `tailscaled`.
 4. **Everything is Rust.** The provider class, the menu bar app and the CLI are written with `objc2`, as Porthole's app is. All
    `unsafe` lives in one crate, `mac-sys`, each block with `// SAFETY:`. Every other crate has `unsafe_code = "forbid"`.
 5. **One app binary is the menu bar app and the CLI,** as in Tailscale's app: `Taillight.app/Contents/MacOS/Taillight status`. The

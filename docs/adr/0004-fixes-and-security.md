@@ -12,7 +12,7 @@ changes compared with Tailscale's app 1.106.
 | | Tailscale's app 1.106 | Taillight | In the fork since |
 |---|---|---|---|
 | **A peer blocked by macOS's firewall** ("Block all incoming") | opens its one socket again and forgets every peer's path, so all peers stall; the fix is in open pull requests (tailscale/tailscale#23123, #23124) | only the blocked peer gets a second socket on the same port, connected to its address; every other peer keeps its path ([Porthole ADR 0017, step 2b](https://github.com/brianmacy/porthole/blob/main/docs/adr/0017-finding-a-direct-path.md#2b-repairing-one-peer)) | `.9` |
-| **Post-quantum WireGuard** | hybrid handshake if control allows; classical fallback | built with `post-quantum-only`: the classical handshake is not in the program. The engine's `post_quantum` tests don't build without it; a classical initiation (recorded from a build that has it) gets no answer, and the hybrid handshake completes. Peers older than 1.106, or with hybrid turned off by the tailnet's policy, can't connect: status marks them and the log warns. On the owner's tailnet all peers have it (checked with build 44 on 2026-12-16, after minimac-jetkvm went from 1.96.4 to 1.106.6) **Builds up to 37 did not turn the feature on and had the classical fallback**; on from build 44 | `.1` |
+| **Post-quantum WireGuard** | hybrid handshake if control allows; classical fallback | post-quantum only: the classical handshake is not in the program (the fork's default since `.14`; before, its feature `post-quantum-only`). No crate may turn on the fork's `classical-fallback`: the engine's `post_quantum` tests don't build if one does; a classical initiation (recorded from a build that has it) gets no answer, and the hybrid handshake completes. Peers older than 1.106, or with hybrid turned off by the tailnet's policy, can't connect: status marks them and the log warns. On the owner's tailnet all peers have it (checked with build 44 on 2026-12-16, after minimac-jetkvm went from 1.96.4 to 1.106.6). **Builds up to 37 did not turn the feature on and had the classical fallback**; on from build 44 | `.1` |
 | Handshake floods | cookies and rate limits | the same, by rate | `.2` |
 | A dead direct path | given up after 6.5 s | the same | `.3` |
 | Disco from strangers; malformed disco | ignored | ignored; no crash | `.3` |
@@ -20,7 +20,7 @@ changes compared with Tailscale's app 1.106.
 | A fixed UDP port, path-change log | 41641 | its own port, so a router rule can match it; every path change logged | `.9` |
 | **The node's actors waiting for each other** (the mini's hang of 2026-12-15) | n/a | fixed: every bus message says whether it merges, drops or waits (`BusMessage`), packet queues are bounded, and reconnects to control no longer lock up. Packets from macOS wait for space, as Go's TUN reader does | `.10` |
 
-Taillight needs **`.10` or later**. Until a tag has our own change sets, it builds from `app-next` (ADR 0002), which is `main` of
+Taillight needs **`.14` or later**. Until a tag has our own change sets, it builds from `app-next` (ADR 0002), which is `main` of
 the day plus them.
 
 ## Still open in the fork, from the owner's review of 2026-12-14

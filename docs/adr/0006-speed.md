@@ -66,7 +66,9 @@ so the download went through DERP. Fixed below.
 
 - **5 to 15 s on DERP after `up`.** Both sides start together, and the peer's `CallMeMaybe` (sent through DERP) was answered
   with pings that the path discoverer did not know, so their pongs were dropped and the first path waited for our own next
-  probe round. As Go's `handleCallMeMaybe`, the peer's endpoints are now pinged as probes at once (fork branch `path-sooner`).
+  probe round. As Go's `handleCallMeMaybe`, the peer's endpoints are now pinged as probes at once. Our fork branch
+  `path-sooner` did this on `.10`; `.14` has the fork's own version (the first path is taken after half a probe period, so
+  several pongs can be compared), and `path-sooner` is no longer used.
 - **Small UDP socket buffers.** The fork left them at macOS's default (786 kB to receive); a fast download lost 594 datagrams
   for full socket buffers. They are now 7 MB both ways, as Go asks (fork branch `udp-buffers`).
 
@@ -94,5 +96,5 @@ the log). That shows where a slow download waits.
 
 ## Still to do
 
-- Measure build 39 the same way: the first download after `up`, and five more.
+- Measure the build on `.14` the same way: the first download after `up`, and five more.
 - Update the fork to `0.8.0+brianmacy.10`, whose packet queues are bounded, and measure again.

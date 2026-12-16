@@ -276,8 +276,13 @@ impl Engine {
         }
     }
 
-    /// Stops the device and its tasks.
+    /// Stops the device, waiting for it to clean up (at most [`STOP_TIMEOUT`]), then its tasks. Called from macOS's
+    /// queue, not from the engine's threads.
     pub fn stop(self) {
+        let device = &self.shared.device;
+        if !self.runtime.block_on(device.shutdown(Some(STOP_TIMEOUT))) {
+            tracing::warn!("the device did not stop in time");
+        }
         self.runtime.shutdown_timeout(STOP_TIMEOUT);
     }
 }
