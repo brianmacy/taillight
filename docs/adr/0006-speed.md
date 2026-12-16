@@ -54,6 +54,10 @@ longest batch, batches of up to 125 packets (one TCP window).
 The first download right after `up` was slow both times (26.7 Mbit/s): the peer was reached directly only 12 s after the start,
 so the download went through DERP. Fixed below.
 
+Build 47, on the fork's `.14`: downloads from homenas at 97.5 and 93.7 Mbit/s, 16–18% CPU, 35 MB; the first download after `up`
+is no longer slow. After an idle spell, 3 of 6 trials stayed on DERP for 5 s (0 of 3 on build 36 with `path-sooner`): open in
+the fork, see ADR 0004.
+
 ## Found and fixed
 
 - **5 s on DERP after an idle spell.** A direct path that a probe's pong proved was only used at the next probe round, every
@@ -96,5 +100,4 @@ the log). That shows where a slow download waits.
 
 ## Still to do
 
-- Measure the build on `.14` the same way: the first download after `up`, and five more.
 - Update the fork to `0.8.0+brianmacy.10`, whose packet queues are bounded, and measure again.
