@@ -21,3 +21,296 @@ pub const TAILNET_V6: Ipv6Net =
 pub fn overlaps(a: IpNet, b: IpNet) -> bool {
     a.contains(&b.network()) || b.contains(&a.network())
 }
+
+/// The link-local ranges, `169.254.0.0/16` and `fe80::/10`, part of `local`.
+pub const LINK_LOCAL: [IpNet; 2] = [
+    IpNet::V4(match Ipv4Net::new(Ipv4Addr::new(169, 254, 0, 0), 16) {
+        Ok(net) => net,
+        Err(_) => panic!("valid prefix"),
+    }),
+    IpNet::V6(
+        match Ipv6Net::new(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10) {
+            Ok(net) => net,
+            Err(_) => panic!("valid prefix"),
+        },
+    ),
+];
+
+/// `net` without the addresses of `holes`, as the fewest networks, sorted.
+pub fn subtract(net: IpNet, holes: &[IpNet]) -> Vec<IpNet> {
+    let mut out = Vec::new();
+    subtract_into(net, holes, &mut out);
+    out
+}
+
+fn subtract_into(net: IpNet, holes: &[IpNet], out: &mut Vec<IpNet>) {
+    let mut touched = holes.iter().filter(|hole| overlaps(net, **hole)).peekable();
+    if touched.peek().is_none() {
+        out.push(net);
+        return;
+    }
+    if touched.any(|hole| hole.contains(&net)) {
+        return;
+    }
+    // A hole lies strictly inside: look at each half. A /32 or /128 is always handled above.
+    if let Ok(halves) = net.subnets(net.prefix_len() + 1) {
+        for half in halves {
+            subtract_into(half, holes, out);
+        }
+    }
+}
+
+/// What the tunnel's routes depend on.
+#[derive(Debug, Clone, Copy)]
+pub struct RouteInputs<'a> {
+    /// Whether an exit node is on.
+    pub exit_node: bool,
+    /// Other devices' subnet routes that are used.
+    pub subnet_routes: &'a [IpNet],
+    /// The bypass list.
+    pub bypass: &'a [crate::BypassEntry],
+    /// The networks of this Mac's interfaces, other than the tunnel.
+    pub local_networks: &'a [IpNet],
+}
+
+/// The routes that enter the tunnel, and those kept out of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Routes {
+    /// Routes into the tunnel, sorted, each as given.
+    pub included: Vec<IpNet>,
+    /// Routes kept out of the tunnel, sorted and merged.
+    pub excluded: Vec<IpNet>,
+}
+
+/// Works out the tunnel's routes. The tailnet and the subnet routes always win over the bypass
+/// list, so the excluded routes never overlap an included one other than the default routes.
+pub fn tunnel_routes(inputs: &RouteInputs) -> Routes {
+    let tailnet = [IpNet::V4(TAILNET_V4), IpNet::V6(TAILNET_V6)];
+    let mut included: Vec<IpNet> = tailnet.to_vec();
+    included.extend(inputs.subnet_routes.iter().map(IpNet::trunc));
+    let mut excluded = Vec::new();
+    if inputs.exit_node {
+        included.push(IpNet::V4(Ipv4Net::default()));
+        included.push(IpNet::V6(Ipv6Net::default()));
+        let mut holes = tailnet.to_vec();
+        holes.extend(inputs.subnet_routes.iter().copied());
+        for entry in inputs.bypass {
+            let nets = match entry {
+                crate::BypassEntry::Local => {
+                    let mut nets = inputs.local_networks.to_vec();
+                    nets.extend(LINK_LOCAL);
+                    nets
+                }
+                crate::BypassEntry::Net(net) => vec![*net],
+            };
+            for net in nets {
+                excluded.extend(subtract(net.trunc(), &holes));
+            }
+        }
+    }
+    included.sort();
+    included.dedup();
+    Routes {
+        included,
+        excluded: IpNet::aggregate(&excluded),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BypassEntry;
+
+    fn net(text: &str) -> IpNet {
+        text.parse().unwrap()
+    }
+
+    fn nets(texts: &[&str]) -> Vec<IpNet> {
+        texts.iter().map(|text| net(text)).collect()
+    }
+
+    #[test]
+    fn subtract_one_hole() {
+        assert_eq!(
+            subtract(net("10.0.0.0/8"), &[net("10.1.0.0/16")]),
+            nets(&[
+                "10.0.0.0/16",
+                "10.2.0.0/15",
+                "10.4.0.0/14",
+                "10.8.0.0/13",
+                "10.16.0.0/12",
+                "10.32.0.0/11",
+                "10.64.0.0/10",
+                "10.128.0.0/9",
+            ])
+        );
+    }
+
+    #[test]
+    fn subtract_edges() {
+        let x = net("17.0.0.0/8");
+        assert_eq!(subtract(x, &[x]), vec![]);
+        assert_eq!(subtract(x, &[]), vec![x]);
+        assert_eq!(subtract(x, &[net("18.0.0.0/8")]), vec![x]);
+        assert_eq!(subtract(x, &[net("16.0.0.0/7")]), vec![]);
+        assert_eq!(subtract(net("::/0"), &[net("::/0")]), vec![]);
+        assert_eq!(
+            subtract(net("1.2.3.4/32"), &[net("1.2.3.5/32")]),
+            nets(&["1.2.3.4/32"])
+        );
+    }
+
+    /// The pieces and the holes inside the network cover it exactly, without overlapping.
+    #[test]
+    fn subtract_covers_exactly() {
+        let mut state: u64 = 0x5eed;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as u32
+        };
+        for _ in 0..200 {
+            let base = Ipv4Net::new(Ipv4Addr::from(next()), 8 + (next() % 8) as u8)
+                .unwrap()
+                .trunc();
+            let holes: Vec<IpNet> = (0..1 + next() % 4)
+                .map(|_| {
+                    let inside = u32::from(base.network()) | (next() & !u32::from(base.netmask()));
+                    IpNet::V4(
+                        Ipv4Net::new(
+                            Ipv4Addr::from(inside),
+                            base.prefix_len() + 1 + (next() % 12) as u8,
+                        )
+                        .unwrap()
+                        .trunc(),
+                    )
+                })
+                .collect();
+            let pieces = subtract(IpNet::V4(base), &holes);
+            for piece in &pieces {
+                assert!(IpNet::V4(base).contains(&piece.network()));
+                assert!(holes.iter().all(|hole| !overlaps(*piece, *hole)));
+            }
+            let size = |n: &IpNet| 1u64 << (32 - n.prefix_len());
+            let mut all = pieces.clone();
+            all.extend(holes.iter().copied());
+            let covered: u64 = IpNet::aggregate(&all).iter().map(size).sum();
+            assert_eq!(covered, size(&IpNet::V4(base)), "{base} {holes:?}");
+            let mut sorted = pieces.clone();
+            sorted.sort();
+            assert_eq!(sorted, pieces);
+        }
+    }
+
+    fn apple() -> Vec<BypassEntry> {
+        vec![BypassEntry::Local, BypassEntry::Net(net("17.0.0.0/8"))]
+    }
+
+    #[test]
+    fn no_exit_node_no_exclusions() {
+        let routes = tunnel_routes(&RouteInputs {
+            exit_node: false,
+            subnet_routes: &nets(&["192.168.50.0/24"]),
+            bypass: &apple(),
+            local_networks: &nets(&["192.168.1.0/24"]),
+        });
+        assert_eq!(
+            routes,
+            Routes {
+                included: nets(&["100.64.0.0/10", "192.168.50.0/24", "fd7a:115c:a1e0::/48"]),
+                excluded: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn exit_node_with_local_and_apple() {
+        let routes = tunnel_routes(&RouteInputs {
+            exit_node: true,
+            subnet_routes: &[],
+            bypass: &apple(),
+            local_networks: &nets(&["192.168.1.0/24"]),
+        });
+        assert_eq!(
+            routes.included,
+            nets(&["0.0.0.0/0", "100.64.0.0/10", "::/0", "fd7a:115c:a1e0::/48"])
+        );
+        assert_eq!(
+            routes.excluded,
+            nets(&[
+                "17.0.0.0/8",
+                "169.254.0.0/16",
+                "192.168.1.0/24",
+                "fe80::/10"
+            ])
+        );
+    }
+
+    #[test]
+    fn subnet_routes_win_over_the_bypass_list() {
+        let routes = tunnel_routes(&RouteInputs {
+            exit_node: true,
+            subnet_routes: &nets(&["17.5.0.0/16"]),
+            bypass: &[BypassEntry::Net(net("17.0.0.0/8"))],
+            local_networks: &[],
+        });
+        assert!(routes.included.contains(&net("17.5.0.0/16")));
+        assert_eq!(
+            routes.excluded,
+            subtract(net("17.0.0.0/8"), &[net("17.5.0.0/16")])
+        );
+        assert_eq!(routes.excluded.len(), 8);
+    }
+
+    #[test]
+    fn the_tailnet_wins_over_a_local_network() {
+        let routes = tunnel_routes(&RouteInputs {
+            exit_node: true,
+            subnet_routes: &[],
+            bypass: &[BypassEntry::Local],
+            local_networks: &nets(&["100.101.0.0/16", "100.0.0.0/8"]),
+        });
+        for excluded in &routes.excluded {
+            assert!(!overlaps(*excluded, IpNet::V4(TAILNET_V4)), "{excluded}");
+        }
+        assert!(routes.excluded.contains(&net("100.0.0.0/10")));
+    }
+
+    #[test]
+    fn without_local_nothing_local_is_excluded() {
+        let routes = tunnel_routes(&RouteInputs {
+            exit_node: true,
+            subnet_routes: &[],
+            bypass: &[BypassEntry::Net(net("17.0.0.0/8"))],
+            local_networks: &nets(&["192.168.1.0/24"]),
+        });
+        assert_eq!(routes.excluded, nets(&["17.0.0.0/8"]));
+    }
+
+    #[test]
+    fn ipv6_default_route_enters_the_tunnel_with_any_exit_node() {
+        let routes = tunnel_routes(&RouteInputs {
+            exit_node: true,
+            subnet_routes: &[],
+            bypass: &[],
+            local_networks: &[],
+        });
+        assert!(routes.included.contains(&net("::/0")));
+        assert!(routes.excluded.is_empty());
+    }
+
+    #[test]
+    fn covered_exclusions_are_merged() {
+        let routes = tunnel_routes(&RouteInputs {
+            exit_node: true,
+            subnet_routes: &[],
+            bypass: &[BypassEntry::Local, BypassEntry::Net(net("192.168.0.0/16"))],
+            local_networks: &nets(&["192.168.1.0/24", "192.168.1.0/24"]),
+        });
+        assert_eq!(
+            routes.excluded,
+            nets(&["169.254.0.0/16", "192.168.0.0/16", "fe80::/10"])
+        );
+    }
+}
