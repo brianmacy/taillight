@@ -99,6 +99,20 @@ stays in use. It has no preference list and no direct fallback. Its blackhole wi
   menu), and why the node in use was chosen, such as "beta (auto, 45 ms against alpha's 60 ms)".
 - **Not yet:** the node's DERP region and its distance from the Mac.
 
+### Live, 2026-12-16
+
+With minimac-jetkvm (1.106.6) as the only exit node: its kernel has no netfilter, so it forwards nothing (Tailscale's health:
+"create table ... protocol not supported"). A curl to an outside site every 5 s with a 3 s timeout:
+
+| Build | Chosen to failed | What else |
+|---|---|---|
+| 53 | 18 s | "not measured" throughout: pings only with `auto`, one a minute |
+| 54 | 6 s | still "not measured" |
+| 55 | about 6 s | pings answered (such as 28.4 ms); 8 s after choosing it: "score 307 ms (7 ms, failed recently)" |
+
+Each time `block` held (no curl got through) and the internet came back with `exit-node off`. Still to do: fail-over between
+two working exit nodes (containers on the mini), fail-back, and cutting this Mac off from control and DERP.
+
 ## Tests
 
 - Unit (engine, pure): the choice for a list and a table of health states; hysteresis; fail-back timing; `block` and `direct`.
