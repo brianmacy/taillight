@@ -85,7 +85,7 @@ fn save_settings(settings: &Settings) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn installed() -> Result<Manager, String> {
+pub(crate) fn installed() -> Result<Manager, String> {
     Manager::load()?
         .ok_or_else(|| "Taillight is not installed: run `taillight install`".to_string())
 }
@@ -95,7 +95,7 @@ fn ask(manager: &Manager, request: &Request) -> Result<Response, String> {
     ipc::decode(&answer).map_err(|e| e.to_string())
 }
 
-fn ask_status(manager: &Manager) -> Result<Status, String> {
+pub(crate) fn ask_status(manager: &Manager) -> Result<Status, String> {
     match ask(manager, &Request::Status)? {
         Response::Status(status) => Ok(status),
         Response::Error { message } => Err(message),
@@ -115,7 +115,7 @@ fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
-fn install() -> Result<(), String> {
+pub(crate) fn install() -> Result<(), String> {
     let activation = system_extension::activate(TUNNEL_ID, APPROVAL_WAIT, || {
         println!(
             "Allow Taillight in System Settings > General > Login Items & Extensions > Network Extensions. Waiting…"
@@ -129,7 +129,7 @@ fn install() -> Result<(), String> {
     Ok(())
 }
 
-fn up() -> Result<(), String> {
+pub(crate) fn up() -> Result<(), String> {
     let manager = installed()?;
     // The tunnel reads the settings from the configuration when it starts.
     manager.save(&load_settings()?.to_yaml())?;
@@ -170,16 +170,13 @@ fn status(json: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn login() -> Result<(), String> {
-    let manager = installed()?;
+/// Asks the tunnel for a sign-in and opens the page in the browser. `None` if already signed in.
+pub(crate) fn start_login(manager: &Manager) -> Result<Option<String>, String> {
     if manager.status() != VpnStatus::Connected {
         return Err("connect first: `taillight up`".into());
     }
-    let url = match ask(&manager, &Request::Login)? {
-        Response::Ok => {
-            println!("Already signed in");
-            return Ok(());
-        }
+    let url = match ask(manager, &Request::Login)? {
+        Response::Ok => return Ok(None),
         Response::NeedsLogin { url } => url,
         Response::Error { message } => return Err(message),
         other => return Err(format!("unexpected answer: {other:?}")),
@@ -189,14 +186,23 @@ fn login() -> Result<(), String> {
             "control sent a sign-in address that is not https: {url}"
         ));
     }
-    println!("Sign in at {url}");
-    // Opening the browser is a convenience; the address is printed either way.
+    // Opening the browser is a convenience; the caller shows the address either way.
     if let Err(e) = std::process::Command::new("/usr/bin/open")
         .arg(&url)
         .status()
     {
         eprintln!("taillight: could not open the browser: {e}");
     }
+    Ok(Some(url))
+}
+
+fn login() -> Result<(), String> {
+    let manager = installed()?;
+    let Some(url) = start_login(&manager)? else {
+        println!("Already signed in");
+        return Ok(());
+    };
+    println!("Sign in at {url}");
     let signed_in = wait_until(LOGIN_WAIT, || {
         ask_status(&manager).is_ok_and(|s| s.state == State::Running)
     });

@@ -282,7 +282,8 @@ The code is written while the owner does the Apple steps; only task 3.5 waits fo
 | `crates/mac-sys/src/vpn.rs` | app side: `NETunnelProviderManager` load or create, save, start, stop, `sendProviderMessage` |
 | `crates/mac-sys/src/system_extension.rs` | `OSSystemExtensionRequest` activation, waiting for the user's approval |
 | `crates/tunnel/src/main.rs` | `TunnelHandler` over `Engine`; `Os` over `mac_sys::tunnel::Tunnel` |
-| `crates/app/src/cli.rs` | `taillight install | up | down | status [--json] | login | exit-node NAME|off | version` |
+| `crates/app/src/cli.rs`, `run.rs` | `taillight install | up | down | status [--json] | login | exit-node NAME|off | version` |
+| `crates/app/src/menu.rs`, `crates/mac-sys/src/menu_bar.rs` | the menu bar item: state lines, Install / Connect / Disconnect / Sign In, Quit |
 
 ### Task 3.1: engine
 
@@ -320,7 +321,8 @@ runs a command's work off the main thread, because macOS answers `saveToPreferen
 
 CLI as in the file table; `status --json` in the app's own shape for now (Go's shape comes in phase 6). The menu: Connect /
 Disconnect, Sign in, the device's address, Quit.
-**Test:** argument parsing table; `status` output for a `Status` fixture.
+**Test:** argument parsing table; `status` output for a `Status` fixture; the menu's contents for each state.
+**Done:** 6 app tests pass; the menu app starts and stays up unsigned (it cannot reach the VPN without the entitlement).
 
 ### Task 3.5 (owner): first light
 

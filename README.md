@@ -3,8 +3,9 @@
 A macOS app for a Tailscale network, written in Rust on [our fork of tailscale-rs](https://github.com/brianmacy/tailscale-rs).
 It is meant to replace Tailscale's own macOS app on the owner's Macs. It is not made by or affiliated with Tailscale.
 
-**Status:** phases 0–2 of the [plan](docs/plan.md) built (2026-12-16): settings, routes, the provider, and a bundle that signs
-and verifies. Phase 3 (first light on the MacBook) waits for the owner's Apple steps in [ADR 0001](docs/adr/0001-packet-tunnel-system-extension.md).
+**Status:** phases 0–2 and the code of phase 3 of the [plan](docs/plan.md) are built (2026-12-16): the engine on the
+tailscale-rs fork, the tunnel, the CLI and a first menu. Nothing has run on a tailnet yet: first light waits for the owner's Apple
+steps in [ADR 0001](docs/adr/0001-packet-tunnel-system-extension.md).
 
 ## What it adds
 
@@ -39,6 +40,24 @@ package/build.sh --release
 It signs ad hoc unless `package/signing.yaml` names a Developer ID identity, the team and the two provisioning profiles (copy
 [`signing.example.yaml`](package/signing.example.yaml); the file is not committed). An ad-hoc bundle verifies but macOS will not
 run its extension.
+
+## Using it
+
+With no arguments `Taillight` is the menu bar app. With a command it is the command line, for example
+`/Applications/Taillight.app/Contents/MacOS/Taillight status`:
+
+```text
+install            install the tunnel and its VPN configuration (asks for approval)
+up                 connect
+down               disconnect
+status [--json]    this Mac, the other devices and the exit node
+login              sign in: opens the sign-in page in the browser
+exit-node NAME     send everything through NAME (name, MagicDNS name or address)
+exit-node off      stop using an exit node
+version            this build's version
+```
+
+Settings live in `~/Library/Application Support/Taillight/settings.yaml`; see [config/defaults.yaml](config/defaults.yaml).
 
 ## Licence
 
