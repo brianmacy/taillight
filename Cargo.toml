@@ -34,6 +34,7 @@ objc2-network-extension = "0.3.2"
 objc2-system-extensions = "0.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde-saphyr = "3.0.0"
+simple-dns = "0.13.1"
 serde_json = "1.0"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }

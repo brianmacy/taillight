@@ -14,6 +14,7 @@ ipnet.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
+simple-dns.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

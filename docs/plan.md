@@ -369,7 +369,8 @@ action by the item's tag. *Settings → Bypass* (ADR 0003) comes with the settin
   is on) is reached with packets built from this device's tailnet address and sent into the fork; their answers are taken out of
   what the fork returns, by source port, before macOS sees them. Any other resolver is asked from an ordinary socket of the
   extension, which macOS keeps out of the tunnel. DoH and DoT resolvers in the netmap are skipped with a warning for now.
-- **DNS parsing** uses `hickory-proto` (MIT or Apache-2.0), not hand-written parsing.
+- **DNS parsing** uses `simple-dns` (MIT; its only dependency is `bitflags`), not hand-written parsing. `hickory-proto` was the
+  first choice, but it brings in far more code than MagicDNS needs.
 
 ### Task 5.1: fork `dns-config`
 
@@ -382,9 +383,11 @@ becomes `1.1.1.1:53`.
 ### Task 5.2: MagicDNS answers (core)
 
 `core::magic_dns`: `Records` (names → addresses, built from self, peers and extra records, lower-cased, without the final dot) and
-`answer(&Records, domains, query: &[u8]) -> Answer { Reply(Vec<u8>), Forward }`.
+`answer(&Records, query: &[u8]) -> Answer { Reply(Vec<u8>), Forward, Drop }`; `Records::new(domains)` takes the domains
+answered here alone.
 **Tests:** A and AAAA for a peer; PTR for its address; NXDOMAIN for an unknown name in the tailnet's domain; `Forward` for names
-outside; case and the final dot do not matter; a malformed query gets FORMERR.
+outside; case and the final dot do not matter; a malformed query gets FORMERR. **Done:** 5 tests; an unused tailnet address's
+reverse name gets NXDOMAIN, another network's is forwarded.
 
 ### Task 5.3: engine DNS
 
