@@ -14,4 +14,6 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+serde_json.workspace = true
 taillight-core.workspace = true
+taillight-mac-sys.workspace = true

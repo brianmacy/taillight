@@ -1,0 +1,238 @@
+//! Carries out a command of the command line. Runs off the main thread (see `off_main`).
+
+use std::{
+    io,
+    path::PathBuf,
+    thread,
+    time::{Duration, Instant},
+};
+
+use taillight_core::{
+    Settings,
+    ipc::{self, Request, Response, State, Status},
+    settings::LoadError,
+};
+use taillight_mac_sys::{
+    system_extension::{self, Activation},
+    vpn::{Manager, TUNNEL_ID, VpnStatus},
+};
+
+use crate::cli::{self, Command};
+
+/// The settings file, under the user's home.
+const SETTINGS_FILE: &str = "Library/Application Support/Taillight/settings.yaml";
+/// How long to wait for the user to allow the extension.
+const APPROVAL_WAIT: Duration = Duration::from_secs(10 * 60);
+/// How long connecting may take.
+const CONNECT_WAIT: Duration = Duration::from_secs(30);
+/// How long to wait for the sign-in in the browser.
+const LOGIN_WAIT: Duration = Duration::from_secs(10 * 60);
+/// How often to look again while waiting.
+const POLL: Duration = Duration::from_millis(500);
+
+/// Runs `command` and returns the exit code, having printed any error.
+pub fn run(command: Command) -> i32 {
+    match execute(command) {
+        Ok(()) => 0,
+        Err(message) => {
+            eprintln!("taillight: {message}");
+            1
+        }
+    }
+}
+
+fn execute(command: Command) -> Result<(), String> {
+    match command {
+        Command::Install => install(),
+        Command::Up => up(),
+        Command::Down => {
+            installed()?.stop()?;
+            println!("Disconnected");
+            Ok(())
+        }
+        Command::Status { json } => status(json),
+        Command::Login => login(),
+        Command::ExitNode(name) => exit_node(name),
+        Command::Version => {
+            println!("taillight {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+    }
+}
+
+fn settings_path() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+    Ok(PathBuf::from(home).join(SETTINGS_FILE))
+}
+
+/// The settings file, or the defaults if there is none yet.
+fn load_settings() -> Result<Settings, String> {
+    let path = settings_path()?;
+    match Settings::load(&path) {
+        Ok((settings, _)) => Ok(settings),
+        Err(LoadError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::defaults()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn save_settings(settings: &Settings) -> Result<(), String> {
+    let path = settings_path()?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    settings
+        .save(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn installed() -> Result<Manager, String> {
+    Manager::load()?
+        .ok_or_else(|| "Taillight is not installed: run `taillight install`".to_string())
+}
+
+fn ask(manager: &Manager, request: &Request) -> Result<Response, String> {
+    let answer = manager.send(&ipc::encode(request))?;
+    ipc::decode(&answer).map_err(|e| e.to_string())
+}
+
+fn ask_status(manager: &Manager) -> Result<Status, String> {
+    match ask(manager, &Request::Status)? {
+        Response::Status(status) => Ok(status),
+        Response::Error { message } => Err(message),
+        other => Err(format!("unexpected answer: {other:?}")),
+    }
+}
+
+/// Polls `done` until it says yes or `limit` passes.
+fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        if done() {
+            return true;
+        }
+        thread::sleep(POLL);
+    }
+    done()
+}
+
+fn install() -> Result<(), String> {
+    let activation = system_extension::activate(TUNNEL_ID, APPROVAL_WAIT, || {
+        println!(
+            "Allow Taillight in System Settings > General > Login Items & Extensions > Network Extensions. Waiting…"
+        );
+    })?;
+    Manager::load_or_create()?.save(&load_settings()?.to_yaml())?;
+    match activation {
+        Activation::Activated => println!("Installed. Connect with `taillight up`."),
+        Activation::AfterRestart => println!("Installed; macOS finishes after a restart."),
+    }
+    Ok(())
+}
+
+fn up() -> Result<(), String> {
+    let manager = installed()?;
+    // The tunnel reads the settings from the configuration when it starts.
+    manager.save(&load_settings()?.to_yaml())?;
+    manager.start()?;
+    if !wait_until(CONNECT_WAIT, || manager.status() == VpnStatus::Connected) {
+        return Err(format!(
+            "not connected after {} s: {:?}",
+            CONNECT_WAIT.as_secs(),
+            manager.status()
+        ));
+    }
+    let status = ask_status(&manager)?;
+    println!("{}", cli::state_text(status.state));
+    Ok(())
+}
+
+fn status(json: bool) -> Result<(), String> {
+    let manager = installed()?;
+    let status = match manager.status() {
+        VpnStatus::Connected => ask_status(&manager)?,
+        _ => Status {
+            state: State::Stopped,
+            this_device: None,
+            peers: vec![],
+            exit_node: None,
+        },
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
+        );
+    } else if status.state == State::Stopped {
+        println!("Disconnected");
+    } else {
+        print!("{}", cli::format_status(&status));
+    }
+    Ok(())
+}
+
+fn login() -> Result<(), String> {
+    let manager = installed()?;
+    if manager.status() != VpnStatus::Connected {
+        return Err("connect first: `taillight up`".into());
+    }
+    let url = match ask(&manager, &Request::Login)? {
+        Response::Ok => {
+            println!("Already signed in");
+            return Ok(());
+        }
+        Response::NeedsLogin { url } => url,
+        Response::Error { message } => return Err(message),
+        other => return Err(format!("unexpected answer: {other:?}")),
+    };
+    if !url.starts_with("https://") {
+        return Err(format!(
+            "control sent a sign-in address that is not https: {url}"
+        ));
+    }
+    println!("Sign in at {url}");
+    // Opening the browser is a convenience; the address is printed either way.
+    if let Err(e) = std::process::Command::new("/usr/bin/open")
+        .arg(&url)
+        .status()
+    {
+        eprintln!("taillight: could not open the browser: {e}");
+    }
+    let signed_in = wait_until(LOGIN_WAIT, || {
+        ask_status(&manager).is_ok_and(|s| s.state == State::Running)
+    });
+    if !signed_in {
+        return Err(format!(
+            "not signed in after {} minutes",
+            LOGIN_WAIT.as_secs() / 60
+        ));
+    }
+    println!("Signed in");
+    Ok(())
+}
+
+fn exit_node(name: Option<String>) -> Result<(), String> {
+    let mut settings = load_settings()?;
+    settings.exit_node = name.clone().unwrap_or_default();
+    save_settings(&settings)?;
+    if let Some(manager) = Manager::load()? {
+        let yaml = settings.to_yaml();
+        manager.save(&yaml)?;
+        if manager.status() == VpnStatus::Connected {
+            match ask(
+                &manager,
+                &Request::Apply {
+                    settings_yaml: yaml,
+                },
+            )? {
+                Response::Ok => {}
+                Response::Error { message } => return Err(message),
+                other => return Err(format!("unexpected answer: {other:?}")),
+            }
+        }
+    }
+    match name {
+        Some(name) => println!("Exit node: {name}"),
+        None => println!("No exit node"),
+    }
+    Ok(())
+}

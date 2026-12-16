@@ -2649,7 +2649,9 @@ dependencies = [
 name = "taillight-app"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "taillight-core",
+ "taillight-mac-sys",
 ]
 
 [[package]]
