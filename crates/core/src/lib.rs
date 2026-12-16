@@ -3,6 +3,7 @@
 
 pub mod bypass;
 pub mod dns;
+pub mod icmp;
 pub mod ipc;
 pub mod magic_dns;
 pub mod routes;

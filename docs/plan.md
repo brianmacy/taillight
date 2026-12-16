@@ -360,8 +360,12 @@ the list; the CLI takes `exit-node NAME... | auto | off`, the menu shows *In use
 **Tests:** settings (list, old key, refused entries); fail-over table: order, fail-over in place, fail-back after 60 s, backoff
 30 s doubling to 5 min, a stale netmap, a lost path, none healthy with `block` and `direct`, `auto` without flapping; the probe
 through the tunnel (answered, unanswered, bypassed resolver); CLI and menu.
-**Done (build 49):** 30 engine and 52 core tests pass. **Still to do:** the live tests of ADR 0007 with two exit nodes; the
-fork's signals (handshake, path lost, disco ping) and `auto`'s latency rule, see ADR 0007's *As built*.
+**Done (build 49):** 30 engine and 52 core tests pass.
+**Scores for `auto` (build 50):** pings of the candidates (`core/src/icmp.rs`, `engine/src/ping.rs`), scores, order and switch
+rules in `failover.rs`, `auto_switch: when_idle|never`, scores in status, `exit-node list` and the menu. Tests: scoring and
+hysteresis from fixed series of pings (a brief better score never moves it; 30 against 60 ms moves after the hold; busy waits;
+`never` stays); the ping and ICMP packets. 37 engine, 52 core and 15 app tests pass.
+**Still to do:** the live tests of ADR 0007 with two exit nodes; the fork's signals (handshake, path lost, disco ping).
 
 ## Phase 5: DNS
 

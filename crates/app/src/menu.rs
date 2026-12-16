@@ -109,7 +109,8 @@ fn item(title: &str, action: MenuAction) -> MenuEntry {
 }
 
 /// The Exit Node submenu: the node in use and why, None, Auto, then each peer that offers itself, with
-/// a check mark on the one in use (ADR 0007). Choosing a peer makes it the only one wanted.
+/// in the order they are tried with their scores, and a check mark on the one in use (ADR 0007).
+/// Choosing a peer makes it the only one wanted.
 fn exit_node_menu(status: &Status) -> MenuEntry {
     let mut entries = Vec::new();
     if let Some(label) = &status.exit_node {
@@ -133,13 +134,23 @@ fn exit_node_menu(status: &Status) -> MenuEntry {
         checked: status.exit_nodes == [AUTO],
         enabled: true,
     });
-    let offering: Vec<_> = status.peers.iter().filter(|d| d.exit_node_option).collect();
+    let mut offering: Vec<_> = status.peers.iter().filter(|d| d.exit_node_option).collect();
+    let candidate = |id: &str| status.exit_candidates.iter().position(|c| c.id == id);
+    offering.sort_by_key(|d| candidate(&d.id).unwrap_or(usize::MAX));
     if !offering.is_empty() {
         entries.push(MenuEntry::Separator);
     }
     for device in offering {
+        let title = match candidate(&device.id) {
+            Some(i) => format!(
+                "{} — {}",
+                device.name,
+                cli::score_text(&status.exit_candidates[i])
+            ),
+            None => device.name.clone(),
+        };
         entries.push(MenuEntry::Item {
-            title: device.name.clone(),
+            title,
             action: MenuAction::ExitNode(vec![device.name.clone()]),
             checked: status.exit_node_id.as_deref() == Some(device.id.as_str()),
             enabled: device.online,
@@ -339,6 +350,43 @@ mod tests {
                 MenuEntry::Separator,
                 check("mini", &["mini"], true, true),
                 check("pi", &["pi"], false, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn exit_nodes_show_their_scores_in_order() {
+        let status = Status {
+            state: State::Running,
+            peers: vec![peer("mini", true, true), peer("pi", true, true)],
+            exit_node: Some("pi (auto, best: 21 ms)".into()),
+            exit_node_id: Some("id-pi".into()),
+            exit_nodes: vec![AUTO.into()],
+            exit_candidates: vec![
+                taillight_core::ipc::ExitCandidate {
+                    id: "id-pi".into(),
+                    name: "pi".into(),
+                    score_ms: Some(21),
+                    round_trip_ms: Some(21),
+                    direct: true,
+                    ..Default::default()
+                },
+                taillight_core::ipc::ExitCandidate {
+                    id: "id-mini".into(),
+                    name: "mini".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Status::default()
+        };
+        let MenuEntry::Submenu { entries, .. } = exit_node_menu(&status) else {
+            panic!("not a submenu")
+        };
+        assert_eq!(
+            entries[5..],
+            [
+                check("pi — score 21 ms (21 ms)", &["pi"], true, true),
+                check("mini — not measured", &["mini"], false, true),
             ]
         );
     }

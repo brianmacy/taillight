@@ -41,6 +41,26 @@ impl WhenNoExitNode {
     }
 }
 
+/// Whether `auto` moves from a working exit node to a clearly better one (ADR 0007).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AutoSwitch {
+    /// Only when this Mac's traffic is quiet, so no busy flow is reset.
+    #[default]
+    WhenIdle,
+    /// Only when the node in use fails.
+    Never,
+}
+
+impl AutoSwitch {
+    /// The word in the settings file.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AutoSwitch::WhenIdle => "when_idle",
+            AutoSwitch::Never => "never",
+        }
+    }
+}
+
 /// What the user has chosen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -49,6 +69,8 @@ pub struct Settings {
     pub exit_nodes: Vec<String>,
     /// What happens while none of them is healthy.
     pub when_no_exit_node: WhenNoExitNode,
+    /// Whether `auto` moves to a clearly better node while the one in use works.
+    pub auto_switch: AutoSwitch,
     /// Whether other devices' subnet routes are used.
     pub accept_routes: bool,
     /// Whether the tailnet's DNS settings and MagicDNS are used.
@@ -67,6 +89,7 @@ struct File {
     exit_node: Option<String>,
     exit_nodes: Option<Vec<String>>,
     when_no_exit_node: Option<String>,
+    auto_switch: Option<String>,
     accept_routes: Option<bool>,
     accept_dns: Option<bool>,
     bypass: Option<Vec<String>>,
@@ -107,6 +130,9 @@ pub enum SettingsErrorKind {
     /// `when_no_exit_node` is neither `block` nor `direct`.
     #[error("when_no_exit_node is {0:?}; it must be block or direct")]
     WhenNoExitNode(String),
+    /// `auto_switch` is neither `when_idle` nor `never`.
+    #[error("auto_switch is {0:?}; it must be when_idle or never")]
+    AutoSwitch(String),
     /// Both the old `exit_node` and `exit_nodes` are set.
     #[error("exit_node and exit_nodes are both set; keep exit_nodes")]
     BothExitNodeKeys,
@@ -158,9 +184,20 @@ impl Settings {
             Some("direct") => WhenNoExitNode::Direct,
             Some(other) => return Err(error(SettingsErrorKind::WhenNoExitNode(other.into()))),
         };
+        let auto_switch = match file
+            .auto_switch
+            .or(defaults.auto_switch)
+            .as_deref()
+            .map(str::trim)
+        {
+            None | Some("when_idle") => AutoSwitch::WhenIdle,
+            Some("never") => AutoSwitch::Never,
+            Some(other) => return Err(error(SettingsErrorKind::AutoSwitch(other.into()))),
+        };
         let mut settings = Settings {
             exit_nodes: exit_node_list(exit_nodes).map_err(error)?,
             when_no_exit_node,
+            auto_switch,
             accept_routes: file
                 .accept_routes
                 .or(defaults.accept_routes)
@@ -221,6 +258,11 @@ impl Settings {
             out,
             "when_no_exit_node: {}  # block or direct, while none of them is healthy",
             self.when_no_exit_node.as_str()
+        );
+        let _ = writeln!(
+            out,
+            "auto_switch: {}  # when_idle or never: auto moves to a clearly better node",
+            self.auto_switch.as_str()
         );
         let _ = writeln!(
             out,
@@ -374,6 +416,7 @@ mod tests {
             Settings {
                 exit_nodes: vec![],
                 when_no_exit_node: WhenNoExitNode::Block,
+                auto_switch: AutoSwitch::WhenIdle,
                 accept_routes: true,
                 accept_dns: true,
                 bypass: vec![
@@ -419,6 +462,7 @@ mod tests {
         );
         settings.exit_nodes = vec!["a \"strange\" # name: yes".into(), AUTO.into()];
         settings.when_no_exit_node = WhenNoExitNode::Direct;
+        settings.auto_switch = AutoSwitch::Never;
         settings.bypass = vec![net("::1/128"), net("10.0.0.0/8")];
         settings.accept_dns = false;
         assert_eq!(
@@ -539,7 +583,10 @@ mod tests {
                 .unwrap();
         assert_eq!(settings.exit_nodes, ["nas", "mini", AUTO]);
         assert_eq!(settings.when_no_exit_node, WhenNoExitNode::Direct);
+        assert_eq!(settings.auto_switch, AutoSwitch::WhenIdle);
         assert!(settings.wants_exit_node());
+        let (never, _) = Settings::from_yaml("auto_switch: never\n").unwrap();
+        assert_eq!(never.auto_switch, AutoSwitch::Never);
         assert_eq!(
             Settings::defaults().when_no_exit_node,
             WhenNoExitNode::Block
@@ -565,6 +612,10 @@ mod tests {
         assert_eq!(
             kind("exit_node: a\nexit_nodes: [b]"),
             SettingsErrorKind::BothExitNodeKeys
+        );
+        assert_eq!(
+            kind("auto_switch: always"),
+            SettingsErrorKind::AutoSwitch("always".into())
         );
         assert_eq!(
             kind("when_no_exit_node: leak"),

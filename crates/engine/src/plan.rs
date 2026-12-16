@@ -160,7 +160,7 @@ pub(crate) mod tests {
         local_networks: &[IpNet],
         tailnet_dns: &TailnetDns,
     ) -> Plan {
-        let choice = Failover::default().choose(settings, peers, tokio::time::Instant::now());
+        let choice = Failover::default().choose(settings, peers, true, tokio::time::Instant::now());
         super::plan(
             settings,
             &choice,

@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use taillight_core::ipc::{Device, State, Status};
+use taillight_core::ipc::{Device, ExitCandidate, State, Status};
 
 /// What to print when the command line is wrong.
 pub const USAGE: &str = "\
@@ -179,29 +179,57 @@ pub fn format_status(status: &Status) -> String {
     out
 }
 
-/// The peers that offer themselves as exit nodes, `*` on the one in use.
+/// The peers that offer themselves as exit nodes, in the order they are tried, `*` on the one in use,
+/// with their scores (ADR 0007), then why the one in use was chosen.
 pub fn format_exit_nodes(status: &Status) -> String {
     let offering: Vec<&Device> = status.peers.iter().filter(|d| d.exit_node_option).collect();
     if offering.is_empty() {
         return "No device offers itself as an exit node\n".into();
     }
-    let width = offering.iter().map(|d| d.name.len()).max().unwrap_or(0);
+    let candidate = |d: &Device| status.exit_candidates.iter().position(|c| c.id == d.id);
+    let mut ordered = offering;
+    ordered.sort_by_key(|d| candidate(d).unwrap_or(usize::MAX));
+    let width = ordered.iter().map(|d| d.name.len()).max().unwrap_or(0);
     let mut out = String::new();
-    for device in offering {
+    for device in ordered {
         let mark = if status.exit_node_id.as_deref() == Some(device.id.as_str()) {
             "*"
         } else {
             " "
         };
         let online = if device.online { "online" } else { "offline" };
-        let _ = writeln!(
-            out,
-            "{mark} {:<width$}  {:<15}  {online}",
+        let score = candidate(device)
+            .map(|i| score_text(&status.exit_candidates[i]))
+            .unwrap_or_default();
+        let line = format!(
+            "{mark} {:<width$}  {:<15}  {online:<7}  {score}",
             device.name,
             device.ipv4.to_string()
         );
+        let _ = writeln!(out, "{}", line.trim_end());
+    }
+    if let Some(label) = &status.exit_node {
+        let _ = writeln!(out, "In use: {label}");
     }
     out
+}
+
+/// A candidate's score as the list and the menu show it, such as `score 35 ms (25 ms, DERP)`.
+pub fn score_text(c: &ExitCandidate) -> String {
+    let Some(score) = c.score_ms else {
+        return "not measured".into();
+    };
+    let mut parts = vec![format!("{} ms", c.round_trip_ms.unwrap_or(score))];
+    if !c.direct {
+        parts.push("DERP".into());
+    }
+    if c.loss_percent > 0 {
+        parts.push(format!("{}% lost", c.loss_percent));
+    }
+    if c.failed_recently {
+        parts.push("failed recently".into());
+    }
+    format!("score {score} ms ({})", parts.join(", "))
 }
 
 #[cfg(test)]
@@ -334,7 +362,38 @@ mod tests {
         };
         assert_eq!(
             format_exit_nodes(&status),
-            "* mini  100.64.0.2       online\n  pi    100.64.0.4       offline\n"
+            "* mini  100.64.0.2       online\n  pi    100.64.0.4       offline\nIn use: mini (first choice)\n"
+        );
+        // With auto's scores: in the order they are tried.
+        let scored = Status {
+            exit_node: Some("pi (auto, best: 21 ms)".into()),
+            exit_node_id: Some("id-pi".into()),
+            exit_candidates: vec![
+                ExitCandidate {
+                    id: "id-pi".into(),
+                    name: "pi".into(),
+                    score_ms: Some(21),
+                    round_trip_ms: Some(21),
+                    direct: true,
+                    ..ExitCandidate::default()
+                },
+                ExitCandidate {
+                    id: "id-mini".into(),
+                    name: "mini".into(),
+                    score_ms: Some(386),
+                    round_trip_ms: Some(21),
+                    loss_percent: 20,
+                    failed_recently: true,
+                    ..ExitCandidate::default()
+                },
+            ],
+            ..status.clone()
+        };
+        assert_eq!(
+            format_exit_nodes(&scored),
+            "* pi    100.64.0.4       offline  score 21 ms (21 ms)\n  \
+             mini  100.64.0.2       online   score 386 ms (21 ms, DERP, 20% lost, failed recently)\n\
+             In use: pi (auto, best: 21 ms)\n"
         );
         let none = Status {
             peers: vec![device("phone", 3, true, false, &[])],

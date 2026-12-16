@@ -110,12 +110,35 @@ pub struct Status {
     /// The exit nodes wanted, as in the settings: names, addresses and `auto`.
     #[serde(default)]
     pub exit_nodes: Vec<String>,
+    /// The peers that offer themselves as exit nodes, in the order they are tried, with their scores.
+    #[serde(default)]
+    pub exit_candidates: Vec<ExitCandidate>,
     /// The users who own this device and the peers.
     pub users: Vec<User>,
     /// The tailnet's MagicDNS domain, such as `example.ts.net`; empty if unknown.
     pub magic_dns_suffix: String,
     /// Why the tunnel stopped, when it stopped on its own; empty otherwise.
     pub problem: String,
+}
+
+/// An exit node as `auto` sees it (ADR 0007).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitCandidate {
+    /// The device's stable id, as [`Device::id`].
+    pub id: String,
+    /// Its name.
+    pub name: String,
+    /// Its score in milliseconds, lower is better: the round trip with penalties for DERP, loss and a
+    /// recent failure. `None` until it has answered enough pings.
+    pub score_ms: Option<u32>,
+    /// The middle round trip of its recent pings, in milliseconds.
+    pub round_trip_ms: Option<u32>,
+    /// The share of its recent pings that got no answer, in percent.
+    pub loss_percent: u8,
+    /// Whether the path to it is direct, not through DERP.
+    pub direct: bool,
+    /// Whether it failed recently: it is left alone or carries the failure's penalty.
+    pub failed_recently: bool,
 }
 
 /// A user of the tailnet.
@@ -275,6 +298,15 @@ mod tests {
                 exit_node: Some("mini (first choice)".into()),
                 exit_node_id: Some("id-mini".into()),
                 exit_nodes: vec!["mini".into(), "auto".into()],
+                exit_candidates: vec![ExitCandidate {
+                    id: "id-mini".into(),
+                    name: "mini".into(),
+                    score_ms: Some(35),
+                    round_trip_ms: Some(10),
+                    loss_percent: 0,
+                    direct: false,
+                    failed_recently: false,
+                }],
                 users: vec![User {
                     id: 7,
                     login_name: "someone@example.com".into(),

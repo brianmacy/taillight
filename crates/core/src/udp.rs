@@ -69,7 +69,7 @@ pub fn parse(packet: &[u8]) -> Option<Datagram<'_>> {
 }
 
 /// The ones' complement sum of 16-bit words, as IP checksums use.
-fn sum(mut acc: u32, bytes: &[u8]) -> u32 {
+pub(crate) fn sum(mut acc: u32, bytes: &[u8]) -> u32 {
     let (words, remainder) = bytes.as_chunks::<2>();
     for word in words {
         acc += u32::from(u16::from_be_bytes(*word));
@@ -80,7 +80,7 @@ fn sum(mut acc: u32, bytes: &[u8]) -> u32 {
     acc
 }
 
-fn fold(mut acc: u32) -> u16 {
+pub(crate) fn fold(mut acc: u32) -> u16 {
     while acc > 0xffff {
         acc = (acc & 0xffff) + (acc >> 16);
     }
@@ -126,7 +126,7 @@ pub fn build(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Option<Vec<u8>
     udp[6..8].copy_from_slice(&checksum.to_be_bytes());
 
     let mut packet = match (src.ip(), dst.ip()) {
-        (IpAddr::V4(s), IpAddr::V4(d)) => ipv4_header(s, d, udp_length)?,
+        (IpAddr::V4(s), IpAddr::V4(d)) => ipv4_header(s, d, UDP, udp_length)?,
         (IpAddr::V6(s), IpAddr::V6(d)) => ipv6_header(s, d, udp_length)?,
         _ => return None,
     };
@@ -134,12 +134,18 @@ pub fn build(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Option<Vec<u8>
     Some(packet)
 }
 
-fn ipv4_header(src: Ipv4Addr, dst: Ipv4Addr, udp_length: usize) -> Option<Vec<u8>> {
-    let total = u16::try_from(IPV4_HEADER + udp_length).ok()?;
+/// An IPv4 header for a packet of `protocol` with `length` bytes after the header.
+pub(crate) fn ipv4_header(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    protocol: u8,
+    length: usize,
+) -> Option<Vec<u8>> {
+    let total = u16::try_from(IPV4_HEADER + length).ok()?;
     let mut header = vec![0x45, 0];
     header.extend_from_slice(&total.to_be_bytes());
     // Identification 0 and "don't fragment", as for packets that are never split.
-    header.extend_from_slice(&[0, 0, 0x40, 0, HOP_LIMIT, UDP, 0, 0]);
+    header.extend_from_slice(&[0, 0, 0x40, 0, HOP_LIMIT, protocol, 0, 0]);
     header.extend_from_slice(&src.octets());
     header.extend_from_slice(&dst.octets());
     let checksum = fold(sum(0, &header));

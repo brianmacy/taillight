@@ -73,8 +73,25 @@ stays in use. It has no preference list and no direct fallback. Its blackhole wi
   fail the node, so a failure under traffic is noticed in 4 to 7 s. A resolver on the bypass list is not asked; with none left the
   node is not judged.
 - Not yet: the fork's own signals (handshake not completed, nothing received while sending, path lost, disco ping). The engine has
-  `Failover::fail` for them; the fork does not report them yet. Within `auto`, the order is direct paths first, then by name, and
-  the node in use is kept until it fails: no switch for latency alone.
+  `Failover::fail` for them; the fork does not report them yet.
+
+### Scores for `auto` (build 50)
+
+- **Measure:** while `auto` is in the list, every online exit node is pinged (ICMP echo to its tailnet address, through the
+  tunnel) once a minute, and at once when one has never been. The last 5 pings count. The DNS probe *through* a node can only go
+  through the node in use, because the fork sends all default-route traffic to the one chosen exit node; measuring the others'
+  way out needs the fork's `exit-node-dns` (DNS over the node's peer API, as Go), after which the score can use it.
+- **Score** (ms, lower is better): the middle round trip of the answered pings, + 25 ms through DERP, + a share of 200 ms for the
+  share lost, + 300 ms if it failed in the last 10 min. Under 2 answers: no score ("not measured").
+- **Order:** named nodes keep their order; `auto` is the rest, best score first, then the unmeasured, direct first, then by name.
+- **First choice:** before any score exists, the first in that order ("auto, not measured yet"); as soon as the pings are in (a
+  few seconds), it moves to the best if that is better at all and traffic is quiet.
+- **Switching while in use** (`auto_switch: when_idle`, the default; `never` turns it off): only to a node of `auto` whose score
+  is at least 30% and 20 ms lower, has stayed so for 3 min, after the node in use has had 10 min, and while traffic is quiet:
+  this Mac has sent no more than 20 packets a second for 30 s. A named node is never left for a better score.
+- **Status:** each candidate with its score, round trip, loss, DERP and a recent failure (`exit-node list`, `status --json`, the
+  menu), and why the node in use was chosen, such as "beta (auto, 45 ms against alpha's 60 ms)".
+- **Not yet:** the node's DERP region and its distance from the Mac.
 
 ## Tests
 

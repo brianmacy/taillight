@@ -59,7 +59,7 @@ exit-node NAME...  send everything through the first healthy one of NAME... (nam
                    names, addresses, or auto for any other); fails over and back by itself
 exit-node auto     any healthy exit node
 exit-node off      stop using an exit node
-exit-node list     the devices that offer themselves as exit nodes
+exit-node list     the devices that offer themselves as exit nodes, in order, with auto's scores
 bypass list        what goes directly while an exit node is on
 bypass add ENTRY   add a network (17.0.0.0/8, 2620:149::/32) or `local`
 bypass remove ENTRY

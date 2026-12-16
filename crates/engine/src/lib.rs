@@ -3,11 +3,12 @@
 
 pub mod dns;
 mod failover;
+mod ping;
 pub mod plan;
 mod traffic;
 
 use std::{
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -19,6 +20,7 @@ use taillight_core::{
     dns::{PORT, TailnetDns},
     ipc::{self, Request, Response, State, Status},
     magic_dns::Records,
+    settings::AUTO,
     tunnel_settings::TunnelSettings,
     udp,
 };
@@ -54,6 +56,13 @@ const PROBE_BUSY: Duration = Duration::from_secs(2);
 const PROBE_IDLE: Duration = Duration::from_secs(10);
 /// How long a probe waits for its answer.
 const PROBE_WAIT: Duration = Duration::from_millis(1500);
+/// How often the candidate exit nodes are pinged while `auto` is wanted, and how long a ping waits.
+const PING_EVERY: Duration = Duration::from_secs(60);
+const PING_WAIT: Duration = Duration::from_secs(2);
+/// Packets a second from this Mac above which its traffic is busy: `auto` does not move flows then.
+const BUSY_RATE: u64 = 20;
+/// How long the traffic must have been below [`BUSY_RATE`] to be quiet.
+const QUIET_AFTER: Duration = Duration::from_secs(30);
 
 /// What the engine needs from macOS.
 pub trait Os: Send + Sync + 'static {
@@ -100,6 +109,10 @@ struct Shared {
     traffic: traffic::Traffic,
     /// Which exit node is used: ADR 0007.
     failover: Mutex<failover::Failover>,
+    /// Pings the candidate exit nodes.
+    pinger: ping::Pinger,
+    /// When this Mac last sent more than [`BUSY_RATE`] packets a second.
+    busy_at: Mutex<tokio::time::Instant>,
 }
 
 impl Shared {
@@ -176,6 +189,8 @@ impl Engine {
             dns: dns::Dns::default(),
             traffic: traffic::Traffic::default(),
             failover: Mutex::new(failover::Failover::default()),
+            pinger: ping::Pinger::default(),
+            busy_at: Mutex::new(tokio::time::Instant::now()),
         });
         runtime.spawn(bring_up(shared.clone()));
         Ok(Engine { runtime, shared })
@@ -342,7 +357,9 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
     let for_os = shared.clone();
     tokio::spawn(async move {
         while let Some(mut packets) = receiver.recv().await {
-            packets.retain(|packet| !for_os.dns.take_reply(packet));
+            packets.retain(|packet| {
+                !for_os.dns.take_reply(packet) && !for_os.pinger.take_reply(packet)
+            });
             if packets.is_empty() {
                 continue;
             }
@@ -454,11 +471,22 @@ async fn keep_current(shared: Arc<Shared>) {
 /// round answers if any of the exit node resolvers does; resolvers on the bypass list are not asked,
 /// and with none left the node is not judged.
 async fn watch_exit_node(shared: Arc<Shared>) {
-    let mut seen = shared.traffic.from_mac.total();
+    let mut seen = (shared.traffic.from_mac.total(), tokio::time::Instant::now());
+    let mut pinged_at: Option<tokio::time::Instant> = None;
     loop {
+        let now = tokio::time::Instant::now();
         let total = shared.traffic.from_mac.total();
-        let busy = total != seen;
-        seen = total;
+        let seconds = now.duration_since(seen.1).as_secs().max(1);
+        let busy = total.saturating_sub(seen.0) / seconds > BUSY_RATE;
+        if busy {
+            *lock(&shared.busy_at) = now;
+        }
+        seen = (total, now);
+        let wants_auto = lock(&shared.settings).exit_nodes.iter().any(|n| n == AUTO);
+        if wants_auto && ping_due(&shared, pinged_at, now) {
+            pinged_at = Some(now);
+            tokio::spawn(ping_candidates(shared.clone()));
+        }
         tokio::time::sleep(if busy { PROBE_BUSY } else { PROBE_IDLE }).await;
         let Some(node) = lock(&shared.failover).current().map(str::to_owned) else {
             continue;
@@ -490,6 +518,53 @@ async fn watch_exit_node(shared: Arc<Shared>) {
     }
 }
 
+/// Whether the candidate exit nodes are due a ping: every [`PING_EVERY`], and at once when one has
+/// never been pinged.
+fn ping_due(
+    shared: &Shared,
+    pinged_at: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> bool {
+    if pinged_at.is_none_or(|at| now.duration_since(at) >= PING_EVERY) {
+        return true;
+    }
+    let failover = lock(&shared.failover);
+    lock(&shared.status)
+        .peers
+        .iter()
+        .any(|d| d.exit_node_option && d.online && failover.unpinged(&d.id))
+}
+
+/// Pings each online exit node once, all at the same time, and makes the choice again.
+async fn ping_candidates(shared: Arc<Shared>) {
+    let (ours, nodes) = {
+        let status = lock(&shared.status);
+        let Some(me) = &status.this_device else {
+            return;
+        };
+        let nodes: Vec<(String, Ipv4Addr)> = status
+            .peers
+            .iter()
+            .filter(|d| d.exit_node_option && d.online)
+            .map(|d| (d.id.clone(), d.ipv4))
+            .collect();
+        (me.ipv4, nodes)
+    };
+    let mut pings = tokio::task::JoinSet::new();
+    for (id, ip) in nodes {
+        let shared = shared.clone();
+        pings.spawn(async move {
+            let send = |packet| shared.send_or_drop(vec![packet]);
+            let round_trip = shared.pinger.ping(&send, ours, ip, PING_WAIT).await;
+            (id, round_trip)
+        });
+    }
+    while let Some(Ok((id, round_trip))) = pings.join_next().await {
+        lock(&shared.failover).pinged(&id, round_trip);
+    }
+    shared.refresh.notify_one();
+}
+
 /// Reads the peers again, applies what changed, and updates the status.
 async fn refresh(shared: &Shared) -> Result<(), String> {
     let text = |e: tailscale::Error| e.to_string();
@@ -502,6 +577,17 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         .iter()
         .map(peer)
         .collect();
+    // The paths first: the choice of exit node prefers direct ones.
+    let paths = shared.device.peer_paths().await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "the paths to the peers are unknown");
+        Vec::new()
+    });
+    let paths: Vec<(String, PeerPath)> = paths
+        .into_iter()
+        .map(|(key, path)| (key.to_string(), path))
+        .collect();
+    let mut peers = peers;
+    add_paths(&mut peers, &paths);
     let settings = lock(&shared.settings).clone();
     // Without them, `local` keeps nothing out of the tunnel: traffic stays in rather than leaking.
     let local_networks = shared.os.local_networks().unwrap_or_else(|message| {
@@ -513,7 +599,13 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         me.tailnet_address.ipv6.addr(),
     );
     let tailnet_dns = tailnet_dns(shared, shared.device.dns_config().await.map_err(text)?);
-    let choice = lock(&shared.failover).choose(&settings, &peers, tokio::time::Instant::now());
+    let now = tokio::time::Instant::now();
+    let quiet = now.duration_since(*lock(&shared.busy_at)) >= QUIET_AFTER;
+    let (choice, exit_candidates) = {
+        let mut failover = lock(&shared.failover);
+        let choice = failover.choose(&settings, &peers, quiet, now);
+        (choice, failover.status(&settings, &peers, now))
+    };
     let plan = plan::plan(
         &settings,
         &choice,
@@ -545,16 +637,6 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         lock(&shared.applied).tunnel = Some(plan.tunnel);
     }
     let me = this_mac(peer(&me));
-    let paths = shared.device.peer_paths().await.unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "the paths to the peers are unknown");
-        Vec::new()
-    });
-    let paths: Vec<(String, PeerPath)> = paths
-        .into_iter()
-        .map(|(key, path)| (key.to_string(), path))
-        .collect();
-    let mut peers = peers;
-    add_paths(&mut peers, &paths);
     let mut records = Records::new(&tailnet_dns.magic_domains());
     if tailnet_dns.magic_dns {
         for device in std::iter::once(&me.device).chain(peers.iter().map(|p| &p.device)) {
@@ -602,6 +684,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
     *lock(&shared.status) = Status {
         users,
         exit_node_id: plan.exit_node_id.clone(),
+        exit_candidates,
         exit_nodes: settings.exit_nodes.clone(),
         magic_dns_suffix: magic_dns_suffix.unwrap_or_default(),
         ..plan::status(
