@@ -16,6 +16,7 @@ MacBook has switched, before the mini does. **No** rows are left out; each says 
 | **Sign out** | must | nothing: keys are fixed at `Device::new` | fork `login-states`: tell control the key expires now, delete the key file | 7 |
 | Key expiry: sign in again | must | not handled; expired *peers* are handled since `.3` | fork `login-states`: notice `NodeKeyExpired`, ask for the browser | 7 |
 | **Menu bar:** on/off, this device and its address, devices with copy address, exit node chooser, settings | must | none, the fork is a library | app | 3, 4, 6 |
+| **Traffic window:** live graph of Mbit/s sent, received and total; 1 min to 1 h; current, average, peak; `taillight traffic` | should | none | engine ring buffer of `traffic.rs`, a read-only IPC request, an app window | 6 |
 | **Reach peers** over the tunnel (any program, not only ours) | must | only through the fork's own netstack sockets | fork `packet-overlay`; engine moves packets | 2, 3 |
 | **Exit nodes:** list, use one, none | must | `accepted_routes` takes every peer's AllowedIPs (`ts_control/src/node.rs:417`), so every exit node's `0.0.0.0/0` goes into one table and one wins at random | fork `route-policy`: default routes only from the chosen exit node | 4 |
 | Allow local network access | must | none | our [bypass list](0003-bypass-list.md), entry `local` | 4 |

@@ -50,7 +50,7 @@ Each phase ends with a test that shows it works. Points marked **owner** need th
 | 3 | First light on the MacBook: sign in, reach a peer, on/off from menu and CLI | owner: Apple steps of ADR 0001, install, approvals, sign in; then `taillight status` shows peers and `ping` of a peer's tailnet address works | **owner** |
 | 4 | Exit nodes and the bypass list in tunnel, menu and CLI | the exit node and bypass rows of ADR 0005's soak table | |
 | 5 | Fork `dns-config`, `exit-node-dns`; MagicDNS and split DNS in the engine | resolver tests on real sockets; names resolve on the MacBook | |
-| 6 | Menu complete, start at login, connect at boot, sleep/wake, network changes; `status --json` and `whois --json` for Porthole | Porthole's viewer finds the mini through Taillight; restart test | |
+| 6 | Menu complete, start at login, connect at boot, sleep/wake, network changes; `status --json` and `whois --json` for Porthole; the traffic window | Porthole's viewer finds the mini through Taillight; restart test | |
 | 7 | Fork `login-states`, `retry-after`: sign out, approval, key expiry | fork tests on the register state machine; sign out and in on the MacBook | |
 | 8 | Switch the MacBook, 7-day soak | ADR 0005's soak table | **owner** |
 | 9 | Fork `peerapi-taildrop`; Taildrop in app and CLI | send a file each way between the MacBook and a phone | |
@@ -409,3 +409,16 @@ nothing leaves this Mac outside the tunnel.
 **Deferred** (2026-12-16) until after first light: the interim above is built and keeps DNS in the tunnel, and TCP in packet
 mode is a piece of its own (a TCP client for the engine's own use, alongside the packets macOS sends).
 
+## Phase 6: the rest of the app (tasks written so far)
+
+### Task 6.1: the traffic window
+
+**Engine:** the per-second counts of `traffic.rs` also go into a ring buffer of one hour (3600 samples of bytes and packets
+each way, with a timestamp); the log line stays. **IPC:** `Request::Traffic { since: u64 }` (seconds since the epoch) answers
+the samples after it; it is read-only, so the status service may answer it too. **CLI:** `taillight traffic [--json]` prints the
+last minute (`--json`: the samples). **App:** *Traffic…* in the menu opens a native window with a line graph of Mbit/s sent,
+received and total, each second; 5 min by default, with 1 min, 15 min and 1 h to choose; current, average and peak for each line;
+the exact values under the pointer; a legend; the system colours, so the three lines differ in light and dark mode. The window asks
+once a second while it is open; nothing runs while it is closed. **Later, if cheap:** by peer, and tailnet vs. exit node.
+**Tests:** ring buffer (wraps, `since` in the middle, empty); the request's round trip; the CLI's text; the graph's scale and
+statistics from a fixed series (the drawing itself is checked by eye).
