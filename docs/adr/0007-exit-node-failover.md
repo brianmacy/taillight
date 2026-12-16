@@ -69,15 +69,18 @@ stays in use. It has no preference list and no direct fallback. Its blackhole wi
 - Settings, choice, fail-over in place, fail-back, backoff, `block` and `direct`, and the status labels are as above. Labels read
   "mini (nas failed: no reply through it)" and "none healthy, blocking: gone not found".
 - Health: the probe *through* the node is a DNS query for the root's name servers to the `exit_node_resolvers`, sent into the
-  tunnel from our tailnet address, every 2 s while this Mac sends and every 10 s when idle; two rounds in a row without an answer
-  fail the node, so a failure under traffic is noticed in 4 to 7 s. A resolver on the bypass list is not asked; with none left the
+  tunnel from our tailnet address, to all resolvers at once. A node just chosen is probed at once (2.5 s for its first answer);
+  then every 2 s while this Mac sends anything and every 10 s when it sends nothing; an unanswered round is followed by another
+  after 1 s. Two rounds in a row without an answer fail the node: a broken node is noticed within 6 s of being chosen, and a node
+  that breaks in use within 7 s while anything is sent (build 54; build 53 took 18 s in the live test, as it waited a full
+  period first, called a curl every 5 s idle, and asked the resolvers one after the other). A resolver on the bypass list is not asked; with none left the
   node is not judged.
 - Not yet: the fork's own signals (handshake not completed, nothing received while sending, path lost, disco ping). The engine has
   `Failover::fail` for them; the fork does not report them yet.
 
 ### Scores for `auto` (build 50)
 
-- **Measure:** while `auto` is in the list, every online exit node is pinged (ICMP echo to its tailnet address, through the
+- **Measure:** while an exit node is wanted (from build 54; before, only with `auto`), every online exit node is pinged (ICMP echo to its tailnet address, through the
   tunnel) once a minute, and at once when one has never been. The last 5 pings count. The DNS probe *through* a node can only go
   through the node in use, because the fork sends all default-route traffic to the one chosen exit node; measuring the others'
   way out needs the fork's `exit-node-dns` (DNS over the node's peer API, as Go), after which the score can use it.

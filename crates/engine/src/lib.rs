@@ -20,7 +20,6 @@ use taillight_core::{
     dns::{PORT, TailnetDns},
     ipc::{self, Request, Response, State, Status},
     magic_dns::Records,
-    settings::AUTO,
     tunnel_settings::TunnelSettings,
     udp,
 };
@@ -51,12 +50,19 @@ const SIGN_IN_RETRY: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often the traffic's counts are logged, while there is traffic: often enough to see a stall in a short download.
 const TRAFFIC_LOG: Duration = Duration::from_secs(1);
-/// How often the exit node in use is probed while this Mac sends, and while it is idle: ADR 0007.
+/// How often the exit node in use is probed while this Mac sends anything, and while it sends nothing:
+/// ADR 0007.
 const PROBE_BUSY: Duration = Duration::from_secs(2);
 const PROBE_IDLE: Duration = Duration::from_secs(10);
 /// How long a probe waits for its answer.
 const PROBE_WAIT: Duration = Duration::from_millis(1500);
-/// How often the candidate exit nodes are pinged while `auto` is wanted, and how long a ping waits.
+/// How long the first probe of a node just chosen waits.
+const PROBE_FIRST_WAIT: Duration = Duration::from_millis(2500);
+/// How soon a round that went unanswered is followed by the next.
+const PROBE_RETRY: Duration = Duration::from_secs(1);
+/// How often the wait between rounds looks for a new exit node.
+const PROBE_STEP: Duration = Duration::from_millis(250);
+/// How often the exit nodes are pinged while one is wanted, and how long a ping waits.
 const PING_EVERY: Duration = Duration::from_secs(60);
 const PING_WAIT: Duration = Duration::from_secs(2);
 /// Packets a second from this Mac above which its traffic is busy: `auto` does not move flows then.
@@ -473,49 +479,96 @@ async fn keep_current(shared: Arc<Shared>) {
 async fn watch_exit_node(shared: Arc<Shared>) {
     let mut seen = (shared.traffic.from_mac.total(), tokio::time::Instant::now());
     let mut pinged_at: Option<tokio::time::Instant> = None;
+    // The node probed last, and whether its last round went unanswered.
+    let mut last: Option<String> = None;
+    let mut missed = false;
     loop {
         let now = tokio::time::Instant::now();
         let total = shared.traffic.from_mac.total();
+        let sent = total.saturating_sub(seen.0);
         let seconds = now.duration_since(seen.1).as_secs().max(1);
-        let busy = total.saturating_sub(seen.0) / seconds > BUSY_RATE;
-        if busy {
+        if sent / seconds > BUSY_RATE {
             *lock(&shared.busy_at) = now;
         }
         seen = (total, now);
-        let wants_auto = lock(&shared.settings).exit_nodes.iter().any(|n| n == AUTO);
-        if wants_auto && ping_due(&shared, pinged_at, now) {
+        if lock(&shared.settings).wants_exit_node() && ping_due(&shared, pinged_at, now) {
             pinged_at = Some(now);
             tokio::spawn(ping_candidates(shared.clone()));
         }
-        tokio::time::sleep(if busy { PROBE_BUSY } else { PROBE_IDLE }).await;
+        let pause = probe_pause(missed, sent);
+        wait_or_new_exit_node(&shared, last.as_deref(), pause).await;
         let Some(node) = lock(&shared.failover).current().map(str::to_owned) else {
+            (last, missed) = (None, false);
             continue;
         };
-        let resolvers = lock(&shared.settings).exit_node_resolvers.clone();
-        let send = |packet| shared.send_or_drop(vec![packet]);
-        let mut answered = None;
-        for ip in resolvers {
-            match shared
-                .dns
-                .probe(&send, SocketAddr::new(ip, PORT), PROBE_WAIT)
-                .await
-            {
-                Some(true) => {
-                    answered = Some(true);
-                    break;
-                }
-                Some(false) => answered = Some(false),
-                None => {}
-            }
-        }
+        // A node just chosen gets a little longer for its first answer: its path may be new.
+        let wait = if last.as_deref() == Some(node.as_str()) {
+            PROBE_WAIT
+        } else {
+            PROBE_FIRST_WAIT
+        };
+        let answered = probe_round(&shared, wait).await;
+        last = Some(node.clone());
         let Some(answered) = answered else {
+            missed = false;
             continue;
         };
+        missed = !answered;
         let now = tokio::time::Instant::now();
         if lock(&shared.failover).probed(&node, answered, now) {
+            missed = false;
             shared.refresh.notify_one();
         }
     }
+}
+
+/// How long to wait before the next round of probes: soon after one went unanswered, every
+/// [`PROBE_BUSY`] while this Mac sent anything since the last round, else every [`PROBE_IDLE`].
+fn probe_pause(missed: bool, sent: u64) -> Duration {
+    if missed {
+        PROBE_RETRY
+    } else if sent > 0 {
+        PROBE_BUSY
+    } else {
+        PROBE_IDLE
+    }
+}
+
+/// Waits `pause`, or less if the exit node in use is no longer `last`, so a new one is probed at once.
+async fn wait_or_new_exit_node(shared: &Shared, last: Option<&str>, pause: Duration) {
+    let until = tokio::time::Instant::now() + pause;
+    while tokio::time::Instant::now() < until {
+        if lock(&shared.failover).current() != last {
+            return;
+        }
+        tokio::time::sleep(PROBE_STEP.min(until - tokio::time::Instant::now())).await;
+    }
+}
+
+/// One round of probes through the exit node in use, to all its resolvers at once: whether any
+/// answered, or `None` if none could be asked through it.
+async fn probe_round(shared: &Arc<Shared>, wait: Duration) -> Option<bool> {
+    let resolvers = lock(&shared.settings).exit_node_resolvers.clone();
+    let mut probes = tokio::task::JoinSet::new();
+    for ip in resolvers {
+        let shared = shared.clone();
+        probes.spawn(async move {
+            let send = |packet| shared.send_or_drop(vec![packet]);
+            shared
+                .dns
+                .probe(&send, SocketAddr::new(ip, PORT), wait)
+                .await
+        });
+    }
+    let mut answered = None;
+    while let Some(result) = probes.join_next().await {
+        match result.ok().flatten() {
+            Some(true) => return Some(true),
+            Some(false) => answered = Some(false),
+            None => {}
+        }
+    }
+    answered
 }
 
 /// Whether the candidate exit nodes are due a ping: every [`PING_EVERY`], and at once when one has
@@ -802,6 +855,20 @@ mod tests {
     }
 
     // The extension asks from a plain thread, outside the runtime, as these tests do.
+    /// The longest from a node failing to its being failed over, with [`failover::FAILED_AFTER`] rounds.
+    #[test]
+    fn a_broken_exit_node_is_noticed_within_seconds() {
+        assert_eq!(failover::FAILED_AFTER, 2);
+        // Chosen while broken: probed at once, then again soon.
+        let chosen = PROBE_STEP + PROBE_FIRST_WAIT + probe_pause(true, 0) + PROBE_WAIT;
+        assert!(chosen <= Duration::from_secs(6), "{chosen:?}");
+        // Breaks while in use and this Mac sends even a little: a curl every 5 s is enough.
+        let in_use = probe_pause(false, 1) + PROBE_WAIT + probe_pause(true, 1) + PROBE_WAIT;
+        assert!(in_use <= Duration::from_secs(7), "{in_use:?}");
+        // Idle, nobody notices a wait.
+        assert_eq!(probe_pause(false, 0), PROBE_IDLE);
+    }
+
     #[test]
     fn login_answers_from_outside_the_runtime() {
         let runtime = runtime();
