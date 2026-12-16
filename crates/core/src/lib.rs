@@ -2,6 +2,7 @@
 //! about macOS, so it is tested with `cargo test` alone.
 
 pub mod bypass;
+pub mod ipc;
 pub mod routes;
 pub mod settings;
 

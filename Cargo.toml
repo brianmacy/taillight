@@ -22,5 +22,6 @@ taillight-core = { version = "0.1.0", path = "crates/core" }
 ipnet = { version = "2.11", features = ["serde"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde-saphyr = "3.0.0"
+serde_json = "1.0"
 tempfile = "3"
 thiserror = "2"
