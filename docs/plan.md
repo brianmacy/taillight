@@ -439,3 +439,9 @@ the exact values under the pointer; a legend; the system colours, so the three l
 once a second while it is open; nothing runs while it is closed. **Later, if cheap:** by peer, and tailnet vs. exit node.
 **Tests:** ring buffer (wraps, `since` in the middle, empty); the request's round trip; the CLI's text; the graph's scale and
 statistics from a fixed series (the drawing itself is checked by eye).
+**Done (build 58):** `core/src/traffic.rs` (the hour's ring, statistics, axis, points, the sample under the pointer),
+`Request::Traffic` (read-only, so the status service answers it too), `taillight traffic [--json]`, and
+`mac-sys/src/traffic_window.rs`: *Traffic…* in the menu while connected. The legend gives now, average and peak; 1 min, 5 min,
+15 min and 1 h to choose from; the values under the pointer; a gap where the tunnel was down; system colours, so light and dark
+mode both work. The example `traffic_window` draws a fixed series into PNGs, which is how the drawing was checked, in both modes.
+Not yet: by peer, and tailnet vs. exit node.

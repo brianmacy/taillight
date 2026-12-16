@@ -8,6 +8,7 @@ use taillight_core::{
 };
 use taillight_mac_sys::{
     menu_bar::{MenuAction, MenuEntry, MenuHandler, MenuState},
+    traffic_window::TrafficSource,
     vpn::{Manager, VpnStatus},
 };
 
@@ -29,6 +30,16 @@ impl AppMenu {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+}
+
+impl TrafficSource for AppMenu {
+    fn samples(&self, since: u64) -> Result<Vec<taillight_core::traffic::Sample>, String> {
+        let manager = run::installed()?;
+        if manager.status() != VpnStatus::Connected {
+            return Err("Taillight is disconnected".into());
+        }
+        run::ask_traffic(&manager, since)
     }
 }
 
@@ -70,6 +81,8 @@ impl MenuHandler for AppMenu {
                     ..settings
                 })
             }),
+            // The menu bar opens the window itself, on the main thread.
+            MenuAction::Traffic => Ok(()),
             MenuAction::SignIn => run::installed()
                 .and_then(|m| run::start_login(&m))
                 .map(|url| {
@@ -199,6 +212,7 @@ pub fn menu_state(tunnel: Tunnel, notice: Option<&str>) -> MenuState {
             }
             if status.state == State::Running {
                 entries.push(exit_node_menu(&status));
+                entries.push(item("Traffic…", MenuAction::Traffic));
             }
             entries.push(item("Disconnect", MenuAction::Disconnect));
             (lines, entries, status.state == State::Running)
@@ -292,8 +306,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            state.entries.last(),
-            Some(&item("Disconnect", MenuAction::Disconnect))
+            state.entries[1..],
+            [
+                item("Traffic…", MenuAction::Traffic),
+                item("Disconnect", MenuAction::Disconnect)
+            ]
         );
     }
 

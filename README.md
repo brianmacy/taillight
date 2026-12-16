@@ -54,6 +54,7 @@ install            install the tunnel and its VPN configuration (asks for approv
 up                 connect
 down               disconnect
 status [--json]    this Mac, the other devices and the exit node
+traffic [--json]   the last minute's traffic in Mbit/s: now, average and peak; the menu's Traffic… draws it
 login              sign in: opens the sign-in page in the browser
 exit-node NAME...  send everything through the first healthy one of NAME... (names, MagicDNS
                    names, addresses, or auto for any other); fails over and back by itself

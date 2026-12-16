@@ -13,6 +13,8 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, ns_string};
 
+use crate::traffic_window::{self, TrafficSource};
+
 /// How often the menu asks for the state.
 const REFRESH: Duration = Duration::from_secs(2);
 
@@ -65,10 +67,13 @@ pub enum MenuAction {
     SignIn,
     /// Want these exit nodes, in order: names and `auto`; empty for none.
     ExitNode(Vec<String>),
+    /// Open the traffic window.
+    Traffic,
 }
 
-/// The app's side of the menu. Both are called on threads other than the main thread.
-pub trait MenuHandler: Send + Sync + 'static {
+/// The app's side of the menu, and where the traffic window gets its samples. All are called on
+/// threads other than the main thread.
+pub trait MenuHandler: TrafficSource {
     /// What the menu shows now; may block for a moment.
     fn state(&self) -> MenuState;
     /// Does what the user chose.
@@ -102,6 +107,10 @@ define_class!(
                 return;
             };
             let handler = self.ivars().handler.clone();
+            if action == MenuAction::Traffic {
+                traffic_window::open(self.mtm(), handler);
+                return;
+            }
             thread::spawn(move || handler.act(action));
         }
     }

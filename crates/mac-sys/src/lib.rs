@@ -7,6 +7,7 @@ mod network_settings;
 pub mod off_main;
 pub mod os_log;
 pub mod system_extension;
+pub mod traffic_window;
 pub mod tunnel;
 pub mod vpn;
 pub mod xpc;

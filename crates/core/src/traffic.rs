@@ -126,6 +126,47 @@ pub fn axis_top(peak: f64) -> f64 {
     top
 }
 
+/// Where a line's samples go in a graph `width` × `height` points, the origin bottom left: `now` at the
+/// right edge, `span` seconds before it at the left, `top` Mbit/s at the top.
+pub fn points(
+    samples: &[Sample],
+    line: Line,
+    now: u64,
+    span: u64,
+    size: (f64, f64),
+    top: f64,
+) -> Vec<(f64, f64)> {
+    let (width, height) = size;
+    window(samples, now, span)
+        .iter()
+        .map(|s| {
+            let age = now.saturating_sub(s.at) as f64;
+            let x = width * (1.0 - age / span as f64);
+            let y = (height * s.mbits(line) / top).min(height);
+            (x, y)
+        })
+        .collect()
+}
+
+/// The sample nearest to `x` points from the left of a graph `width` points wide that shows `span`
+/// seconds up to `now`, if one is within a second of it.
+pub fn sample_at(samples: &[Sample], now: u64, span: u64, width: f64, x: f64) -> Option<Sample> {
+    if width <= 0.0 {
+        return None;
+    }
+    let age = (1.0 - x / width) * span as f64;
+    let wanted = now as f64 - age;
+    window(samples, now, span)
+        .iter()
+        .min_by(|a, b| {
+            (a.at as f64 - wanted)
+                .abs()
+                .total_cmp(&(b.at as f64 - wanted).abs())
+        })
+        .filter(|s| (s.at as f64 - wanted).abs() <= 1.0)
+        .copied()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +216,26 @@ mod tests {
         assert_eq!(window(&series, 102, 2), &series[1..]);
         assert_eq!(window(&series, 102, 60).len(), 3);
         assert!(window(&series, 500, 60).is_empty());
+    }
+
+    #[test]
+    fn points_of_a_graph_and_the_sample_under_the_pointer() {
+        let series = [
+            mbit(100, 1.0, 10.0),
+            mbit(150, 3.0, 50.0),
+            mbit(160, 2.0, 30.0),
+        ];
+        // 60 s up to 160 in 600 × 100 points, 100 Mbit/s at the top: 100 is out of the window.
+        let total = points(&series, Line::Total, 160, 60, (600.0, 100.0), 100.0);
+        assert_eq!(total, [(500.0, 53.0), (600.0, 32.0)]);
+        // Above the top is drawn at the top.
+        let clipped = points(&series, Line::Received, 160, 60, (600.0, 100.0), 20.0);
+        assert_eq!(clipped, [(500.0, 100.0), (600.0, 100.0)]);
+        assert_eq!(sample_at(&series, 160, 60, 600.0, 505.0), Some(series[1]));
+        assert_eq!(sample_at(&series, 160, 60, 600.0, 599.0), Some(series[2]));
+        // Nothing within a second of the pointer: a gap.
+        assert_eq!(sample_at(&series, 160, 60, 600.0, 300.0), None);
+        assert_eq!(sample_at(&series, 160, 60, 0.0, 0.0), None);
     }
 
     #[test]
