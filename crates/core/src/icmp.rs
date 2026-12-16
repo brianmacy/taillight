@@ -42,7 +42,12 @@ pub fn reply(packet: &[u8]) -> Option<Echo> {
     if packet.len() < IPV4_HEADER + ICMP_HEADER || packet[0] != 0x45 || packet[9] != ICMP {
         return None;
     }
-    let icmp = &packet[IPV4_HEADER..];
+    // The IP header's length, not the slice's: anything after it is padding.
+    let total = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    let icmp = packet.get(IPV4_HEADER..total)?;
+    if icmp.len() < ICMP_HEADER {
+        return None;
+    }
     if icmp[0] != ECHO_REPLY || &icmp[ICMP_HEADER..] != PAYLOAD || fold(sum(0, icmp)) != 0 {
         return None;
     }
@@ -103,5 +108,14 @@ mod tests {
         other[last] ^= 1;
         assert_eq!(reply(&other), None, "another payload or a bad checksum");
         assert_eq!(reply(&[0x45; 10]), None);
+        // Padding after the packet is not part of it.
+        let echo = Echo {
+            peer: PEER,
+            id: 2,
+            seq: 9,
+        };
+        let mut padded = answer(&request(OURS, echo));
+        padded.extend_from_slice(&[0; 6]);
+        assert_eq!(reply(&padded), Some(echo));
     }
 }

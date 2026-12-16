@@ -81,7 +81,8 @@ stays in use. It has no preference list and no direct fallback. Its blackhole wi
 ### Scores for `auto` (build 50)
 
 - **Measure:** while an exit node is wanted (from build 54; before, only with `auto`), every online exit node is pinged (ICMP echo to its tailnet address, through the
-  tunnel) once a minute, and at once when one has never been. The last 5 pings count. The DNS probe *through* a node can only go
+  tunnel) once a minute, and at once when one has never been. A node without a score gets 3 pings 300 ms apart, so it has one within about a second (build 55;
+  before, one ping a minute left it "not measured" for up to a minute). Each round is logged ("pinged an exit node"). The last 5 pings count. The DNS probe *through* a node can only go
   through the node in use, because the fork sends all default-route traffic to the one chosen exit node; measuring the others'
   way out needs the fork's `exit-node-dns` (DNS over the node's peer API, as Go), after which the score can use it.
 - **Score** (ms, lower is better): the middle round trip of the answered pings, + 25 ms through DERP, + a share of 200 ms for the

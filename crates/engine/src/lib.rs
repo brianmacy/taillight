@@ -65,6 +65,8 @@ const PROBE_STEP: Duration = Duration::from_millis(250);
 /// How often the exit nodes are pinged while one is wanted, and how long a ping waits.
 const PING_EVERY: Duration = Duration::from_secs(60);
 const PING_WAIT: Duration = Duration::from_secs(2);
+/// The time between the pings of a node without a score.
+const PING_GAP: Duration = Duration::from_millis(300);
 /// Packets a second from this Mac above which its traffic is busy: `auto` does not move flows then.
 const BUSY_RATE: u64 = 20;
 /// How long the traffic must have been below [`BUSY_RATE`] to be quiet.
@@ -588,32 +590,53 @@ fn ping_due(
         .any(|d| d.exit_node_option && d.online && failover.unpinged(&d.id))
 }
 
-/// Pings each online exit node once, all at the same time, and makes the choice again.
+/// Pings each online exit node, all at the same time, and makes the choice again: once, or
+/// [`failover::MIN_ANSWERS`] + 1 times in a row for one without a score yet, so it has one within a
+/// second or two. Logs what came back, so the log shows whether the pings work.
 async fn ping_candidates(shared: Arc<Shared>) {
     let (ours, nodes) = {
         let status = lock(&shared.status);
         let Some(me) = &status.this_device else {
             return;
         };
-        let nodes: Vec<(String, Ipv4Addr)> = status
+        let failover = lock(&shared.failover);
+        let now = tokio::time::Instant::now();
+        let nodes: Vec<(String, String, Ipv4Addr, usize)> = status
             .peers
             .iter()
             .filter(|d| d.exit_node_option && d.online)
-            .map(|d| (d.id.clone(), d.ipv4))
+            .map(|d| {
+                let count = if failover.score(&d.id, now).is_some() {
+                    1
+                } else {
+                    failover::MIN_ANSWERS + 1
+                };
+                (d.id.clone(), d.name.clone(), d.ipv4, count)
+            })
             .collect();
         (me.ipv4, nodes)
     };
     let mut pings = tokio::task::JoinSet::new();
-    for (id, ip) in nodes {
+    for (id, name, ip, count) in nodes {
         let shared = shared.clone();
         pings.spawn(async move {
             let send = |packet| shared.send_or_drop(vec![packet]);
-            let round_trip = shared.pinger.ping(&send, ours, ip, PING_WAIT).await;
-            (id, round_trip)
+            let mut round_trips = Vec::with_capacity(count);
+            for i in 0..count {
+                if i > 0 {
+                    tokio::time::sleep(PING_GAP).await;
+                }
+                round_trips.push(shared.pinger.ping(&send, ours, ip, PING_WAIT).await);
+            }
+            (id, name, ip, round_trips)
         });
     }
-    while let Some(Ok((id, round_trip))) = pings.join_next().await {
-        lock(&shared.failover).pinged(&id, round_trip);
+    while let Some(Ok((id, name, ip, round_trips))) = pings.join_next().await {
+        tracing::info!(node = %name, %ours, to = %ip, ?round_trips, "pinged an exit node");
+        let mut failover = lock(&shared.failover);
+        for round_trip in round_trips {
+            failover.pinged(&id, round_trip);
+        }
     }
     shared.refresh.notify_one();
 }
