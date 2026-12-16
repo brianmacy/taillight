@@ -1,0 +1,213 @@
+# Taillight Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use
+> checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** a Rust macOS app on the tailscale-rs fork that replaces Tailscale's app on the owner's Macs, with the fork's fixes, its
+security improvements, and a bypass list for exit nodes.
+
+**Architecture:** a Network Extension packet tunnel as a system extension runs the fork's node in packet mode; one app binary is the
+menu bar app and the CLI; settings are YAML. See [ADR 0001](adr/0001-packet-tunnel-system-extension.md).
+
+**Tech stack:** Rust 2024, the fork `tailscale` with `post-quantum-only`, `objc2` (NetworkExtension, AppKit, ServiceManagement),
+`serde` + `serde-saphyr`, `ipnet`, `tokio`, `tracing`.
+
+**Spec:** [ADR 0001](adr/0001-packet-tunnel-system-extension.md) to [ADR 0005](adr/0005-rollout.md).
+
+**Execution:** native (the design session implements each task itself), decided by the session under the owner's rule; the work is
+mostly sequential and each phase ends with its own test.
+
+## Global Constraints
+
+- Rust edition 2024. `cargo fmt` and `cargo clippy --all-targets --all-features -- -D warnings` pass on every commit.
+- `unsafe_code = "forbid"` in every crate except `mac-sys`; there each block has `// SAFETY:`.
+- No Go, no GPL, AGPL or LGPL code or crates (`cargo deny check` with Porthole's `deny.toml` licences).
+- Configuration and data in YAML. No file names hardcoded outside YAML or one `const` per crate that names the default.
+- Tests use real implementations, not mocks. Files end with a newline.
+- Commits local, author `Brian Macy <24964308+brianmacy@users.noreply.github.com>`. No push, tag, PR, install or change on the mini
+  without the owner's yes through the main session.
+- No tailnet names, IP addresses of the owner's devices, keys or work details in either repository.
+- The fork: one change set per branch, each off upstream `main`; gap-design's branches are not touched.
+
+## Review Focus
+
+1. **A bypass entry written loosely** (`17.1.2.3/8`, ` 17.0.0.0/8 `, `17/8`): cleared host bits are accepted with a notice; `17/8`
+   is refused because Rust's parser and people disagree on it — Task 0.2.
+2. **A bypass entry that overlaps a subnet route or the tailnet:** the tailnet and subnet routes always win — Task 0.3.
+3. **A settings file broken by hand:** the last valid settings stay in force and the error names the line — Task 0.2.
+4. **A crash or kill during a save:** the old file stays whole — Task 0.2.
+5. **An exit node without IPv6:** `::/0` still enters the tunnel — Task 0.3.
+
+## Phases
+
+Each phase ends with a test that shows it works. Points marked **owner** need the owner, through the main session.
+
+| Phase | What | Test that ends it | Needs |
+|---|---|---|---|
+| 0 | Workspace; `core`: settings YAML, bypass list, tunnel routes | `cargo test -p taillight-core` | |
+| 1 | Fork: `packet-overlay`, `route-policy`, `status-api` | fork tests: a packet put into the overlay comes out of WireGuard to the right peer; route choice per exit node | |
+| 2 | `mac-sys`, `tunnel`, `app` skeleton; packaging with entitlements; IPC messages | ad-hoc signed bundle passes `codesign --verify --deep --strict`, `plutil -lint`; IPC round trip in a unit test | |
+| 3 | First light on the MacBook: sign in, reach a peer, on/off from menu and CLI | owner: Apple steps of ADR 0001, install, approvals, sign in; then `taillight status` shows peers and `ping` of a peer's tailnet address works | **owner** |
+| 4 | Exit nodes and the bypass list in tunnel, menu and CLI | the exit node and bypass rows of ADR 0005's soak table | |
+| 5 | Fork `dns-config`, `exit-node-dns`; MagicDNS and split DNS in the engine | resolver tests on real sockets; names resolve on the MacBook | |
+| 6 | Menu complete, start at login, connect at boot, sleep/wake, network changes; `status --json` and `whois --json` for Porthole | Porthole's viewer finds the mini through Taillight; restart test | |
+| 7 | Fork `login-states`, `retry-after`: sign out, approval, key expiry | fork tests on the register state machine; sign out and in on the MacBook | |
+| 8 | Switch the MacBook, 7-day soak | ADR 0005's soak table | **owner** |
+| 9 | Fork `peerapi-taildrop`; Taildrop in app and CLI | send a file each way between the MacBook and a phone | |
+| 10 | Notarized disk image, updates; the mini | ADR 0005's safety net tried on the MacBook; then the mini | **owner** |
+
+Phases 1 and 2 do not depend on each other. Phase 3 needs both. Phase 5 needs phase 3.
+
+---
+
+## Phase 0: the workspace and `core`
+
+### File structure
+
+| File | Responsibility |
+|---|---|
+| `Cargo.toml` | workspace, lints, shared dependencies |
+| `config/defaults.yaml` | the settings of a new install (ADR 0003's example) |
+| `crates/core/Cargo.toml` | package `taillight-core` |
+| `crates/core/src/lib.rs` | module list, re-exports |
+| `crates/core/src/settings.rs` | `Settings`, YAML load/validate/save |
+| `crates/core/src/bypass.rs` | `BypassEntry`, parsing one entry |
+| `crates/core/src/routes.rs` | tailnet ranges, CIDR subtraction, `tunnel_routes` |
+
+### Task 0.1: Workspace
+
+**Files:** create `Cargo.toml`, `.gitignore`, `crates/core/Cargo.toml`, `crates/core/src/lib.rs`, `README.md`.
+
+- [ ] **Step 1:** workspace `Cargo.toml` with `resolver = "3"`, `members = ["crates/*"]`, `[workspace.package]` edition 2024,
+  version `0.1.0`, license `Apache-2.0`, `publish = false`; lints as Porthole's (`missing_docs = "warn"`, `unsafe_code = "forbid"`,
+  `unsafe_op_in_unsafe_fn = "deny"`, clippy `undocumented_unsafe_blocks = "deny"`).
+- [ ] **Step 2:** `crates/core` with `ipnet` (serde feature), `serde`, `serde-saphyr`, `thiserror`; dev: `tempfile`.
+- [ ] **Step 3:** `cargo build && cargo clippy --all-targets --all-features -- -D warnings` → no output but `Finished`.
+- [ ] **Step 4:** commit "Start the workspace".
+
+### Task 0.2: Settings and bypass entries
+
+**Interfaces — produces:**
+
+```rust
+// bypass.rs
+pub enum BypassEntry { Local, Net(ipnet::IpNet) }
+pub enum Notice { HostBitsCleared { written: String, used: ipnet::IpNet } }
+pub enum EntryError { NotANetwork(String), WholeFamily(ipnet::IpNet), InsideTailnet(ipnet::IpNet) }
+pub fn parse_entry(text: &str) -> Result<(BypassEntry, Option<Notice>), EntryError>;
+
+// settings.rs
+pub struct Settings { pub exit_node: String, pub accept_routes: bool, pub accept_dns: bool, pub bypass: Vec<BypassEntry> }
+pub struct SettingsError { pub line: Option<usize>, pub kind: SettingsErrorKind }
+pub enum SettingsErrorKind { Yaml(String), Entry(EntryError), DuplicateLocal, TooMany(usize) }
+pub const MAX_BYPASS: usize = 256;
+impl Settings {
+    pub fn defaults() -> Settings;                                  // parses config/defaults.yaml (include_str!)
+    pub fn from_yaml(text: &str) -> Result<(Settings, Vec<Notice>), SettingsError>;
+    pub fn to_yaml(&self) -> String;
+    pub fn load(path: &Path) -> Result<(Settings, Vec<Notice>), LoadError>;   // LoadError: Io | Settings
+    pub fn save(&self, path: &Path) -> std::io::Result<()>;        // temp file in the same folder, fsync, rename
+}
+```
+
+- [ ] **Step 1: failing tests** in `bypass.rs` and `settings.rs`:
+  - `parse_entry("17.0.0.0/8")` → `Net(17.0.0.0/8)`, no notice; `" 17.0.0.0/8 "` the same (trimmed).
+  - `parse_entry("17.1.2.3/8")` → `Net(17.0.0.0/8)` with `HostBitsCleared`.
+  - `parse_entry("1.2.3.4")` → `Net(1.2.3.4/32)`; `parse_entry("2620:149::1")` → `/128`.
+  - `parse_entry("local")` → `Local`; `"LOCAL"` → `NotANetwork`.
+  - `"0.0.0.0/0"`, `"::/0"` → `WholeFamily`; `"100.100.0.0/16"`, `"fd7a:115c:a1e0::/64"`, `"100.0.0.0/8"` → `InsideTailnet`
+    (overlap either way); `"17/8"`, `"apple"` → `NotANetwork`.
+  - `Settings::defaults()` equals ADR 0003's example: empty exit node, both flags true, `local` and the four Apple ranges.
+  - `from_yaml(defaults().to_yaml())` round-trips.
+  - A file with `bypass: [local, "17.0.0.0/8", "bogus"]` on its own lines → `SettingsError { line: Some(4), Entry(NotANetwork) }`
+    (1-based line of the entry).
+  - Two `local` → `DuplicateLocal`; 257 entries → `TooMany(257)`; missing keys take the defaults; unknown keys are an error.
+  - `save` then `load` round-trips; after `save`, no temp file is left in the folder; saving over a file whose folder is read-only
+    fails and leaves the old file unchanged.
+- [ ] **Step 2:** `cargo test -p taillight-core` → the new tests fail to compile.
+- [ ] **Step 3:** implement. Lines come from scanning the text for each entry's position (serde-saphyr gives no spans for sequence
+  items); the YAML is small.
+- [ ] **Step 4:** `cargo test -p taillight-core` → pass; fmt and clippy clean.
+- [ ] **Step 5:** commit "Read, check and write the settings and the bypass list".
+
+### Task 0.3: The tunnel's routes
+
+**Interfaces — consumes:** `BypassEntry`. **Produces:**
+
+```rust
+// routes.rs
+pub const TAILNET_V4: ipnet::Ipv4Net;   // 100.64.0.0/10
+pub const TAILNET_V6: ipnet::Ipv6Net;   // fd7a:115c:a1e0::/48
+pub const LINK_LOCAL: [ipnet::IpNet; 2]; // 169.254.0.0/16, fe80::/10
+pub fn subtract(net: ipnet::IpNet, holes: &[ipnet::IpNet]) -> Vec<ipnet::IpNet>;   // sorted, minimal
+pub struct RouteInputs<'a> {
+    pub exit_node: bool,
+    pub subnet_routes: &'a [ipnet::IpNet],   // already filtered by accept_routes
+    pub bypass: &'a [BypassEntry],
+    pub local_networks: &'a [ipnet::IpNet],  // this Mac's interfaces, not the tunnel
+}
+pub struct Routes { pub included: Vec<ipnet::IpNet>, pub excluded: Vec<ipnet::IpNet> }
+pub fn tunnel_routes(inputs: &RouteInputs) -> Routes;
+```
+
+- [ ] **Step 1: failing tests:**
+  - `subtract(10.0.0.0/8, [10.1.0.0/16])` → the 8 networks `10.0.0.0/16, 10.2.0.0/15, 10.4.0.0/14, … 10.128.0.0/9`, and their union
+    plus the hole is `10.0.0.0/8` again (property check over 200 random cases with a fixed seed, no new crate: a small LCG).
+  - `subtract(x, [x])` → empty; `subtract(x, [])` → `[x]`; a hole outside → `[x]`; a hole larger than `x` → empty.
+  - No exit node: `included` = tailnet v4, tailnet v6, subnet routes; `excluded` empty, whatever the bypass list says.
+  - Exit node, bypass `[local, 17.0.0.0/8]`, local `[192.168.1.0/24]`: `included` adds `0.0.0.0/0` and `::/0`; `excluded` =
+    `17.0.0.0/8`, `192.168.1.0/24`, `169.254.0.0/16`, `fe80::/10`.
+  - Exit node, subnet route `17.5.0.0/16`, bypass `17.0.0.0/8`: `excluded` is `subtract(17.0.0.0/8, [17.5.0.0/16])` (8 networks),
+    and `17.5.0.0/16` stays in `included`.
+  - Exit node, local network `100.101.0.0/16` (a hotel that uses the shared range): it is subtracted from `excluded` too.
+  - Exit node, bypass without `local`: `LINK_LOCAL` and the local networks are not excluded.
+  - Output lists are sorted and without duplicates.
+- [ ] **Step 2:** run → fail. **Step 3:** implement. **Step 4:** run → pass; fmt, clippy.
+- [ ] **Step 5:** commit "Work out the tunnel's routes from the settings".
+
+---
+
+## Phase 1: the fork
+
+Each task is a branch off `upstream/main` in `tsr-app-fork`, then merged into the local `app-next` (fork `origin/main` + ours).
+Tests run with `cargo test -p <crate>` in the fork; fmt and clippy as the fork's `CONTRIBUTING.md` says.
+
+### Task 1.1: `packet-overlay`
+
+**Produces (fork, `src/lib.rs`):**
+
+```rust
+pub struct PacketTunnel { pub tx: PacketSender, pub rx: PacketReceiver }   // raw IPv4/IPv6 packets
+impl Device { pub async fn packet_tunnel(&self) -> Result<PacketTunnel, Error>; }
+impl PacketSender { pub async fn send(&self, packets: Vec<bytes::BytesMut>) -> Result<(), Error>; }
+impl PacketReceiver { pub async fn recv(&mut self) -> Option<Vec<bytes::BytesMut>>; }
+```
+
+- Inbound: packets for the node's own tailnet addresses go to the packet transport once one exists, instead of the netstack.
+  Outbound: what the embedder sends is routed by the overlay router as the netstack's packets are.
+- `100.100.100.100/32` and `fd7a:115c:a1e0::53/128` stay routed to the netstack (`Loopback`), for MagicDNS in phase 5.
+- **Tests:** in `ts_runtime`, two runtimes joined by the data plane's in-memory underlay as the existing tests do; a UDP/IPv4 and an
+  IPv6 packet sent into A's tunnel arrive at B's tunnel unchanged; a packet to an address no peer has is dropped; a packet to
+  100.100.100.100 does not leave.
+
+### Task 1.2: `route-policy`
+
+**Produces:** `pub struct RoutePrefs { pub exit_node: Option<NodeId>, pub accept_subnet_routes: bool }`,
+`Device::set_route_prefs(RoutePrefs)`, and on `NodeInfo`: `pub fn offers_exit_node(&self) -> bool` (both default routes in AllowedIPs,
+as Go's `tsaddr.ContainsExitRoutes`), `pub subnet_routes: Vec<IpNet>` (primary routes minus the node's own addresses and the default
+routes).
+
+- Ported from Go's `ipn/ipnlocal` peer route selection: a peer's own addresses always; its default routes only if it is the chosen
+  exit node; its other primary routes only with `accept_subnet_routes`.
+- **Tests:** a netmap of three peers (one exit node, one subnet router, one plain) gives the expected outbound table for each of the
+  four combinations of prefs; choosing an exit node that goes offline keeps the routes (traffic stops, as in Go, rather than leaking).
+
+### Task 1.3: `status-api`
+
+**Produces:** `Device::status() -> Status` with self and peers: id, name, DNS name, OS, user, addresses, online, last seen,
+`offers_exit_node`, subnet routes, current path (direct address / DERP region) when `path-changes` provides it; and the login state.
+Enough for `taillight status --json` in Go's field names (phase 6).
+
+- **Tests:** status of a runtime fed a recorded netmap (the fork's existing serde test data) lists the peers with the right fields.
+
+Phases 2 to 10 get their detailed tasks here when they are next.
