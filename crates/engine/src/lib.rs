@@ -3,6 +3,7 @@
 
 pub mod dns;
 pub mod plan;
+mod traffic;
 
 use std::{
     net::SocketAddr,
@@ -45,6 +46,8 @@ const AUTH_POLL: Duration = Duration::from_secs(2);
 const SIGN_IN_RETRY: Duration = Duration::from_secs(5);
 /// How long stopping may take before the engine's tasks are dropped.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often the traffic's counts are logged, while there is traffic: often enough to see a stall in a short download.
+const TRAFFIC_LOG: Duration = Duration::from_secs(1);
 
 /// What the engine needs from macOS.
 pub trait Os: Send + Sync + 'static {
@@ -88,6 +91,7 @@ struct Shared {
     applied: Mutex<Applied>,
     refresh: Notify,
     dns: dns::Dns,
+    traffic: traffic::Traffic,
 }
 
 impl Shared {
@@ -149,6 +153,7 @@ impl Engine {
             applied: Mutex::new(Applied::default()),
             refresh: Notify::new(),
             dns: dns::Dns::default(),
+            traffic: traffic::Traffic::default(),
         });
         runtime.spawn(bring_up(shared.clone()));
         Ok(Engine { runtime, shared })
@@ -240,10 +245,18 @@ impl Engine {
                 None => for_tailnet.push(packet),
             }
         }
-        if !for_tailnet.is_empty()
-            && let Err(message) = self.shared.send(for_tailnet)
-        {
-            tracing::debug!(%message, "packets from macOS were not taken");
+        if !for_tailnet.is_empty() {
+            let (count, bytes) = (for_tailnet.len(), for_tailnet.iter().map(Vec::len).sum());
+            let started = std::time::Instant::now();
+            let sent = self.shared.send(for_tailnet);
+            let took = started.elapsed();
+            self.shared
+                .traffic
+                .from_mac
+                .record(count, bytes, took, sent.is_err());
+            if let Err(message) = sent {
+                tracing::debug!(%message, "packets from macOS were not taken");
+            }
         }
     }
 
@@ -303,15 +316,37 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
             if packets.is_empty() {
                 continue;
             }
-            if let Err(message) = for_os.os.write_packets(&packets) {
+            let bytes = packets.iter().map(Vec::len).sum();
+            let started = std::time::Instant::now();
+            let written = for_os.os.write_packets(&packets);
+            let took = started.elapsed();
+            for_os
+                .traffic
+                .to_mac
+                .record(packets.len(), bytes, took, written.is_err());
+            if let Err(message) = written {
                 tracing::warn!(%message, "packets for macOS were not taken");
             }
         }
     });
+    tokio::spawn(log_traffic(shared.clone()));
     refresh(shared).await?;
     shared.phase.send_replace(Phase::Running);
     tokio::spawn(keep_current(shared.clone()));
     Ok(())
+}
+
+/// Logs the traffic's counts every few seconds while there is traffic, to see where a slow transfer waits.
+async fn log_traffic(shared: Arc<Shared>) {
+    let mut every = tokio::time::interval(TRAFFIC_LOG);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        every.tick().await;
+        let (to_mac, from_mac) = (shared.traffic.to_mac.take(), shared.traffic.from_mac.take());
+        if to_mac.packets + from_mac.packets > 0 {
+            tracing::info!(target: "taillight_engine::traffic", "to the Mac: {to_mac}; from the Mac: {from_mac}");
+        }
+    }
 }
 
 /// Whether an error stands until something changes: what control said about this device.

@@ -1,6 +1,6 @@
 # ADR 0004: Speed against Tailscale's own app
 
-- **Status:** open, 2026-12-16. Taillight is measured; Tailscale's own app on the same path is not yet.
+- **Status:** open, 2026-12-16. Downloads are still slower than with Tailscale's own app.
 
 ## Target
 
@@ -31,6 +31,15 @@ The MacBook on Wi-Fi; the peer is a NAS on another subnet of the same house, rea
 | Download, 33 MB | 45 Mbit/s (other runs 29 and 79 Mbit/s: the Wi-Fi varies) | not yet |
 | Tunnel process | about 5% CPU during the download; memory 230 MB, then 295 MB and 363 MB after downloads, not returned | not yet |
 
+Build 36, the same way (after the two fixes below):
+
+| | Taillight build 36 | Tailscale's own app 1.106.4 |
+|---|---|---|
+| Warm round trip | 5.1 ms | 4.5 ms |
+| On DERP after an idle spell | 0–0.25 s in 3 of 3 trials | 0 s |
+| Download, 33 MB | 30–156 Mbit/s over 9 runs, median about 80 | 134.9 Mbit/s (one run) |
+| Tunnel process | 24% CPU, 34–37 MB, flat | 72% CPU, 80 MB |
+
 ## Found and fixed
 
 - **5 s on DERP after an idle spell.** A direct path that a probe's pong proved was only used at the next probe round, every
@@ -41,15 +50,35 @@ The MacBook on Wi-Fi; the peer is a NAS on another subnet of the same house, rea
   has its own pool (`Tunnel::write_packets`, `Tunnel::set_settings`). To check after installing: memory stays flat over repeated
   downloads.
 
-## Not the cause
+## Not the cause of the slow downloads
+
+- **Full UDP socket buffers.** `netstat -s -p udp` counts datagrams dropped for full socket buffers, without root. Over 5
+  downloads of 41 to 87 Mbit/s, none were dropped; 594 were, during a download of 156 Mbit/s. The fork leaves the buffers at
+  macOS's default (786 kB), where Go asks for 7 MB: worth doing, but not what slows the slow runs.
+- **A standing queue.** Pings during a download take 3–9 ms, as without one.
 
 - **CPU.** The extension used about 5% of a core while downloading, so the packet path is not bound by computation.
 - **The packet path between macOS and the engine.** Packets cross in batches both ways (`readPackets`, `writePackets`), with one
   copy each way.
 
+## Seen, not yet explained
+
+- **macOS refused whole batches.** On build 34, `writePackets` refused three batches of 639, 486 and 126 packets within a second
+  (`packets for macOS were not taken` in the log): over 1,200 packets lost at once. Not seen on build 36 so far.
+- **Batches of hundreds of packets.** The writer to macOS can only get such batches when it has fallen behind, so there are
+  stalls in which packets pile up and then go out in a burst. Downloads that vary 5x without loss at the socket or a standing
+  queue fit stalls.
+
+Since build 37 the engine logs, every second while there is traffic, for each direction: packets, bytes, batches and the
+largest, the time spent handing them on (to macOS or to the tailnet) and the longest, and what was refused (`traffic` lines in
+the log). That shows where a slow download waits.
+
 ## Still to do
 
-- Measure Tailscale's own app with the same script, and fill in the table.
+- Several runs of Tailscale's own app, as for Taillight, to set the Wi-Fi's spread against the difference.
+- Build 37: downloads with the `traffic` lines, to find the stalls.
+- If the writes to macOS are the stall: write to the tunnel's file descriptor in batches, as Tailscale's own app does, instead
+  of `writePackets`.
 - Update the fork to `0.8.0+brianmacy.10`, whose packet queues are bounded, and measure again.
 - If downloads stay slower: a profile of the extension during a download (`sample` needs root), and the UDP socket's buffer
   sizes and batching in the fork.
