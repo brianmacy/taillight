@@ -1,0 +1,15 @@
+[package]
+name = "taillight-client"
+description = "Asks a running Taillight about its tailnet, from another app of the same team"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+taillight-core.workspace = true
+taillight-mac-sys.workspace = true
+thiserror.workspace = true

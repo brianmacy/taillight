@@ -301,14 +301,27 @@ pub fn register() -> &'static AnyClass {
 }
 
 /// Runs the system extension with `handler` as its engine. Call once, from `main`.
-pub fn run(handler: impl TunnelHandler) -> ! {
+/// `serve` runs once the extension has started, before the main thread is handed to dispatch: it may start
+/// the extension's own services.
+pub fn run(handler: impl TunnelHandler, serve: impl FnOnce()) -> ! {
     if HANDLER.set(Box::new(handler)).is_err() {
         panic!("the tunnel's engine is set once per process");
     }
     register();
     // SAFETY: called once, before handing the main thread to dispatch.
     unsafe { NEProvider::startSystemExtensionMode() };
+    serve();
     dispatch2::dispatch_main()
+}
+
+/// The extension's Mach service: `NetworkExtension.NEMachServiceName` in its Info.plist, which macOS registers
+/// for it. `None` outside an extension.
+pub fn mach_service_name() -> Option<String> {
+    let bundle = objc2_foundation::NSBundle::mainBundle();
+    let extension = bundle.objectForInfoDictionaryKey(&NSString::from_str("NetworkExtension"))?;
+    let extension = extension.downcast::<NSDictionary>().ok()?;
+    let name = extension.objectForKey(&NSString::from_str("NEMachServiceName"))?;
+    Some(name.downcast::<NSString>().ok()?.to_string())
 }
 
 #[cfg(test)]

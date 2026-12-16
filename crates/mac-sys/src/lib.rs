@@ -9,3 +9,4 @@ pub mod os_log;
 pub mod system_extension;
 pub mod tunnel;
 pub mod vpn;
+pub mod xpc;

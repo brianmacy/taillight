@@ -21,6 +21,7 @@ cc = "1.14"
 taillight-core = { version = "0.1.0", path = "crates/core" }
 taillight-mac-sys = { version = "0.1.0", path = "crates/mac-sys" }
 taillight-engine = { version = "0.1.0", path = "crates/engine" }
+taillight-client = { version = "0.1.0", path = "crates/client" }
 # The fork, branch app-next, beside this repository until pushing it is approved; then a git tag.
 tailscale = { path = "../tsr-app-fork" }
 

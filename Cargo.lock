@@ -2777,6 +2777,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "taillight-client"
+version = "0.1.0"
+dependencies = [
+ "taillight-core",
+ "taillight-mac-sys",
+ "thiserror",
+]
+
+[[package]]
 name = "taillight-core"
 version = "0.1.0"
 dependencies = [
@@ -2816,6 +2825,7 @@ dependencies = [
  "objc2-network-extension",
  "objc2-system-extensions",
  "taillight-core",
+ "thiserror",
 ]
 
 [[package]]

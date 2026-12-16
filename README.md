@@ -79,6 +79,13 @@ built-in command, hence the full path):
 /usr/bin/log show --info --last 1h --predicate 'subsystem == "com.brianmacy.taillight"'
 ```
 
+**Other apps.** Apps signed by the same team can ask the running Taillight for its status (state, this Mac, the devices and
+their owners) with the `taillight-client` crate, without running the CLI. The extension serves this on its Mach service
+(`TEAM.com.brianmacy.taillight.tunnel`, its `NEMachServiceName`), and XPC checks both ends' signatures: the extension answers only
+the team's apps, and the crate talks only to the team's extension. The service only reads; signing in and out and the settings
+stay with the Taillight app. Without Taillight, or while its extension is not running, `status()` fails at once with
+`Unavailable`.
+
 ## Licence
 
 Apache-2.0. The fork of tailscale-rs is BSD-3-Clause.

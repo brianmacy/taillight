@@ -9,6 +9,14 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 /// tunnel of different builds fail clearly instead of misreading each other.
 pub const VERSION: u32 = 2;
 
+/// The extension's Mach service, after the team id and a dot: other apps of the team ask it for the status.
+pub const SERVICE: &str = "com.brianmacy.taillight.tunnel";
+
+/// The name of the extension's Mach service for the team `team_id`.
+pub fn service_name(team_id: &str) -> String {
+    format!("{team_id}.{SERVICE}")
+}
+
 /// The largest message either side reads.
 pub const MAX_MESSAGE: usize = 1 << 20;
 
@@ -30,6 +38,11 @@ pub enum Request {
 }
 
 impl Request {
+    /// Whether other apps may ask it through the Mach service: only what reads.
+    pub fn reads_only(&self) -> bool {
+        matches!(self, Request::Status)
+    }
+
     /// The request's name, as sent, for logs: without the settings it may carry.
     pub fn name(&self) -> &'static str {
         match self {

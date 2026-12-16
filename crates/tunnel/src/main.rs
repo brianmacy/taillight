@@ -5,18 +5,19 @@ mod log;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
-    sync::{Arc, PoisonError, RwLock},
+    sync::{Arc, OnceLock, PoisonError, RwLock},
 };
 
 use ipnet::IpNet;
 use taillight_core::{
-    ipc::{self, Response},
+    ipc::{self, Request, Response},
     tunnel_settings::TunnelSettings,
 };
 use taillight_engine::{Engine, Os};
 use taillight_mac_sys::{
     host, interfaces,
     tunnel::{self, StartOptions, Tunnel, TunnelHandler},
+    xpc,
 };
 
 /// Where the node's keys are kept, under the sandbox container's home.
@@ -43,10 +44,46 @@ impl Os for MacOs {
     }
 }
 
-/// The engine while the tunnel runs. Messages and packets read it; only start and stop write it.
-#[derive(Default)]
+/// The engine while the tunnel runs. Messages and packets read it; only start and stop write it. The app's
+/// messages and those of the Mach service share it.
+#[derive(Default, Clone)]
 struct Handler {
-    engine: RwLock<Option<Engine>>,
+    engine: Arc<RwLock<Option<Engine>>>,
+}
+
+impl Handler {
+    /// Answers another app of the team, through the Mach service: only what reads.
+    fn read_only(&self, message: &[u8]) -> Vec<u8> {
+        match ipc::decode::<Request>(message) {
+            Ok(request) if request.reads_only() => self.message(message.to_vec()),
+            Ok(request) => ipc::encode(&Response::Error {
+                message: format!("`{}` is for the Taillight app only", request.name()),
+            }),
+            Err(e) => ipc::encode(&Response::Error {
+                message: e.to_string(),
+            }),
+        }
+    }
+}
+
+/// The Mach service, for the life of the process.
+static SERVICE: OnceLock<xpc::Listener> = OnceLock::new();
+
+/// Answers other apps of the team that ask for the status, as Porthole does. The team is the service name's
+/// first label, as macOS requires of a sandboxed extension's services (its app group).
+fn serve(handler: Handler) {
+    let Some(name) = tunnel::mach_service_name() else {
+        tracing::warn!("no Mach service in the Info.plist: other apps can't ask for the status");
+        return;
+    };
+    let team = name.split('.').next().unwrap_or_default();
+    let requirement = xpc::same_team(team);
+    SERVICE.get_or_init(|| {
+        xpc::listen(&name, &requirement, move |message| {
+            handler.read_only(message)
+        })
+    });
+    tracing::info!(service = name, "serving the status to the team's apps");
 }
 
 fn state_dir() -> Result<PathBuf, String> {
@@ -119,5 +156,47 @@ impl TunnelHandler for Handler {
 
 fn main() {
     log::init();
-    tunnel::run(Handler::default())
+    let handler = Handler::default();
+    let service = handler.clone();
+    tunnel::run(handler, move || serve(service))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn answer(handler: &Handler, request: &Request) -> Response {
+        ipc::decode(&handler.read_only(&ipc::encode(request))).unwrap()
+    }
+
+    #[test]
+    fn other_apps_may_only_read() {
+        let handler = Handler::default();
+        // Status reaches the engine: here there is none.
+        let Response::Error { message } = answer(&handler, &Request::Status) else {
+            panic!("no engine, no status")
+        };
+        assert!(message.contains("no engine"), "{message}");
+        for request in [
+            Request::Login,
+            Request::Logout,
+            Request::Apply {
+                settings_yaml: String::new(),
+            },
+        ] {
+            let Response::Error { message } = answer(&handler, &request) else {
+                panic!("{} answered", request.name())
+            };
+            assert_eq!(
+                message,
+                format!("`{}` is for the Taillight app only", request.name())
+            );
+        }
+        let Response::Error { message } =
+            ipc::decode(&handler.read_only(b"{\"version\": 1, \"request\": \"status\"}")).unwrap()
+        else {
+            panic!("an old message answered")
+        };
+        assert!(message.contains("version 1"), "{message}");
+    }
 }
