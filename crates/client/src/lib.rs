@@ -116,13 +116,55 @@ pub fn owner<'a>(status: &'a Status, device: &Device) -> Option<&'a User> {
     status.users.iter().find(|user| user.id == device.user_id)
 }
 
+/// A Taillight in this process that answers as the extension does, over XPC: for the tests of apps that use
+/// this crate.
+pub mod testing {
+    use std::time::Duration;
+
+    use taillight_core::ipc::{self, Request, Response};
+    use taillight_mac_sys::xpc::Anonymous;
+
+    use crate::{Client, Status};
+
+    /// Answers until dropped.
+    pub struct Taillight(Anonymous);
+
+    impl Taillight {
+        /// Answers the status with `answer`: a status, or why there is none (as a stopped tunnel says).
+        pub fn serve(
+            answer: impl Fn() -> Result<Status, String> + Send + Sync + 'static,
+        ) -> Taillight {
+            Taillight(Anonymous::serve(move |message| {
+                let response = match ipc::decode::<Request>(message) {
+                    Ok(Request::Status) => match answer() {
+                        Ok(status) => Response::Status(Box::new(status)),
+                        Err(message) => Response::Error { message },
+                    },
+                    Ok(request) => Response::Error {
+                        message: format!("`{}` is for the Taillight app only", request.name()),
+                    },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                };
+                ipc::encode(&response)
+            }))
+        }
+
+        /// A client that asks this Taillight.
+        pub fn client(&self, timeout: Duration) -> Client {
+            Client::at(self.0.endpoint().clone(), timeout)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use taillight_mac_sys::xpc::Anonymous;
 
-    use super::*;
+    use super::{testing::Taillight, *};
 
     const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -167,49 +209,28 @@ mod tests {
         }
     }
 
-    /// A service that answers each request as `answer` says, in the same messages as the extension.
-    fn taillight(
-        answer: impl Fn(Request) -> Response + Send + Sync + 'static,
-    ) -> (Anonymous, Client) {
-        let service = Anonymous::serve(move |message| match ipc::decode::<Request>(message) {
-            Ok(request) => ipc::encode(&answer(request)),
-            Err(e) => ipc::encode(&Response::Error {
-                message: e.to_string(),
-            }),
-        });
-        let client = Client::at(service.endpoint().clone(), PATIENCE);
-        (service, client)
-    }
-
     #[test]
     fn the_status_comes_over_xpc() {
-        let (_service, client) = taillight(|request| match request {
-            Request::Status => Response::Status(Box::new(status())),
-            _ => Response::Error {
-                message: "only status".into(),
-            },
-        });
-        let answer = client.status().unwrap();
+        let taillight = Taillight::serve(|| Ok(status()));
+        let answer = taillight.client(PATIENCE).status().unwrap();
         assert_eq!(answer, status());
         assert!(is_connected(&answer));
     }
 
     #[test]
     fn a_stopped_taillight_says_so() {
-        let (_service, client) = taillight(|_| Response::Error {
-            message: "the tunnel has no engine".into(),
-        });
+        let taillight = Taillight::serve(|| Err("the tunnel has no engine".into()));
         assert_eq!(
-            client.status(),
+            taillight.client(PATIENCE).status(),
             Err(Error::Refused("the tunnel has no engine".into()))
         );
-        let (_service, client) = taillight(|_| {
-            Response::Status(Box::new(Status {
+        let taillight = Taillight::serve(|| {
+            Ok(Status {
                 state: State::Stopped,
                 ..Status::default()
-            }))
+            })
         });
-        assert!(!is_connected(&client.status().unwrap()));
+        assert!(!is_connected(&taillight.client(PATIENCE).status().unwrap()));
     }
 
     #[test]
