@@ -1,4 +1,4 @@
-# ADR 0004: Speed against Tailscale's own app
+# ADR 0006: Speed against Tailscale's own app
 
 - **Status:** decided 2026-12-16: Taillight is not slower than Tailscale's own app. Measured again after each change.
 

@@ -1,0 +1,73 @@
+# ADR 0007: Exit node "auto" with fail-over
+
+- **Status:** decided 2026-12-16; to build in phase 4 (task 4.3).
+- **Why:** with Tailscale's own app, rolling outages of an exit node end in broken connections and a tunnel that has to be
+  restarted. The exit node must be chosen and changed without the user, and a failed one noticed within seconds.
+
+## Decision
+
+### Settings
+
+```yaml
+exit_nodes: [nas, mini, auto]   # tried in this order; `auto` means any other healthy exit node
+when_no_exit_node: block        # block | direct
+```
+
+- `exit_nodes` is an ordered preference list of names or tailnet addresses, and the word `auto`. An empty list means no exit node.
+  The old `exit_node: NAME` is read as `exit_nodes: [NAME]`.
+- CLI: `taillight exit-node auto` (sets `[auto]`), `exit-node NAME…`, `exit-node off`. The menu shows *Auto* and the nodes.
+- Status and menu show the node in use and why: "nas (first choice)", "mini (nas failed 14:02: no reply through it)",
+  "none: all exit nodes down, traffic blocked".
+
+### Choosing
+
+1. Candidates are peers that offer both default routes, in the list's order; `auto` stands for the rest.
+2. A candidate is **healthy** when its health checks pass (below). The first healthy one in the list's order is used.
+3. Within `auto`, the one with the best measured path is used: direct before DERP, then the lowest latency. A different one
+   replaces the one in use only if it is clearly better, by Go's rule for DERP home regions: at least 10 ms and a third faster,
+   measured over at least 15 s. A failure is not subject to this.
+
+### Health
+
+Several signals, so that one lost packet is not a failure. While it is in use, the exit node is **failed** when either:
+
+- we sent through it and got nothing back for 5 s: no WireGuard handshake completed within the handshake's retries, or no
+  packet received from it while sending (WireGuard's own keepalive rule); or
+- two consecutive probes failed: a disco ping to the node, and a probe *through* it (a DNS query or a TCP connect to a fixed
+  outside address, sent with the exit node's default route), every 2 s while traffic flows and every 10 s when idle.
+
+It is also failed at once when its path is lost (the path discoverer has neither a direct path nor DERP for it).
+
+The netmap's "offline" alone does not fail a node that is in use and whose probes pass, because control and DERP outages leave
+the netmap stale while the data path works. It only keeps an offline node from being chosen.
+
+### Fail-over and fail-back
+
+- On failure the next healthy candidate is used **in place**: only the exit node in `RoutePrefs` changes. The VPN and the tunnel
+  stay up, the tunnel's settings are not set again (the default routes already point into the tunnel), and flows through the
+  old node are reset by their ends. It is logged and shown as a short notice.
+- A node that failed is tried again after 30 s, then with backoff to 5 min. The preferred one is used again after it has been
+  healthy for 60 s straight.
+
+### None healthy
+
+- `block` (the default): the default routes stay in the tunnel and the engine drops what would leave through an exit node, as Go's
+  `UnresolvedExitNodeID` does. Tailnet traffic and the bypass list still work. The menu shows "Exit node: none healthy, blocking".
+- `direct`: the tunnel's settings are set without the default routes until a node is healthy again, so traffic leaves the
+  normal way. The menu says so.
+- Either way, it recovers by itself as soon as a candidate passes its checks.
+
+## How this goes further than Go
+
+Go's `--exit-node=auto:any` takes the node that control's suggestion or the nearest DERP region gives (`suggestExitNodeUsingDERP`
+in `ipn/ipnlocal/local.go`), picking among the peers that the netmap says are reachable. It looks again when the netmap or the
+network changes. It does not measure whether the node forwards traffic, so a node that is online in the netmap but not forwarding
+stays in use. It has no preference list and no direct fallback. Its blackhole without a node is the same as our `block`.
+
+## Tests
+
+- Unit (engine, pure): the choice for a list and a table of health states; hysteresis; fail-back timing; `block` and `direct`.
+- Fork: the health signals from real endpoints in the fork's test harness (no handshake, no reply, path lost).
+- Live, with two exit nodes on the tailnet: stop the first node's `tailscaled`, block its UDP, let it flap every 20 s, stop both,
+  and cut this Mac off from control and DERP while the direct path stays up. Measure the time from the failure to traffic through
+  the second node; the target is under 10 s, aiming for 5.
