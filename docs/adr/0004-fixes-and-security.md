@@ -12,13 +12,13 @@ changes compared with Tailscale's app 1.106.
 | | Tailscale's app 1.106 | Taillight | In the fork since |
 |---|---|---|---|
 | **A peer blocked by macOS's firewall** ("Block all incoming") | opens its one socket again and forgets every peer's path, so all peers stall; the fix is in open pull requests (tailscale/tailscale#23123, #23124) | only the blocked peer gets a second socket on the same port, connected to its address; every other peer keeps its path ([Porthole ADR 0017, step 2b](https://github.com/brianmacy/porthole/blob/main/docs/adr/0017-finding-a-direct-path.md#2b-repairing-one-peer)) | `.9` |
-| **Post-quantum WireGuard** | hybrid handshake if control allows; classical fallback | built with `post-quantum-only`: the classical handshake is not in the program | `.1` |
+| **Post-quantum WireGuard** | hybrid handshake if control allows; classical fallback | built with `post-quantum-only`: the classical handshake is not in the program. The engine's `post_quantum` tests don't build without it; a classical initiation (recorded from a build that has it) gets no answer, and the hybrid handshake completes. Peers older than 1.106, or with hybrid turned off by the tailnet's policy, can't connect: status marks them and the log warns. **Builds up to 37 did not turn the feature on and had the classical fallback**; on from build 40 | `.1` |
 | Handshake floods | cookies and rate limits | the same, by rate | `.2` |
 | A dead direct path | given up after 6.5 s | the same | `.3` |
 | Disco from strangers; malformed disco | ignored | ignored; no crash | `.3` |
 | Expired peers | cut off | cut off | `.3` |
 | A fixed UDP port, path-change log | 41641 | its own port, so a router rule can match it; every path change logged | `.9` |
-| **The node's actors waiting for each other** (the mini's hang of 2026-12-15) | n/a | must be fixed first: Taillight carries all of a Mac's traffic, so a frozen bus would cut the Mac off, not only Porthole | `.10`, in progress by gap-design |
+| **The node's actors waiting for each other** (the mini's hang of 2026-12-15) | n/a | fixed: every bus message says whether it merges, drops or waits (`BusMessage`), packet queues are bounded, and reconnects to control no longer lock up. Packets from macOS wait for space, as Go's TUN reader does | `.10` |
 
 Taillight needs **`.10` or later**. Until a tag has our own change sets, it builds from `app-next` (ADR 0002), which is `main` of
 the day plus them.
@@ -36,13 +36,13 @@ the day plus them.
 
 | | Tailscale's app | Taillight |
 |---|---|---|
-| **Local control interface** | a LocalAPI that local programs reach | none. The menu and the CLI reach the tunnel only through `sendProviderMessage`, which macOS allows only to our signed app |
+| **Local control interface** | a LocalAPI that local programs reach | no control from outside. The menu and the CLI reach the tunnel through `sendProviderMessage`, which macOS allows only to our signed app. Other apps of the same Developer ID team (Porthole) may only *read* the status, over the extension's Mach service: both ends check the other's code signature, and every other request is refused |
 | **The extension** | not sandboxed (as far as we know) | sandboxed: network and its own container only, see [ADR 0001](0001-packet-tunnel-system-extension.md#signing-and-entitlements) |
 | **The node's keys** | the Keychain | a file of mode 0600 in the extension's container, owned by root, written in one step (fork `atomic-key-file`). On a Mac with FileVault it is encrypted at rest. Moving it into the Keychain is a later change, see below |
 | **Telemetry** | logs and metrics to Tailscale | none: no log upload, no posture, no metrics |
 | **Logs** | its own files | `os_log` under `com.brianmacy.taillight`. No keys, no auth URLs with tokens, no packet contents. Addresses of peers at debug level only |
 | **Code** | Go and Swift | Rust; `unsafe` only in `mac-sys`, each block with `// SAFETY:` |
-| **Dependencies** | | `cargo deny check` and `cargo audit` before each release, as Porthole |
+| **Dependencies** | | `cargo deny check` and `cargo audit` before each release, as Porthole. Not set up yet: with CI, phase 10 |
 | **IPv6 while an exit node is on** | sent through the exit node | the same, and never directly unless on the bypass list ([ADR 0003](0003-bypass-list.md)) |
 
 ## Not chosen
@@ -52,3 +52,9 @@ the day plus them.
   the MacBook's soak, with its own test.
 - **Pinning the address family or interface** of the fork's sockets: the fork already sends from one fixed port; macOS keeps a packet
   tunnel's own sockets out of the tunnel.
+
+## Checked against the code (2026-12-16)
+
+Post-quantum-only was claimed but not on (fixed, above), the local interface row missed the read-only status service, and the
+dependency checks are not set up yet. The rest holds: `unsafe` only in `mac-sys`; the extension's entitlements have the sandbox;
+no log line has a URL or a key; no telemetry; the key file is written in one step with mode 0600 (fork `atomic-key-file`).
