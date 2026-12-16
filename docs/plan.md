@@ -268,4 +268,59 @@ inside out (ad-hoc without `package/signing.yaml`), and runs `codesign --verify 
 the app only answers `taillight version`. `@TEAM_ID@` and `@VERSION@` in the plists and entitlements are filled in at build time.
 **Done:** the script exits 0 with ad-hoc signing; both bundles show ADR 0001's entitlements.
 
-Phase 3 (first light) needs the owner's Apple steps; it gets its tasks when those are done.
+## Phase 3: first light
+
+The code is written while the owner does the Apple steps; only task 3.5 waits for them.
+
+### File structure
+
+| File | Responsibility |
+|---|---|
+| `crates/engine/src/lib.rs` | `Engine`: runs the fork's `Device` in packet mode, signs in, keeps routes and the tunnel's settings current, answers IPC |
+| `crates/engine/src/plan.rs` | pure: peers + settings + local networks → `RoutePrefs`, `TunnelSettings`, the exit node's name |
+| `crates/mac-sys/src/interfaces.rs` | the Mac's own networks (`getifaddrs`), for `local` in the bypass list |
+| `crates/mac-sys/src/vpn.rs` | app side: `NETunnelProviderManager` load or create, save, start, stop, `sendProviderMessage` |
+| `crates/mac-sys/src/system_extension.rs` | `OSSystemExtensionRequest` activation, waiting for the user's approval |
+| `crates/tunnel/src/main.rs` | `TunnelHandler` over `Engine`; `Os` over `mac_sys::tunnel::Tunnel` |
+| `crates/app/src/cli.rs` | `taillight install | up | down | status [--json] | login | exit-node NAME|off | version` |
+
+### Task 3.1: engine
+
+**Produces:** `trait Os { set_settings(&TunnelSettings), write_packets(&[Vec<u8>]), local_networks() -> Vec<IpNet> }`;
+`Engine::start(os, settings_yaml: Option<&str>, state_dir: &Path) -> Result<Engine, String>`, `message(&[u8]) -> Vec<u8>`,
+`packets_from_os(Vec<Vec<u8>>)`, `stop()`. The fork comes in as a path dependency on `../tsr-app-fork` (branch `app-next`) until the
+owner approves pushing it; then a git dependency on a tag.
+Decisions:
+- `start` returns at once; the tunnel is up but carries nothing (`TunnelHandler::start` returns `Ok(None)`) until the device is
+  signed in and has addresses. Then the engine sets the real settings. macOS's start does not wait on a browser.
+- Status is a snapshot, refreshed every 5 s and after each `Apply`; a refresh that changes `RoutePrefs` or `TunnelSettings` applies
+  them. (The fork has no netmap watch yet.)
+- **An exit node that is set but not found** (renamed, gone, not offering) keeps the default routes in the tunnel, where nothing
+  answers: traffic stops rather than leaking out of the tunnel. Status shows the name with "(not found)".
+- DNS stays off (`dns: None`) until phase 5 brings MagicDNS; until then the Mac's own resolvers are used.
+**Tests (plan.rs):** exit node found by name, MagicDNS name and address; not found keeps default routes in; subnet routes only
+with `accept_routes`; status sorted by name.
+
+### Task 3.2: tunnel over the engine
+
+`TunnelHandler::start` returns `Result<Option<TunnelSettings>, String>`; `None` means bare settings (no addresses, no routes).
+State lives in the extension's sandbox container (`$HOME/Library/Application Support/Taillight/keys.json`).
+**Test:** mac-sys unit test: bare settings have no IPv4, IPv6 or DNS settings.
+
+### Task 3.3: app side of macOS
+
+`system_extension::activate() -> Result<Activation, String>` (`Activated`, `NeedsApproval`, `NeedsReboot`);
+`vpn::Manager::load_or_create()`, `save_settings(yaml)`, `start()`, `stop()`, `status()`, `send(&[u8]) -> Result<Vec<u8>, String>`.
+**Test:** compiles; the configuration dictionary round-trips the settings text. The real test is task 3.5.
+
+### Task 3.4: CLI and a first menu
+
+CLI as in the file table; `status --json` in the app's own shape for now (Go's shape comes in phase 6). The menu: Connect /
+Disconnect, Sign in, the device's address, Quit.
+**Test:** argument parsing table; `status` output for a `Status` fixture.
+
+### Task 3.5 (owner): first light
+
+After the Apple steps: `package/build.sh --release`, copy to `/Applications`, `taillight install`, approve, `taillight up`,
+`taillight login`, approve the device; `taillight status` lists peers; `ping` a peer's tailnet address.
+
