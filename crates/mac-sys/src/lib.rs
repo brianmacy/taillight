@@ -1,5 +1,6 @@
 //! Every macOS call. The only crate with unsafe code, behind functions that are safe to call.
 
+pub mod host;
 pub mod interfaces;
 pub mod menu_bar;
 mod network_settings;

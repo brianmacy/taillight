@@ -94,6 +94,8 @@ pub struct Status {
     pub users: Vec<User>,
     /// The tailnet's MagicDNS domain, such as `example.ts.net`; empty if unknown.
     pub magic_dns_suffix: String,
+    /// Why the tunnel stopped, when it stopped on its own; empty otherwise.
+    pub problem: String,
 }
 
 /// A user of the tailnet.
@@ -246,6 +248,7 @@ mod tests {
                     display_name: "Someone".into(),
                 }],
                 magic_dns_suffix: "example.ts.net".into(),
+                problem: String::new(),
             })),
         ] {
             assert_eq!(decode::<Response>(&encode(&response)).unwrap(), response);

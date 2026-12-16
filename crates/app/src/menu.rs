@@ -167,7 +167,7 @@ pub fn menu_state(tunnel: Tunnel, notice: Option<&str>) -> MenuState {
             false,
         ),
         Tunnel::Up(status) => {
-            let mut lines = vec![cli::state_text(status.state).to_string()];
+            let mut lines = vec![cli::state_line(&status)];
             if let Some(me) = &status.this_device {
                 lines.push(format!("{}  {}", me.name, me.ipv4));
             }

@@ -39,6 +39,10 @@ const KEY_FILE: &str = "keys.json";
 const REFRESH: Duration = Duration::from_secs(5);
 /// How long a login request waits for the engine to reach control.
 const LOGIN_WAIT: Duration = Duration::from_secs(15);
+/// How often the sign-in state is read while signing in.
+const AUTH_POLL: Duration = Duration::from_secs(2);
+/// The pause before signing in again after an error that can pass.
+const SIGN_IN_RETRY: Duration = Duration::from_secs(5);
 /// How long stopping may take before the engine's tasks are dropped.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -50,6 +54,8 @@ pub trait Os: Send + Sync + 'static {
     fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), String>;
     /// The Mac's own networks, for `local` in the bypass list.
     fn local_networks(&self) -> Result<Vec<IpNet>, String>;
+    /// The name the device registers with, as Tailscale's own app names it.
+    fn host_name(&self) -> Option<String>;
 }
 
 /// Where the engine is.
@@ -57,6 +63,8 @@ pub trait Os: Send + Sync + 'static {
 enum Phase {
     Starting,
     NeedsLogin(String),
+    /// Signed in; an admin of the tailnet has yet to approve the device.
+    NeedsApproval,
     Running,
     Failed(String),
 }
@@ -122,10 +130,12 @@ impl Engine {
             .build()
             .map_err(|e| format!("can't start the engine's threads: {e}"))?;
         let key_file = state_dir.join(KEY_FILE);
+        let host_name = os.host_name();
         let device = runtime
             .block_on(async {
                 let mut config = Config::default_with_key_file(&key_file).await?;
                 config.client_name = Some(CLIENT_NAME.into());
+                config.requested_hostname = host_name;
                 Device::new(&config, None).await
             })
             .map_err(|e| format!("the engine did not start: {e}"))?;
@@ -192,8 +202,12 @@ impl Engine {
         status.state = match &*self.shared.phase.borrow() {
             Phase::Starting => State::Starting,
             Phase::NeedsLogin(_) => State::NeedsLogin,
+            Phase::NeedsApproval => State::NeedsMachineAuth,
             Phase::Running => State::Running,
-            Phase::Failed(_) => State::Stopped,
+            Phase::Failed(problem) => {
+                status.problem.clone_from(problem);
+                State::Stopped
+            }
         };
         status
     }
@@ -246,6 +260,9 @@ fn login_answer(runtime: &Runtime, phase: &watch::Sender<Phase>, wait: Duration)
     });
     match phase.borrow().clone() {
         Phase::NeedsLogin(url) => Response::NeedsLogin { url },
+        Phase::NeedsApproval => Response::Error {
+            message: "signed in; an admin of the tailnet has to approve this Mac".into(),
+        },
         Phase::Running => Response::Ok,
         Phase::Failed(message) => Response::Error { message },
         Phase::Starting => Response::Error {
@@ -268,13 +285,7 @@ async fn bring_up(shared: Arc<Shared>) {
 
 async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
     let text = |e: tailscale::Error| e.to_string();
-    if let AuthState::NotAuthorized(url) = shared.device.is_authorized().await.map_err(text)? {
-        shared
-            .phase
-            .send_replace(Phase::NeedsLogin(url.to_string()));
-    }
-    // Returns once the device is signed in and the first netmap has come.
-    shared.device.self_node().await.map_err(text)?;
+    sign_in(shared).await?;
     let PacketTunnel {
         sender,
         mut receiver,
@@ -296,6 +307,63 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
     shared.phase.send_replace(Phase::Running);
     tokio::spawn(keep_current(shared.clone()));
     Ok(())
+}
+
+/// Whether an error stands until something changes: what control said about this device.
+fn is_final(error: &tailscale::Error) -> bool {
+    matches!(
+        error,
+        tailscale::Error::AuthKeyRejected
+            | tailscale::Error::RegistrationRejected(_)
+            | tailscale::Error::NodeKeyExpired
+    )
+}
+
+/// The phase for an auth state while signing in; `None` once authorized, when the netmap is awaited.
+fn sign_in_phase(state: &AuthState) -> Option<Phase> {
+    match state {
+        AuthState::NotAuthorized(url) => Some(Phase::NeedsLogin(url.to_string())),
+        AuthState::NeedsApproval => Some(Phase::NeedsApproval),
+        AuthState::Authorized => None,
+    }
+}
+
+/// Returns once the device is signed in and the first netmap has come, trying again after errors
+/// that can pass (the network, control restarting) and keeping the phase current meanwhile.
+async fn sign_in(shared: &Arc<Shared>) -> Result<(), String> {
+    loop {
+        let result = tokio::select! {
+            result = shared.device.self_node() => result.map(|_| ()),
+            error = follow_auth(shared) => Err(error),
+        };
+        match result {
+            Ok(()) => return Ok(()),
+            Err(e) if is_final(&e) => return Err(e.to_string()),
+            Err(e) => {
+                tracing::warn!(error = %e, "signing in failed; trying again");
+                tokio::time::sleep(SIGN_IN_RETRY).await;
+            }
+        }
+    }
+}
+
+/// Keeps the phase in step with control's answer on authorization; returns only an error.
+async fn follow_auth(shared: &Arc<Shared>) -> tailscale::Error {
+    loop {
+        match shared.device.is_authorized().await {
+            Ok(state) => {
+                if let Some(phase) = sign_in_phase(&state) {
+                    shared.phase.send_if_modified(|current| {
+                        let changed = *current != phase;
+                        *current = phase;
+                        changed
+                    });
+                }
+            }
+            Err(e) => return e,
+        }
+        tokio::time::sleep(AUTH_POLL).await;
+    }
 }
 
 /// Refreshes every few seconds and after each change of the settings.
@@ -517,6 +585,41 @@ mod tests {
             });
             assert_eq!(login_answer(&runtime, &phase, LOGIN_WAIT), Response::Ok);
         });
+    }
+
+    #[test]
+    fn sign_in_follows_control() {
+        assert_eq!(
+            sign_in_phase(&AuthState::NotAuthorized(
+                "https://login.example/a/1".parse().unwrap()
+            )),
+            Some(Phase::NeedsLogin("https://login.example/a/1".into()))
+        );
+        assert_eq!(
+            sign_in_phase(&AuthState::NeedsApproval),
+            Some(Phase::NeedsApproval)
+        );
+        assert_eq!(sign_in_phase(&AuthState::Authorized), None);
+    }
+
+    #[test]
+    fn only_what_control_said_stops_signing_in() {
+        assert!(is_final(&tailscale::Error::NodeKeyExpired));
+        assert!(is_final(&tailscale::Error::AuthKeyRejected));
+        assert!(is_final(&tailscale::Error::RegistrationRejected(
+            "no".into()
+        )));
+        assert!(!is_final(&tailscale::Error::Timeout));
+    }
+
+    #[test]
+    fn approval_is_a_login_answer() {
+        let runtime = runtime();
+        let phase = watch::Sender::new(Phase::NeedsApproval);
+        assert!(matches!(
+            login_answer(&runtime, &phase, LOGIN_WAIT),
+            Response::Error { message } if message.contains("approve")
+        ));
     }
 
     #[test]

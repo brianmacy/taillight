@@ -15,7 +15,7 @@ use taillight_core::{
 };
 use taillight_engine::{Engine, Os};
 use taillight_mac_sys::{
-    interfaces,
+    host, interfaces,
     tunnel::{self, StartOptions, Tunnel, TunnelHandler},
 };
 
@@ -36,6 +36,10 @@ impl Os for MacOs {
 
     fn local_networks(&self) -> Result<Vec<IpNet>, String> {
         interfaces::local_networks().map_err(|e| e.to_string())
+    }
+
+    fn host_name(&self) -> Option<String> {
+        host::host_name()
     }
 }
 

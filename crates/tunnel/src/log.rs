@@ -35,7 +35,8 @@ struct Line {
 
 impl Visit for Line {
     fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
-        if field.name() == "message" {
+        // A field named `message` besides the event's own reads as a field.
+        if field.name() == "message" && self.message.is_empty() {
             let _ = write!(self.message, "{value:?}");
         } else {
             let _ = write!(self.fields, " {}={value:?}", field.name());
@@ -126,10 +127,15 @@ mod tests {
         let marker = format!("taillight-tunnel-test-{}", std::process::id());
         tracing::subscriber::with_default(OsLog::new(&TEST_LOG), || {
             tracing::error!(reason = "boom", "{marker}");
+            tracing::error!(message = "the cause", "{marker} with two messages");
             tracing::warn!(target: "ts_control", "{marker} from the fork");
             tracing::info!(target: "ts_control", "{marker} fork chatter");
         });
         assert!(in_system_log(&format!("{marker} reason=boom"), 20));
+        assert!(in_system_log(
+            &format!("{marker} with two messages message=the cause"),
+            20
+        ));
         assert!(in_system_log(
             &format!("ts_control: {marker} from the fork"),
             20

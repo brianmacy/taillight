@@ -181,25 +181,27 @@ pub(crate) fn up() -> Result<(), String> {
         ));
     }
     let status = ask_status(&manager)?;
-    println!("{}", cli::state_text(status.state));
+    println!("{}", cli::state_line(&status));
     Ok(())
 }
 
 fn status(json: bool) -> Result<(), String> {
     let manager = installed()?;
-    let status = match manager.status() {
-        VpnStatus::Connected => ask_status(&manager)?,
-        _ => Status {
+    let connected = manager.status() == VpnStatus::Connected;
+    let status = if connected {
+        ask_status(&manager)?
+    } else {
+        Status {
             state: State::Stopped,
             ..Status::default()
-        },
+        }
     };
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
         );
-    } else if status.state == State::Stopped {
+    } else if !connected {
         println!("Disconnected");
     } else {
         print!("{}", cli::format_status(&status));

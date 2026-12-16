@@ -116,9 +116,19 @@ pub fn state_text(state: State) -> &'static str {
     }
 }
 
+/// The state as a line, with why the tunnel stopped if it says.
+pub fn state_line(status: &Status) -> String {
+    let state = state_text(status.state);
+    if status.problem.is_empty() {
+        state.to_string()
+    } else {
+        format!("{state}: {}", status.problem)
+    }
+}
+
 /// The status as text: the state, then one line per device, this Mac first.
 pub fn format_status(status: &Status) -> String {
-    let mut out = String::from(state_text(status.state));
+    let mut out = state_line(status);
     if let Some(exit) = &status.exit_node {
         let _ = write!(out, ", exit node {exit}");
     }
@@ -302,6 +312,27 @@ mod tests {
         assert_eq!(
             format_exit_nodes(&none),
             "No device offers itself as an exit node\n"
+        );
+    }
+
+    #[test]
+    fn a_stopped_tunnel_says_why() {
+        let status = Status {
+            state: State::Stopped,
+            problem: "control says the node key has expired".into(),
+            ..Status::default()
+        };
+        assert_eq!(
+            format_status(&status),
+            "Stopped: control says the node key has expired\n"
+        );
+        let waiting = Status {
+            state: State::NeedsMachineAuth,
+            ..Status::default()
+        };
+        assert_eq!(
+            state_line(&waiting),
+            "Waiting for an admin to approve this Mac"
         );
     }
 
