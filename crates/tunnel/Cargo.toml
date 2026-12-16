@@ -14,5 +14,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+ipnet.workspace = true
+taillight-engine.workspace = true
 taillight-core.workspace = true
 taillight-mac-sys.workspace = true

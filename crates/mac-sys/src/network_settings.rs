@@ -12,17 +12,22 @@ use taillight_core::tunnel_settings::{DnsSettings, TunnelSettings};
 /// What the VPN's details in System Settings show as the server: MagicDNS's address.
 const REMOTE_ADDRESS: &str = "100.100.100.100";
 
-/// The settings to hand to `setTunnelNetworkSettings`.
-pub(crate) fn network_settings(
-    settings: &TunnelSettings,
-) -> Retained<NEPacketTunnelNetworkSettings> {
+/// Settings that carry nothing: no addresses, routes or DNS, while the device is not signed in yet.
+pub(crate) fn bare_settings() -> Retained<NEPacketTunnelNetworkSettings> {
     // SAFETY: a fresh object, given a valid address string.
-    let ns = unsafe {
+    unsafe {
         NEPacketTunnelNetworkSettings::initWithTunnelRemoteAddress(
             NEPacketTunnelNetworkSettings::alloc(),
             &NSString::from_str(REMOTE_ADDRESS),
         )
-    };
+    }
+}
+
+/// The settings to hand to `setTunnelNetworkSettings`.
+pub(crate) fn network_settings(
+    settings: &TunnelSettings,
+) -> Retained<NEPacketTunnelNetworkSettings> {
+    let ns = bare_settings();
     let v4 = ipv4_settings(settings);
     let v6 = ipv6_settings(settings);
     let mtu = NSNumber::new_u16(settings.mtu);
@@ -213,6 +218,17 @@ mod tests {
         for dns in [true, false] {
             let settings = sample(dns);
             assert_eq!(read_back(&network_settings(&settings)), settings);
+        }
+    }
+
+    #[test]
+    fn bare_settings_carry_nothing() {
+        let ns = bare_settings();
+        // SAFETY: getters on an object made above.
+        unsafe {
+            assert!(ns.IPv4Settings().is_none());
+            assert!(ns.IPv6Settings().is_none());
+            assert!(ns.DNSSettings().is_none());
         }
     }
 

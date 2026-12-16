@@ -299,13 +299,15 @@ Decisions:
   answers: traffic stops rather than leaking out of the tunnel. Status shows the name with "(not found)".
 - DNS stays off (`dns: None`) until phase 5 brings MagicDNS; until then the Mac's own resolvers are used.
 **Tests (plan.rs):** exit node found by name, MagicDNS name and address; not found keeps default routes in; subnet routes only
-with `accept_routes`; status sorted by name.
+with `accept_routes`; status sorted by name. **Done:** 6 tests pass; the fork's `status-api` also re-exports `NodeStatus`.
 
 ### Task 3.2: tunnel over the engine
 
 `TunnelHandler::start` returns `Result<Option<TunnelSettings>, String>`; `None` means bare settings (no addresses, no routes).
 State lives in the extension's sandbox container (`$HOME/Library/Application Support/Taillight/keys.json`).
-**Test:** mac-sys unit test: bare settings have no IPv4, IPv6 or DNS settings.
+**Test:** mac-sys unit test: bare settings have no IPv4, IPv6 or DNS settings. `interfaces::local_networks` (getifaddrs) leaves
+out loopback, point-to-point links and IPv6 link-local; if it fails, `local` keeps nothing out (traffic stays in).
+**Done:** mac-sys has 7 unit tests and 1 integration test, all passing; the bundle builds with the engine inside.
 
 ### Task 3.3: app side of macOS
 

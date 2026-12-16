@@ -22,12 +22,12 @@ use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString,
 };
 use objc2_network_extension::{
-    NEPacketTunnelProvider, NEProvider, NEProviderStopReason, NETunnelProvider,
-    NETunnelProviderProtocol,
+    NEPacketTunnelNetworkSettings, NEPacketTunnelProvider, NEProvider, NEProviderStopReason,
+    NETunnelProvider, NETunnelProviderProtocol,
 };
 use taillight_core::tunnel_settings::TunnelSettings;
 
-use crate::network_settings::network_settings;
+use crate::network_settings::{bare_settings, network_settings};
 
 /// The provider's Objective-C class name, which the extension's `Info.plist` names.
 pub const CLASS_NAME: &str = "TaillightTunnelProvider";
@@ -50,9 +50,14 @@ pub struct StartOptions {
 
 /// The engine's side of the tunnel. Set once per process, by [`run`].
 pub trait TunnelHandler: Send + Sync + 'static {
-    /// Starts the engine and returns the tunnel's first network settings. `tunnel` stays valid until
-    /// [`stop`](Self::stop), for writing packets and changing the settings later.
-    fn start(&self, tunnel: Tunnel, options: StartOptions) -> Result<TunnelSettings, String>;
+    /// Starts the engine and returns the tunnel's first network settings, or `None` for settings that carry nothing
+    /// yet (no addresses, routes or DNS). `tunnel` stays valid until [`stop`](Self::stop), for writing packets and
+    /// changing the settings later.
+    fn start(
+        &self,
+        tunnel: Tunnel,
+        options: StartOptions,
+    ) -> Result<Option<TunnelSettings>, String>;
     /// Stops the engine. The tunnel is gone once this returns.
     fn stop(&self);
     /// Answers a message from the app (see `taillight_core::ipc`).
@@ -183,7 +188,10 @@ unsafe impl Sync for Tunnel {}
 impl Tunnel {
     /// Applies new network settings, and waits until macOS has.
     pub fn set_settings(&self, settings: &TunnelSettings) -> Result<(), String> {
-        let ns = network_settings(settings);
+        self.apply(&network_settings(settings))
+    }
+
+    fn apply(&self, ns: &NEPacketTunnelNetworkSettings) -> Result<(), String> {
         let (sender, receiver) = mpsc::channel();
         let done = RcBlock::new(move |error: *mut NSError| {
             // A send fails only when the caller stopped waiting, which it has already reported.
@@ -192,7 +200,7 @@ impl Tunnel {
         // SAFETY: valid settings and handler; macOS copies the handler.
         unsafe {
             self.0
-                .setTunnelNetworkSettings_completionHandler(Some(&ns), Some(&done))
+                .setTunnelNetworkSettings_completionHandler(Some(ns), Some(&done))
         };
         receiver
             .recv_timeout(REPLY_TIMEOUT)
@@ -241,8 +249,10 @@ fn family(packet: &[u8]) -> Option<i32> {
 
 fn start(tunnel: &Tunnel, options: StartOptions) -> Result<(), String> {
     let handler = HANDLER.get().ok_or("the tunnel has no engine")?;
-    let settings = handler.start(tunnel.clone(), options)?;
-    tunnel.set_settings(&settings)?;
+    match handler.start(tunnel.clone(), options)? {
+        Some(settings) => tunnel.set_settings(&settings)?,
+        None => tunnel.apply(&bare_settings())?,
+    }
     READING.store(true, Ordering::SeqCst);
     read_next(tunnel.clone());
     Ok(())

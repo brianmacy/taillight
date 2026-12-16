@@ -43,7 +43,7 @@ pub trait Os: Send + Sync + 'static {
     /// Hands packets from the tailnet to macOS.
     fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), String>;
     /// The Mac's own networks, for `local` in the bypass list.
-    fn local_networks(&self) -> Vec<IpNet>;
+    fn local_networks(&self) -> Result<Vec<IpNet>, String>;
 }
 
 /// Where the engine is.
@@ -265,7 +265,11 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         .map(peer)
         .collect();
     let settings = lock(&shared.settings).clone();
-    let local_networks = shared.os.local_networks();
+    // Without them, `local` keeps nothing out of the tunnel: traffic stays in rather than leaking.
+    let local_networks = shared.os.local_networks().unwrap_or_else(|message| {
+        tracing::warn!(%message, "the Mac's own networks are unknown");
+        Vec::new()
+    });
     let addresses = (
         me.tailnet_address.ipv4.addr(),
         me.tailnet_address.ipv6.addr(),
