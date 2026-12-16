@@ -329,3 +329,24 @@ Disconnect, Sign in, the device's address, Quit.
 After the Apple steps: `package/build.sh --release`, copy to `/Applications`, `taillight install`, approve, `taillight up`,
 `taillight login`, approve the device; `taillight status` lists peers; `ping` a peer's tailnet address.
 
+## Phase 4: exit nodes and the bypass list
+
+The engine already applies both (task 3.1). What is left is choosing them.
+
+### Task 4.1: CLI
+
+`exit-node list` (the peers that offer, `*` on the one in use), `bypass list | add ENTRY | remove ENTRY | reload`,
+`routes on|off` (other devices' subnet routes), `dns on|off` (the tailnet's DNS). Every change goes through one `apply`: the
+settings are checked by a round trip through `Settings::from_yaml` (so the file's rules hold: no duplicate `local`, at most 256
+entries), written to the file in one step, saved into the VPN configuration, and sent to the tunnel if it is up. A file with an
+error is not applied; `bypass reload` says which line.
+**Tests:** parsing table for the new commands; `bypass add` of a duplicate or a refused entry changes nothing; `remove` of a missing
+entry is an error; host bits are cleared with a notice.
+
+### Task 4.2: menu
+
+An *Exit Node* submenu: *None*, then each peer that offers itself, offline ones disabled, a check mark on the one in use. The
+menu's actions carry data (`ExitNode(Option<String>)`), so the menu bar keeps each build's actions in a list and a click finds its
+action by the item's tag. *Settings → Bypass* (ADR 0003) comes with the settings window in phase 6.
+**Tests:** the submenu for a status with two exit nodes, one in use and one offline.
+
