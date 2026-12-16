@@ -23,7 +23,13 @@ taillight-mac-sys = { version = "0.1.0", path = "crates/mac-sys" }
 taillight-engine = { version = "0.1.0", path = "crates/engine" }
 taillight-client = { version = "0.1.0", path = "crates/client" }
 # The fork, branch app-next, beside this repository until pushing it is approved; then a git tag.
-tailscale = { path = "../tsr-app-fork" }
+# Post-quantum only: the classical WireGuard handshake is not in the program (ADR 0004). The engine's test
+# `post_quantum` fails if it is.
+tailscale = { path = "../tsr-app-fork", features = ["post-quantum-only"] }
+# For that test only: two WireGuard endpoints of the fork.
+ts_tunnel = { path = "../tsr-app-fork/crates/net/protocol/ts_tunnel" }
+ts_keys = { path = "../tsr-app-fork/crates/utils/ts_keys" }
+ts_packet = { path = "../tsr-app-fork/crates/utils/ts_packet" }
 
 block2 = "0.6.2"
 dispatch2 = "0.3.1"

@@ -153,6 +153,9 @@ pub fn format_status(status: &Status) -> String {
         } else if !device.relay.is_empty() {
             notes.push(format!("relay \"{}\"", device.relay));
         }
+        if !this && !device.post_quantum {
+            notes.push("no post-quantum handshake, can't connect".into());
+        }
         if device.exit_node_option {
             notes.push("offers exit node".into());
         }
@@ -272,6 +275,7 @@ mod tests {
             user_id: 0,
             cur_addr: String::new(),
             relay: String::new(),
+            post_quantum: true,
         }
     }
 
@@ -290,6 +294,10 @@ mod tests {
                     relay: "nyc".into(),
                     ..device("nas", 4, true, false, &[])
                 },
+                Device {
+                    post_quantum: false,
+                    ..device("old", 5, true, false, &[])
+                },
             ],
             exit_node: Some("mini".into()),
             ..Status::default()
@@ -300,7 +308,8 @@ mod tests {
              100.64.0.1       macbook  this Mac\n\
              100.64.0.2       mini     online, direct 192.0.2.1:41641, offers exit node, routes 192.168.50.0/24\n\
              100.64.0.3       phone    offline\n\
-             100.64.0.4       nas      online, relay \"nyc\"\n"
+             100.64.0.4       nas      online, relay \"nyc\"\n\
+             100.64.0.5       old      online, no post-quantum handshake, can't connect\n"
         );
     }
 

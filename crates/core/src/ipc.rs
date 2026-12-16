@@ -153,6 +153,10 @@ pub struct Device {
     pub cur_addr: String,
     /// The DERP region it is reached through, as Go's `Relay`; empty when direct or idle.
     pub relay: String,
+    /// Whether its WireGuard handshake is the hybrid post-quantum one. Taillight has no other, so a peer
+    /// without it can't connect.
+    #[serde(default)]
+    pub post_quantum: bool,
 }
 
 /// A message as sent: the version, then the body.
@@ -229,6 +233,7 @@ mod tests {
             user_id: 0,
             cur_addr: String::new(),
             relay: String::new(),
+            post_quantum: true,
         }
     }
 

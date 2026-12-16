@@ -17,4 +17,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+ts_keys.workspace = true
+ts_packet.workspace = true
+ts_tunnel.workspace = true
 simple-dns.workspace = true

@@ -95,12 +95,25 @@ struct Shared {
 }
 
 impl Shared {
-    /// Puts packets into the tunnel; refused until the device is signed in.
-    fn send(&self, packets: Vec<Vec<u8>>) -> Result<(), String> {
-        match &*lock(&self.sender) {
-            Some(sender) => sender.send(packets).map_err(|e| e.to_string()),
-            None => Err("not signed in yet".into()),
-        }
+    /// The tunnel's sender; none until the device is signed in.
+    fn sender(&self) -> Result<PacketSender, String> {
+        lock(&self.sender)
+            .clone()
+            .ok_or_else(|| "not signed in yet".into())
+    }
+
+    /// Puts packets into the tunnel, and waits while the tailnet's side is full, as Go's reader of a TUN
+    /// device does: the packets that come meanwhile wait in macOS's tunnel.
+    async fn send(&self, packets: Vec<Vec<u8>>) -> Result<(), String> {
+        let sender = self.sender()?;
+        sender.send(packets).await.map_err(|e| e.to_string())
+    }
+
+    /// Puts packets into the tunnel, or drops them if the tailnet's side is full, as the network would.
+    fn send_or_drop(&self, packets: Vec<Vec<u8>>) -> Result<(), String> {
+        self.sender()?
+            .send_or_drop(packets)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -224,6 +237,9 @@ impl Engine {
 
     /// Packets from macOS for the tailnet. Queries to MagicDNS are answered here; the rest are
     /// dropped until the device is signed in.
+    ///
+    /// It waits while the tailnet's side is full, so it must not be called from the engine's own threads:
+    /// macOS calls it from the queue of its packet flow.
     pub fn packets_from_os(&self, packets: Vec<Vec<u8>>) {
         let mut for_tailnet = Vec::with_capacity(packets.len());
         for packet in packets {
@@ -233,7 +249,7 @@ impl Engine {
                     let payload = query.payload.to_vec();
                     let shared = self.shared.clone();
                     self.runtime.spawn(async move {
-                        let send = |packet| shared.send(vec![packet]);
+                        let send = |packet| shared.send_or_drop(vec![packet]);
                         let reply = shared.dns.query(&send, client, server, &payload).await;
                         if let Some(reply) = reply
                             && let Err(message) = shared.os.write_packets(&[reply])
@@ -248,7 +264,7 @@ impl Engine {
         if !for_tailnet.is_empty() {
             let (count, bytes) = (for_tailnet.len(), for_tailnet.iter().map(Vec::len).sum());
             let started = std::time::Instant::now();
-            let sent = self.shared.send(for_tailnet);
+            let sent = self.runtime.block_on(self.shared.send(for_tailnet));
             let took = started.elapsed();
             self.shared
                 .traffic
@@ -620,6 +636,7 @@ fn peer(node: &NodeInfo) -> Peer {
             user_id: node.user_id,
             cur_addr: String::new(),
             relay: String::new(),
+            post_quantum: node.uses_hybrid_handshakes(),
         },
         subnet_routes,
     }
