@@ -5,6 +5,7 @@ pub mod bypass;
 pub mod ipc;
 pub mod routes;
 pub mod settings;
+pub mod tunnel_settings;
 
 pub use bypass::{BypassEntry, EntryError, Notice, parse_entry};
 pub use settings::{LoadError, MAX_BYPASS, Settings, SettingsError, SettingsErrorKind};
