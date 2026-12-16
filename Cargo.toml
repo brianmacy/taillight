@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+publish = false
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[workspace.dependencies]
+taillight-core = { version = "0.1.0", path = "crates/core" }
+
+ipnet = { version = "2.11", features = ["serde"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde-saphyr = "3.0.0"
+tempfile = "3"
+thiserror = "2"

@@ -1,0 +1,10 @@
+# The settings of a new install. See docs/adr/0003-bypass-list.md.
+exit_node: ""            # a device's name or tailnet address; empty for none
+accept_routes: true      # use other devices' subnet routes
+accept_dns: true         # use the tailnet's DNS settings and MagicDNS
+bypass:                  # goes directly while an exit node is on
+  - local                # the networks this Mac is on, as "Allow local network access"
+  - 17.0.0.0/8           # Apple (APPLE-WWNET, whois 2026-12-16)
+  - 2620:149::/32        # Apple (APPLE-WWNET)
+  - 2a01:b740::/32       # Apple (APPLE-INTERNET)
+  - 2403:300::/32        # Apple (APPLE-SG)
