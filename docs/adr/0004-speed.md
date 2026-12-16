@@ -56,8 +56,7 @@ Build 36, the same way (after the two fixes below):
   downloads of 41 to 87 Mbit/s, none were dropped; 594 were, during a download of 156 Mbit/s. The fork leaves the buffers at
   macOS's default (786 kB), where Go asks for 7 MB: worth doing, but not what slows the slow runs.
 - **A standing queue.** Pings during a download take 3–9 ms, as without one.
-
-- **CPU.** The extension used about 5% of a core while downloading, so the packet path is not bound by computation.
+- **CPU.** The extension used 5–24% of a core while downloading, so the packet path is not bound by computation.
 - **The packet path between macOS and the engine.** Packets cross in batches both ways (`readPackets`, `writePackets`), with one
   copy each way.
 
