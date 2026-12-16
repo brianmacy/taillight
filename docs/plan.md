@@ -251,10 +251,14 @@ a version field in each message; messages over 1 MiB refused.
 
 ### Task 2.3: `mac-sys` provider and packet flow
 
-`TunnelHandler` trait (`start(options) -> Result<TunnelSettings, String>`, `stop()`, `message(Vec<u8>) -> Vec<u8>`, `sleep()`,
-`wake()`, `packets_from_os(Vec<Vec<u8>>)`), set once per process. The class name `TaillightTunnelProvider` is fixed in the
-extension's `Info.plist`. **Test:** an example binary that registers the class and checks `NSClassFromString` finds it and that it
-is a subclass of `NEPacketTunnelProvider` (no entitlement needed).
+`TunnelHandler` trait (`start(tunnel, options) -> Result<TunnelSettings, String>`, `stop()`, `message(Vec<u8>) -> Vec<u8>`,
+`sleep()`, `wake()`, `packets_from_os(Vec<Vec<u8>>)`), set once per process by `tunnel::run`. `start` also gets a `Tunnel`
+handle (`set_settings`, `write_packets`), because routes and DNS change while the tunnel runs. Each provider call goes to the
+handler on its own thread. The class name `TaillightTunnelProvider` is fixed in the extension's `Info.plist`; the settings
+text travels in `providerConfiguration["settings"]`. **Test:** `tests/provider.rs` registers the class and checks that
+`NSClassFromString` finds it under `NEPacketTunnelProvider` (no entitlement needed); unit tests read the
+`NEPacketTunnelNetworkSettings` back and compare them with the `TunnelSettings` they came from.
+**Done:** 5 tests pass.
 
 ### Task 2.4: `tunnel` and `app` binaries, bundle and signing
 

@@ -18,8 +18,15 @@ undocumented_unsafe_blocks = "deny"
 
 [workspace.dependencies]
 taillight-core = { version = "0.1.0", path = "crates/core" }
+taillight-mac-sys = { version = "0.1.0", path = "crates/mac-sys" }
 
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
 ipnet = { version = "2.11", features = ["serde"] }
+libc = "0.2"
+objc2 = "0.6.5"
+objc2-foundation = "0.3.2"
+objc2-network-extension = "0.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde-saphyr = "3.0.0"
 serde_json = "1.0"

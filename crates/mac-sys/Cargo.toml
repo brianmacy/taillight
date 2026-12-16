@@ -1,0 +1,25 @@
+[package]
+name = "taillight-mac-sys"
+description = "Every macOS call. The only crate with unsafe code"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+block2.workspace = true
+dispatch2.workspace = true
+ipnet.workspace = true
+libc.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-network-extension.workspace = true
+taillight-core.workspace = true
+
+# As for the whole workspace, except that unsafe code is allowed here.
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
