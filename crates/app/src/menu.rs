@@ -40,7 +40,7 @@ impl MenuHandler for AppMenu {
             None => Tunnel::NotInstalled,
             Some(manager) => match manager.status() {
                 VpnStatus::Connected => match run::ask_status(&manager) {
-                    Ok(status) => Tunnel::Up(status),
+                    Ok(status) => Tunnel::Up(Box::new(status)),
                     Err(message) => Tunnel::Unknown(message),
                 },
                 VpnStatus::Connecting | VpnStatus::Reasserting => Tunnel::Connecting,
@@ -91,7 +91,7 @@ pub enum Tunnel {
     /// Coming up.
     Connecting,
     /// Connected, with the tunnel's status.
-    Up(Status),
+    Up(Box<Status>),
     /// Something failed while asking.
     Unknown(String),
 }
@@ -213,6 +213,10 @@ mod tests {
             online: true,
             exit_node_option: false,
             subnet_routes: vec![],
+            key: String::new(),
+            os: String::new(),
+            app: String::new(),
+            user_id: 0,
         }
     }
 
@@ -231,9 +235,10 @@ mod tests {
             this_device: None,
             peers: vec![],
             exit_node: None,
+            ..Status::default()
         };
         assert_eq!(
-            menu_state(Tunnel::Up(needs_login), None).entries,
+            menu_state(Tunnel::Up(Box::new(needs_login)), None).entries,
             [
                 item("Sign In…", MenuAction::SignIn),
                 item("Disconnect", MenuAction::Disconnect)
@@ -248,8 +253,12 @@ mod tests {
             this_device: Some(me()),
             peers: vec![],
             exit_node: Some("mini".into()),
+            ..Status::default()
         };
-        let state = menu_state(Tunnel::Up(status), Some("Finish signing in in the browser"));
+        let state = menu_state(
+            Tunnel::Up(Box::new(status)),
+            Some("Finish signing in in the browser"),
+        );
         assert!(state.connected);
         assert_eq!(
             state.lines,
@@ -297,6 +306,7 @@ mod tests {
             this_device: None,
             peers,
             exit_node: Some("mini".into()),
+            ..Status::default()
         };
         let MenuEntry::Submenu { title, entries } = exit_node_menu(&status) else {
             panic!("not a submenu")
@@ -320,6 +330,7 @@ mod tests {
             this_device: None,
             peers: vec![],
             exit_node: Some("gone (not found)".into()),
+            ..Status::default()
         };
         let MenuEntry::Submenu { entries, .. } = exit_node_menu(&status) else {
             panic!("not a submenu")

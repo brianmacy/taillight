@@ -406,4 +406,6 @@ With an exit node and no global resolvers, Go asks the exit node's peer API (DoH
 in packet mode, which the fork does not have yet; this task adds it. Until then the engine forwards those queries over UDP to the
 resolvers in the settings file's `exit_node_resolvers` (default Quad9: `9.9.9.9`, `149.112.112.112`), through the exit node, so
 nothing leaves this Mac outside the tunnel.
+**Deferred** (2026-12-16) until after first light: the interim above is built and keeps DNS in the tunnel, and TCP in packet
+mode is a piece of its own (a TCP client for the engine's own use, alongside the packets macOS sends).
 

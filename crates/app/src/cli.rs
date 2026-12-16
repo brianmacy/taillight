@@ -250,6 +250,10 @@ mod tests {
             online,
             exit_node_option: exit,
             subnet_routes: routes.iter().map(|r| r.to_string()).collect(),
+            key: String::new(),
+            os: String::new(),
+            app: String::new(),
+            user_id: 0,
         }
     }
 
@@ -263,6 +267,7 @@ mod tests {
                 device("phone", 3, false, false, &[]),
             ],
             exit_node: Some("mini".into()),
+            ..Status::default()
         };
         assert_eq!(
             format_status(&status),
@@ -284,6 +289,7 @@ mod tests {
                 device("pi", 4, false, true, &[]),
             ],
             exit_node: Some("mini".into()),
+            ..Status::default()
         };
         assert_eq!(
             format_exit_nodes(&status),
@@ -306,6 +312,7 @@ mod tests {
             this_device: None,
             peers: vec![],
             exit_node: None,
+            ..Status::default()
         };
         assert_eq!(
             format_status(&status),

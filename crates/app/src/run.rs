@@ -136,7 +136,7 @@ fn ask(manager: &Manager, request: &Request) -> Result<Response, String> {
 
 pub(crate) fn ask_status(manager: &Manager) -> Result<Status, String> {
     match ask(manager, &Request::Status)? {
-        Response::Status(status) => Ok(status),
+        Response::Status(status) => Ok(*status),
         Response::Error { message } => Err(message),
         other => Err(format!("unexpected answer: {other:?}")),
     }
@@ -191,9 +191,7 @@ fn status(json: bool) -> Result<(), String> {
         VpnStatus::Connected => ask_status(&manager)?,
         _ => Status {
             state: State::Stopped,
-            this_device: None,
-            peers: vec![],
-            exit_node: None,
+            ..Status::default()
         },
     };
     if json {

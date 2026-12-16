@@ -157,7 +157,7 @@ impl Engine {
 
     fn answer(&self, request: Request) -> Response {
         match request {
-            Request::Status => Response::Status(self.status()),
+            Request::Status => Response::Status(Box::new(self.status())),
             Request::Login => {
                 let mut phases = self.shared.phase.subscribe();
                 // Waits until control has said whether a login is needed; a timeout leaves Starting, answered below.
@@ -368,12 +368,36 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         routes,
         addresses: Some(addresses),
     });
-    *lock(&shared.status) = plan::status(
-        State::Running,
-        Some(me.device),
-        &peers,
-        plan.exit_node_label,
-    );
+    let mut ids: Vec<i64> = std::iter::once(me.device.user_id)
+        .chain(peers.iter().map(|p| p.device.user_id))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut users = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(user) = shared.device.user(id).await.map_err(text)? {
+            users.push(ipc::User {
+                id,
+                login_name: user.login_name,
+                display_name: user.display_name.unwrap_or_default(),
+            });
+        }
+    }
+    let magic_dns_suffix = me
+        .device
+        .dns_name
+        .split_once('.')
+        .map(|(_, suffix)| suffix.to_owned());
+    *lock(&shared.status) = Status {
+        users,
+        magic_dns_suffix: magic_dns_suffix.unwrap_or_default(),
+        ..plan::status(
+            State::Running,
+            Some(me.device),
+            &peers,
+            plan.exit_node_label,
+        )
+    };
     Ok(())
 }
 
@@ -435,6 +459,10 @@ fn peer(node: &NodeInfo) -> Peer {
             online: matches!(node.status, tailscale::NodeStatus::Online),
             exit_node_option: node.offers_exit_node(),
             subnet_routes: subnet_routes.iter().map(ToString::to_string).collect(),
+            key: node.node_key.to_string(),
+            os: node.os.clone(),
+            app: node.app.clone(),
+            user_id: node.user_id,
         },
         subnet_routes,
     }

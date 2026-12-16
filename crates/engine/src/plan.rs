@@ -99,6 +99,7 @@ pub fn status(
         this_device,
         peers,
         exit_node,
+        ..Status::default()
     }
 }
 
@@ -119,6 +120,10 @@ mod tests {
                 online: true,
                 exit_node_option: exit,
                 subnet_routes: routes.iter().map(|r| r.to_string()).collect(),
+                key: String::new(),
+                os: String::new(),
+                app: String::new(),
+                user_id: 0,
             },
             subnet_routes: routes.iter().map(|r| r.parse().unwrap()).collect(),
         }

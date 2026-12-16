@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// The version of these messages. A side refuses a message of another version, so an app and a
 /// tunnel of different builds fail clearly instead of misreading each other.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The largest message either side reads.
 pub const MAX_MESSAGE: usize = 1 << 20;
@@ -36,7 +36,7 @@ pub enum Response {
     /// Done.
     Ok,
     /// The answer to [`Request::Status`].
-    Status(Status),
+    Status(Box<Status>),
     /// Sign in at this URL in a browser.
     NeedsLogin {
         /// The URL to open.
@@ -50,9 +50,10 @@ pub enum Response {
 }
 
 /// Where the node is, as Go's `ipn.State` names it, so that `status --json` can say the same.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum State {
     /// Not started yet.
+    #[default]
     NoState,
     /// Needs a sign-in in the browser.
     NeedsLogin,
@@ -67,7 +68,7 @@ pub enum State {
 }
 
 /// The answer to [`Request::Status`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     /// The node's state.
     pub state: State,
@@ -77,6 +78,21 @@ pub struct Status {
     pub peers: Vec<Device>,
     /// The exit node in use: a peer's name, if any.
     pub exit_node: Option<String>,
+    /// The users who own this device and the peers.
+    pub users: Vec<User>,
+    /// The tailnet's MagicDNS domain, such as `example.ts.net`; empty if unknown.
+    pub magic_dns_suffix: String,
+}
+
+/// A user of the tailnet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct User {
+    /// The user's id, as [`Device::user_id`].
+    pub id: i64,
+    /// The login name, such as an email address.
+    pub login_name: String,
+    /// The name to show; empty if control gave none.
+    pub display_name: String,
 }
 
 /// A device of the tailnet, as the menu and the CLI show it.
@@ -98,6 +114,14 @@ pub struct Device {
     pub exit_node_option: bool,
     /// Its subnet routes, as text.
     pub subnet_routes: Vec<String>,
+    /// Its node key, such as `nodekey:…`.
+    pub key: String,
+    /// The system it says it runs, such as `macOS`; empty if it does not say.
+    pub os: String,
+    /// The app it says it is (any device can claim anything here); empty for Tailscale's own.
+    pub app: String,
+    /// The user who owns it.
+    pub user_id: i64,
 }
 
 /// A message as sent: the version, then the body.
@@ -168,6 +192,10 @@ mod tests {
             online: true,
             exit_node_option: false,
             subnet_routes: vec!["192.168.50.0/24".into()],
+            key: String::new(),
+            os: String::new(),
+            app: String::new(),
+            user_id: 0,
         }
     }
 
@@ -195,12 +223,18 @@ mod tests {
             Response::Error {
                 message: "no".into(),
             },
-            Response::Status(Status {
+            Response::Status(Box::new(Status {
                 state: State::Running,
                 this_device: Some(device("this")),
                 peers: vec![device("mini")],
                 exit_node: None,
-            }),
+                users: vec![User {
+                    id: 7,
+                    login_name: "someone@example.com".into(),
+                    display_name: "Someone".into(),
+                }],
+                magic_dns_suffix: "example.ts.net".into(),
+            })),
         ] {
             assert_eq!(decode::<Response>(&encode(&response)).unwrap(), response);
         }
@@ -208,10 +242,11 @@ mod tests {
 
     #[test]
     fn another_version_is_refused() {
-        let bytes = br#"{"version": 2, "request": "status"}"#;
+        let other = VERSION + 1;
+        let bytes = format!(r#"{{"version": {other}, "request": "status"}}"#);
         assert!(matches!(
-            decode::<Request>(bytes),
-            Err(IpcError::Version(2))
+            decode::<Request>(bytes.as_bytes()),
+            Err(IpcError::Version(v)) if v == other
         ));
     }
 
@@ -223,7 +258,9 @@ mod tests {
             Err(IpcError::TooLarge(n)) if n == MAX_MESSAGE + 1
         ));
         assert!(matches!(
-            decode::<Request>(b"{\"version\": 1, \"request\": \"explode\"}"),
+            decode::<Request>(
+                format!(r#"{{"version": {VERSION}, "request": "explode"}}"#).as_bytes()
+            ),
             Err(IpcError::Malformed(_))
         ));
         assert!(matches!(
