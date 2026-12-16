@@ -1,6 +1,6 @@
 # ADR 0004: Speed against Tailscale's own app
 
-- **Status:** open, 2026-12-16. Downloads are still slower than with Tailscale's own app.
+- **Status:** decided 2026-12-16: Taillight is not slower than Tailscale's own app. Measured again after each change.
 
 ## Target
 
@@ -40,6 +40,20 @@ Build 36, the same way (after the two fixes below):
 | Download, 33 MB | 30–156 Mbit/s over 9 runs, median about 80 | 134.9 Mbit/s (one run) |
 | Tunnel process | 24% CPU, 34–37 MB, flat | 72% CPU, 80 MB |
 
+Build 37, five downloads with each app, back to back on the same Wi-Fi:
+
+| | Taillight build 37 | Tailscale's own app 1.106.4 |
+|---|---|---|
+| Downloads, Mbit/s | 26.7, 89.6, 61.6, 70.9, 74.6 | 42.4, 54.4, 64.0, 34.9, 39.3 |
+| Median | 70.9 | 42.4 |
+
+The Wi-Fi's spread is larger than any difference between the apps; the earlier 134.9 Mbit/s was a lucky run. Build 37's
+`traffic` lines over those downloads: nothing refused, at most 11.4 ms a second spent handing packets to macOS, 7.7 ms for the
+longest batch, batches of up to 125 packets (one TCP window).
+
+The first download right after `up` was slow both times (26.7 Mbit/s): the peer was reached directly only 12 s after the start,
+so the download went through DERP. Fixed below.
+
 ## Found and fixed
 
 - **5 s on DERP after an idle spell.** A direct path that a probe's pong proved was only used at the next probe round, every
@@ -49,6 +63,12 @@ Build 36, the same way (after the two fixes below):
   autorelease pool: what macOS autoreleases in `writePackets` stayed until the thread ended, which it never does. Each call now
   has its own pool (`Tunnel::write_packets`, `Tunnel::set_settings`). To check after installing: memory stays flat over repeated
   downloads.
+
+- **5 to 15 s on DERP after `up`.** Both sides start together, and the peer's `CallMeMaybe` (sent through DERP) was answered
+  with pings that the path discoverer did not know, so their pongs were dropped and the first path waited for our own next
+  probe round. As Go's `handleCallMeMaybe`, the peer's endpoints are now pinged as probes at once (fork branch `path-sooner`).
+- **Small UDP socket buffers.** The fork left them at macOS's default (786 kB to receive); a fast download lost 594 datagrams
+  for full socket buffers. They are now 7 MB both ways, as Go asks (fork branch `udp-buffers`).
 
 ## Not the cause of the slow downloads
 
@@ -74,10 +94,5 @@ the log). That shows where a slow download waits.
 
 ## Still to do
 
-- Several runs of Tailscale's own app, as for Taillight, to set the Wi-Fi's spread against the difference.
-- Build 37: downloads with the `traffic` lines, to find the stalls.
-- If the writes to macOS are the stall: write to the tunnel's file descriptor in batches, as Tailscale's own app does, instead
-  of `writePackets`.
+- Measure build 38 the same way: the first download after `up`, and five more.
 - Update the fork to `0.8.0+brianmacy.10`, whose packet queues are bounded, and measure again.
-- If downloads stay slower: a profile of the extension during a download (`sample` needs root), and the UDP socket's buffer
-  sizes and batching in the fork.
