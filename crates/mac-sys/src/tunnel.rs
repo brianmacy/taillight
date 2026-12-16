@@ -16,7 +16,10 @@ use std::{
 
 use block2::{DynBlock, RcBlock};
 use objc2::{
-    ClassType, Message, define_class, rc::Retained, runtime::AnyClass, runtime::AnyObject,
+    ClassType, Message, define_class,
+    rc::{Retained, autoreleasepool},
+    runtime::AnyClass,
+    runtime::AnyObject,
 };
 use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString,
@@ -181,9 +184,10 @@ unsafe impl Send for Tunnel {}
 unsafe impl Sync for Tunnel {}
 
 impl Tunnel {
-    /// Applies new network settings, and waits until macOS has.
+    /// Applies new network settings, and waits until macOS has. Called from threads of our own, which have
+    /// no autorelease pool: one is made here, or what macOS autoreleases would stay until the thread ends.
     pub fn set_settings(&self, settings: &TunnelSettings) -> Result<(), String> {
-        self.apply(&network_settings(settings))
+        autoreleasepool(|_| self.apply(&network_settings(settings)))
     }
 
     fn apply(&self, ns: &NEPacketTunnelNetworkSettings) -> Result<(), String> {
@@ -204,7 +208,14 @@ impl Tunnel {
     }
 
     /// Hands IP packets to macOS. Packets that are not IPv4 or IPv6 are left out and counted in the error.
+    ///
+    /// Called from the engine's threads, which never end and have no autorelease pool: as for
+    /// [`Tunnel::set_settings`], one is made for each call, or the memory grows with the traffic.
     pub fn write_packets<P: AsRef<[u8]>>(&self, packets: &[P]) -> Result<(), String> {
+        autoreleasepool(|_| self.write(packets))
+    }
+
+    fn write<P: AsRef<[u8]>>(&self, packets: &[P]) -> Result<(), String> {
         let mut data = Vec::with_capacity(packets.len());
         let mut families = Vec::with_capacity(packets.len());
         for packet in packets.iter().map(AsRef::as_ref) {
