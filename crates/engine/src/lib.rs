@@ -1,9 +1,11 @@
 //! The engine: the fork's `Device` in packet mode, behind the tunnel. It signs in, keeps the routes and the tunnel's
 //! settings current, carries packets between macOS and the tailnet, and answers the app's messages.
 
+pub mod dns;
 pub mod plan;
 
 use std::{
+    net::SocketAddr,
     path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -12,11 +14,15 @@ use std::{
 use ipnet::IpNet;
 use taillight_core::{
     Settings,
+    dns::{PORT, TailnetDns},
     ipc::{self, Request, Response, State, Status},
+    magic_dns::Records,
     tunnel_settings::TunnelSettings,
+    udp,
 };
 use tailscale::{
-    AuthState, Config, Device, NodeInfo, PacketSender, PacketTunnel, RoutePrefs, StableNodeId,
+    AuthState, Config, Device, DnsConfig, DnsResolver, DnsResolverAddr, NodeInfo, PacketSender,
+    PacketTunnel, RoutePrefs, StableNodeId,
 };
 use tokio::{
     runtime::Runtime,
@@ -60,6 +66,8 @@ enum Phase {
 struct Applied {
     prefs: Option<(Option<String>, bool)>,
     tunnel: Option<TunnelSettings>,
+    /// The tailnet's DNS config as control last sent it, and what was made of it.
+    dns: Option<(DnsConfig, TailnetDns)>,
 }
 
 struct Shared {
@@ -71,6 +79,17 @@ struct Shared {
     status: Mutex<Status>,
     applied: Mutex<Applied>,
     refresh: Notify,
+    dns: dns::Dns,
+}
+
+impl Shared {
+    /// Puts packets into the tunnel; refused until the device is signed in.
+    fn send(&self, packets: Vec<Vec<u8>>) -> Result<(), String> {
+        match &*lock(&self.sender) {
+            Some(sender) => sender.send(packets).map_err(|e| e.to_string()),
+            None => Err("not signed in yet".into()),
+        }
+    }
 }
 
 /// The running engine.
@@ -119,6 +138,7 @@ impl Engine {
             status: Mutex::new(plan::status(State::Starting, None, &[], None)),
             applied: Mutex::new(Applied::default()),
             refresh: Notify::new(),
+            dns: dns::Dns::default(),
         });
         runtime.spawn(bring_up(shared.clone()));
         Ok(Engine { runtime, shared })
@@ -184,12 +204,33 @@ impl Engine {
         status
     }
 
-    /// Packets from macOS for the tailnet. Dropped until the device is signed in.
+    /// Packets from macOS for the tailnet. Queries to MagicDNS are answered here; the rest are
+    /// dropped until the device is signed in.
     pub fn packets_from_os(&self, packets: Vec<Vec<u8>>) {
-        if let Some(sender) = &*lock(&self.shared.sender)
-            && let Err(e) = sender.send(packets)
+        let mut for_tailnet = Vec::with_capacity(packets.len());
+        for packet in packets {
+            match udp::parse(&packet).filter(dns::is_query) {
+                Some(query) => {
+                    let (client, server) = (query.src, query.dst);
+                    let payload = query.payload.to_vec();
+                    let shared = self.shared.clone();
+                    self.runtime.spawn(async move {
+                        let send = |packet| shared.send(vec![packet]);
+                        let reply = shared.dns.query(&send, client, server, &payload).await;
+                        if let Some(reply) = reply
+                            && let Err(message) = shared.os.write_packets(&[reply])
+                        {
+                            tracing::warn!(%message, "a DNS answer was not taken");
+                        }
+                    });
+                }
+                None => for_tailnet.push(packet),
+            }
+        }
+        if !for_tailnet.is_empty()
+            && let Err(message) = self.shared.send(for_tailnet)
         {
-            tracing::warn!(error = %e, "packets from macOS were not taken");
+            tracing::debug!(%message, "packets from macOS were not taken");
         }
     }
 
@@ -225,10 +266,14 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
         mut receiver,
     } = shared.device.packet_tunnel().await.map_err(text)?;
     *lock(&shared.sender) = Some(sender);
-    let os = shared.os.clone();
+    let for_os = shared.clone();
     tokio::spawn(async move {
-        while let Some(packets) = receiver.recv().await {
-            if let Err(message) = os.write_packets(&packets) {
+        while let Some(mut packets) = receiver.recv().await {
+            packets.retain(|packet| !for_os.dns.take_reply(packet));
+            if packets.is_empty() {
+                continue;
+            }
+            if let Err(message) = for_os.os.write_packets(&packets) {
                 tracing::warn!(%message, "packets for macOS were not taken");
             }
         }
@@ -274,8 +319,10 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         me.tailnet_address.ipv4.addr(),
         me.tailnet_address.ipv6.addr(),
     );
-    let plan = plan::plan(&settings, addresses, &peers, &local_networks);
+    let tailnet_dns = tailnet_dns(shared, shared.device.dns_config().await.map_err(text)?);
+    let plan = plan::plan(&settings, addresses, &peers, &local_networks, &tailnet_dns);
 
+    let routes = plan.tunnel.routes.clone();
     let prefs = (plan.exit_node_id.clone(), plan.accept_subnet_routes);
     if lock(&shared.applied).prefs.as_ref() != Some(&prefs) {
         let route_prefs = RoutePrefs {
@@ -296,9 +343,79 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
             .map_err(|e| e.to_string())??;
         lock(&shared.applied).tunnel = Some(plan.tunnel);
     }
-    let this_device = Some(peer(&me).device);
-    *lock(&shared.status) = plan::status(State::Running, this_device, &peers, plan.exit_node_label);
+    let me = peer(&me);
+    let mut records = Records::new(&tailnet_dns.magic_domains());
+    if tailnet_dns.magic_dns {
+        for device in std::iter::once(&me.device).chain(peers.iter().map(|p| &p.device)) {
+            records.add(&device.dns_name, device.ipv4.into());
+            records.add(&device.dns_name, device.ipv6.into());
+        }
+    }
+    if let Some((config, _)) = &lock(&shared.applied).dns {
+        for extra in &config.extra_records {
+            records.add(&extra.name, extra.address);
+        }
+    }
+    shared.dns.set_view(dns::View {
+        records,
+        tailnet: tailnet_dns,
+        exit_node: plan.exit_node_label.is_some(),
+        exit_node_resolvers: settings
+            .exit_node_resolvers
+            .iter()
+            .map(|ip| SocketAddr::new(*ip, PORT))
+            .collect(),
+        routes,
+        addresses: Some(addresses),
+    });
+    *lock(&shared.status) = plan::status(
+        State::Running,
+        Some(me.device),
+        &peers,
+        plan.exit_node_label,
+    );
     Ok(())
+}
+
+/// The tailnet's DNS settings, with the resolvers Taillight can ask: plain DNS only for now. Worked
+/// out again only when control sends a new config.
+fn tailnet_dns(shared: &Shared, config: Option<DnsConfig>) -> TailnetDns {
+    let config = config.unwrap_or_default();
+    let mut applied = lock(&shared.applied);
+    if let Some((last, made)) = &applied.dns
+        && *last == config
+    {
+        return made.clone();
+    }
+    let plain = |what: &str, resolvers: &[DnsResolver]| -> Vec<SocketAddr> {
+        let usable: Vec<SocketAddr> = resolvers
+            .iter()
+            .filter_map(|r| match r.addr {
+                DnsResolverAddr::Plaintext(addr) => Some(addr),
+                _ => None,
+            })
+            .collect();
+        if usable.len() < resolvers.len() {
+            tracing::warn!(%what, "DNS over HTTPS or TLS resolvers are not supported yet and are skipped");
+        }
+        usable
+    };
+    let made = TailnetDns {
+        magic_dns: config.magic_dns,
+        search_domains: config.search_domains.clone(),
+        routes: config
+            .routes
+            .iter()
+            // A route whose resolvers can't be used is left out rather than answered by MagicDNS.
+            .filter_map(|(domain, resolvers)| {
+                let usable = plain(domain, resolvers);
+                (resolvers.is_empty() || !usable.is_empty()).then(|| (domain.clone(), usable))
+            })
+            .collect(),
+        resolvers: plain("all names", &config.resolvers),
+    };
+    applied.dns = Some((config, made.clone()));
+    made
 }
 
 /// A node of the netmap, as the engine plans with it.

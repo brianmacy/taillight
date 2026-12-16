@@ -15,3 +15,6 @@ tailscale.workspace = true
 taillight-core.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+simple-dns.workspace = true

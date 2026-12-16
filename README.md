@@ -3,9 +3,9 @@
 A macOS app for a Tailscale network, written in Rust on [our fork of tailscale-rs](https://github.com/brianmacy/tailscale-rs).
 It is meant to replace Tailscale's own macOS app on the owner's Macs. It is not made by or affiliated with Tailscale.
 
-**Status:** phases 0–2 and the code of phase 3 of the [plan](docs/plan.md) are built (2026-12-16): the engine on the
-tailscale-rs fork, the tunnel, the CLI and a first menu. Nothing has run on a tailnet yet: first light waits for the owner's Apple
-steps in [ADR 0001](docs/adr/0001-packet-tunnel-system-extension.md).
+**Status:** phases 0–4 and most of phase 5 of the [plan](docs/plan.md) are built (2026-12-16): the engine on the tailscale-rs
+fork, the tunnel, the CLI, the menu with exit nodes, the bypass list, and DNS (MagicDNS, split DNS, DNS through the exit node).
+Nothing has run on a tailnet yet: first light needs a notarized build, see [ADR 0001](docs/adr/0001-packet-tunnel-system-extension.md).
 
 ## What it adds
 
@@ -61,11 +61,16 @@ bypass add ENTRY   add a network (17.0.0.0/8, 2620:149::/32) or `local`
 bypass remove ENTRY
 bypass reload      apply the settings file after editing it by hand
 routes on|off      use other devices' subnet routes
-dns on|off         use the tailnet's DNS settings
+dns on|off         use the tailnet's DNS settings and MagicDNS
 version            this build's version
 ```
 
 Settings live in `~/Library/Application Support/Taillight/settings.yaml`; see [config/defaults.yaml](config/defaults.yaml).
+
+**DNS.** With `dns on`, macOS asks `100.100.100.100` for the tailnet's names, its split-DNS domains and its reverse zones; other
+names stay with the Mac's own resolvers. While an exit node is on, or when the tailnet overrides local DNS, every name is asked
+there and goes where the traffic goes: through the exit node to `exit_node_resolvers` (Quad9 by default) unless the tailnet names
+resolvers. Resolvers given as DNS over HTTPS or TLS are skipped for now.
 
 ## Licence
 

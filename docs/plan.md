@@ -394,6 +394,11 @@ reverse name gets NXDOMAIN, another network's is forwarded.
 Packet interception (IPv4 and IPv6 UDP, checksums), forwarding as above with a 5 s timeout and at most 256 queries in flight,
 and the tunnel's DNS settings from the config. **Tests:** a query packet in gives a reply packet with addresses and ports swapped
 and valid checksums; DNS settings for: no exit node, exit node, global resolvers, `accept_dns: false` (no DNS settings at all).
+**Done:** `core::udp` (4 tests, one with checksums worked out apart in Python), `core::dns` (6), `Routes::carries` (1),
+`engine::dns` (4: MagicDNS answer with addresses swapped, SERVFAIL with nowhere to go, forwarding to a real UDP resolver on
+localhost, forwarding through the tunnel with the answer taken out of the packets for macOS), plan (DNS settings with an exit node
+and with `accept_dns: false`). The setting `exit_node_resolvers` is in `config/defaults.yaml`. A route whose resolvers are all DoH
+or DoT is left out, so its names fall through to the global or exit node resolvers instead of getting NXDOMAIN.
 
 ### Task 5.4: fork `exit-node-dns`
 

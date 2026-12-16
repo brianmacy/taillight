@@ -2794,6 +2794,7 @@ name = "taillight-engine"
 version = "0.1.0"
 dependencies = [
  "ipnet",
+ "simple-dns",
  "taillight-core",
  "tailscale",
  "tokio",

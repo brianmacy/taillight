@@ -5,8 +5,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use ipnet::IpNet;
 use taillight_core::{
     Settings,
+    dns::TailnetDns,
     ipc::{Device, State, Status},
-    tunnel_settings::{DnsSettings, TunnelFacts, TunnelSettings, tunnel_settings},
+    tunnel_settings::{TunnelFacts, TunnelSettings, tunnel_settings},
 };
 
 /// A peer, as the engine plans with it.
@@ -49,6 +50,7 @@ pub fn plan(
     addresses: (Ipv4Addr, Ipv6Addr),
     peers: &[Peer],
     local_networks: &[IpNet],
+    tailnet_dns: &TailnetDns,
 ) -> Plan {
     let wanted = settings.exit_node.trim();
     let exit = (!wanted.is_empty()).then(|| find_exit_node(peers, wanted));
@@ -56,17 +58,17 @@ pub fn plan(
         .iter()
         .flat_map(|p| p.subnet_routes.iter().copied())
         .collect();
+    // Set but not found still sends everything into the tunnel, where nothing answers: no leak.
+    let exit_node = exit.is_some();
+    let dns = tailnet_dns.settings(exit_node, &settings.exit_node_resolvers);
     let facts = TunnelFacts {
         addresses,
-        // Set but not found still sends everything into the tunnel, where nothing answers: no leak.
-        exit_node: exit.is_some(),
+        exit_node,
         subnet_routes: &subnet_routes,
         local_networks,
-        dns: &DnsSettings::default(),
+        dns: dns.as_ref(),
     };
-    let mut tunnel = tunnel_settings(settings, &facts);
-    // MagicDNS comes with phase 5; until then the Mac's own resolvers answer.
-    tunnel.dns = None;
+    let tunnel = tunnel_settings(settings, &facts);
     Plan {
         exit_node_id: exit.flatten().map(|p| p.device.id.clone()),
         accept_subnet_routes: settings.accept_routes,
@@ -176,7 +178,13 @@ mod tests {
 
     #[test]
     fn found_exit_node_routes_everything_and_names_it() {
-        let plan = plan(&settings("mini", true), ME, &peers(), &[]);
+        let plan = plan(
+            &settings("mini", true),
+            ME,
+            &peers(),
+            &[],
+            &TailnetDns::default(),
+        );
         assert_eq!(plan.exit_node_id.as_deref(), Some("id-mini"));
         assert_eq!(plan.exit_node_label.as_deref(), Some("mini"));
         assert!(has_default(&plan.tunnel.routes));
@@ -187,12 +195,40 @@ mod tests {
                 .excluded
                 .contains(&"17.0.0.0/8".parse().unwrap())
         );
-        assert_eq!(plan.tunnel.dns, None);
+        // Every name is asked through the exit node.
+        let dns = plan.tunnel.dns.expect("DNS settings");
+        assert_eq!(dns.match_domains, [""]);
+    }
+
+    #[test]
+    fn no_dns_settings_when_not_accepted() {
+        let tailnet = TailnetDns {
+            magic_dns: true,
+            search_domains: vec!["example.ts.net".into()],
+            ..TailnetDns::default()
+        };
+        let with = plan(&settings("", true), ME, &peers(), &[], &tailnet);
+        assert!(
+            with.tunnel
+                .dns
+                .is_some_and(|d| d.match_domains.contains(&"example.ts.net".into()))
+        );
+        let off = Settings {
+            accept_dns: false,
+            ..settings("mini", true)
+        };
+        assert_eq!(plan(&off, ME, &peers(), &[], &tailnet).tunnel.dns, None);
     }
 
     #[test]
     fn missing_exit_node_still_keeps_traffic_in_the_tunnel() {
-        let plan = plan(&settings("gone", true), ME, &peers(), &[]);
+        let plan = plan(
+            &settings("gone", true),
+            ME,
+            &peers(),
+            &[],
+            &TailnetDns::default(),
+        );
         assert_eq!(plan.exit_node_id, None);
         assert_eq!(plan.exit_node_label.as_deref(), Some("gone (not found)"));
         assert!(has_default(&plan.tunnel.routes));
@@ -200,7 +236,13 @@ mod tests {
 
     #[test]
     fn no_exit_node_no_default_route() {
-        let plan = plan(&settings("", true), ME, &peers(), &[]);
+        let plan = plan(
+            &settings("", true),
+            ME,
+            &peers(),
+            &[],
+            &TailnetDns::default(),
+        );
         assert_eq!((plan.exit_node_id, plan.exit_node_label), (None, None));
         assert!(
             !plan
@@ -215,9 +257,21 @@ mod tests {
     #[test]
     fn subnet_routes_only_when_accepted() {
         let subnet: IpNet = "192.168.50.0/24".parse().unwrap();
-        let with = plan(&settings("", true), ME, &peers(), &[]);
+        let with = plan(
+            &settings("", true),
+            ME,
+            &peers(),
+            &[],
+            &TailnetDns::default(),
+        );
         assert!(with.accept_subnet_routes && with.tunnel.routes.included.contains(&subnet));
-        let without = plan(&settings("", false), ME, &peers(), &[]);
+        let without = plan(
+            &settings("", false),
+            ME,
+            &peers(),
+            &[],
+            &TailnetDns::default(),
+        );
         assert!(!without.accept_subnet_routes && !without.tunnel.routes.included.contains(&subnet));
     }
 

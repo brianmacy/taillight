@@ -50,8 +50,8 @@ pub struct TunnelFacts<'a> {
     pub subnet_routes: &'a [IpNet],
     /// This Mac's networks, other than the tunnel.
     pub local_networks: &'a [IpNet],
-    /// DNS as the tailnet's settings say.
-    pub dns: &'a DnsSettings,
+    /// DNS as the tailnet's settings say; `None` if there is nothing for the tunnel to answer.
+    pub dns: Option<&'a DnsSettings>,
 }
 
 /// Works out the tunnel's settings.
@@ -70,7 +70,7 @@ pub fn tunnel_settings(settings: &Settings, facts: &TunnelFacts) -> TunnelSettin
             bypass: &settings.bypass,
             local_networks: facts.local_networks,
         }),
-        dns: settings.accept_dns.then(|| facts.dns.clone()),
+        dns: facts.dns.filter(|_| settings.accept_dns).cloned(),
         mtu: MTU,
     }
 }
@@ -88,7 +88,7 @@ mod tests {
             exit_node: true,
             subnet_routes: subnets,
             local_networks: &[],
-            dns,
+            dns: Some(dns),
         }
     }
 
