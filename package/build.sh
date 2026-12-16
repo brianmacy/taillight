@@ -33,13 +33,15 @@ else
     TIMESTAMP=--timestamp=none
 fi
 VERSION=$(sed -nE '/^\[workspace.package\]/,/^\[/s/^version = "(.*)"/\1/p' Cargo.toml)
+# macOS replaces an active system extension only with one of another CFBundleVersion, so each commit gets its own.
+BUILD=$(git rev-list --count HEAD)
 
 cargo build ${FLAGS[@]+"${FLAGS[@]}"} --locked -p taillight-app -p taillight-tunnel
 rm -rf "$APP" "$ENTITLEMENTS"
 mkdir -p "$APP/Contents/MacOS" "$EXT/Contents/MacOS" "$ENTITLEMENTS"
 cp "target/$PROFILE/taillight" "$APP/Contents/MacOS/Taillight"
 cp "target/$PROFILE/taillight-tunnel" "$EXT/Contents/MacOS/$TUNNEL_ID"
-fill() { sed -e "s/@VERSION@/$VERSION/g" -e "s/@TEAM_ID@/$TEAM_ID/g" "$1" > "$2"; }
+fill() { sed -e "s/@VERSION@/$VERSION/g" -e "s/@BUILD@/$BUILD/g" -e "s/@TEAM_ID@/$TEAM_ID/g" "$1" > "$2"; }
 fill package/app-Info.plist "$APP/Contents/Info.plist"
 fill package/tunnel-Info.plist "$EXT/Contents/Info.plist"
 fill package/app.entitlements "$ENTITLEMENTS/app.entitlements"
@@ -66,4 +68,4 @@ if [[ -n $NOTARY_PROFILE ]]; then
 elif [[ $IDENTITY != - ]]; then
     echo "Not notarized (no notary_profile in package/signing.yaml): macOS will not install its extension" >&2
 fi
-echo "Built $APP $VERSION, signed by ${IDENTITY/#-/ad hoc}"
+echo "Built $APP $VERSION ($BUILD), signed by ${IDENTITY/#-/ad hoc}"
