@@ -51,8 +51,7 @@ With no arguments `Taillight` is the menu bar app. With a command it is the comm
 install            install the tunnel and its VPN configuration (asks for approval)
 up                 connect
 down               disconnect
-status [--json]    this Mac, the other devices and the exit node; JSON as Go's `tailscale status --json`
-whois [--json] IP  the device with this tailnet address: owner, system, app (JSON as Go's)
+status [--json]    this Mac, the other devices and the exit node
 login              sign in: opens the sign-in page in the browser
 exit-node NAME     send everything through NAME (name, MagicDNS name or address)
 exit-node off      stop using an exit node

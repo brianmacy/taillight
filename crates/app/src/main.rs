@@ -2,7 +2,6 @@
 
 mod cli;
 mod edit;
-mod go_json;
 mod menu;
 mod run;
 

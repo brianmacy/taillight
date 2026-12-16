@@ -11,8 +11,7 @@ usage: taillight <command>
   install            install the tunnel and its VPN configuration (asks for approval)
   up                 connect
   down               disconnect
-  status [--json]    this Mac, the other devices and the exit node (JSON as Go's `tailscale status --json`)
-  whois [--json] IP  the device with this tailnet address, and its owner
+  status [--json]    this Mac, the other devices and the exit node
   login              sign in: opens the sign-in page in the browser
   exit-node NAME     send everything through NAME (name, MagicDNS name or address)
   exit-node off      stop using an exit node
@@ -36,13 +35,6 @@ pub enum Command {
     Down,
     /// Show the status, as text or JSON.
     Status {
-        /// JSON instead of text.
-        json: bool,
-    },
-    /// Show the device with this tailnet address.
-    Whois {
-        /// The address.
-        address: std::net::IpAddr,
         /// JSON instead of text.
         json: bool,
     },
@@ -92,12 +84,6 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         ["down"] => Ok(Command::Down),
         ["status"] => Ok(Command::Status { json: false }),
         ["status", "--json"] => Ok(Command::Status { json: true }),
-        ["whois", address] | ["whois", "--json", address] => Ok(Command::Whois {
-            address: address
-                .parse()
-                .map_err(|_| format!("not an address: {address}"))?,
-            json: args.len() == 3,
-        }),
         ["login"] => Ok(Command::Login),
         ["exit-node", "off"] => Ok(Command::ExitNode(None)),
         ["exit-node", "list"] => Ok(Command::ExitNodeList),
@@ -184,24 +170,6 @@ pub fn format_status(status: &Status) -> String {
     out
 }
 
-/// `whois` as text, from its JSON: the device's name, then its owner, system and app.
-pub fn format_whois(whois: &serde_json::Value) -> String {
-    let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
-    let node = &whois["Node"];
-    let mut out = format!("{}\n", text(&node["Name"]).trim_end_matches('.'));
-    let owner = text(&whois["UserProfile"]["LoginName"]);
-    for (label, value) in [
-        ("owner", owner),
-        ("os", text(&node["Hostinfo"]["OS"])),
-        ("app", text(&node["Hostinfo"]["App"])),
-    ] {
-        if !value.is_empty() {
-            let _ = writeln!(out, "  {label:<6}{value}");
-        }
-    }
-    out
-}
-
 /// The peers that offer themselves as exit nodes, `*` on the one in use.
 pub fn format_exit_nodes(status: &Status) -> String {
     let offering: Vec<&Device> = status.peers.iter().filter(|d| d.exit_node_option).collect();
@@ -245,20 +213,6 @@ mod tests {
             ("down", Command::Down),
             ("status", Command::Status { json: false }),
             ("status --json", Command::Status { json: true }),
-            (
-                "whois 100.64.0.2",
-                Command::Whois {
-                    address: "100.64.0.2".parse().unwrap(),
-                    json: false,
-                },
-            ),
-            (
-                "whois --json fd7a:115c:a1e0::2",
-                Command::Whois {
-                    address: "fd7a:115c:a1e0::2".parse().unwrap(),
-                    json: true,
-                },
-            ),
             ("login", Command::Login),
             ("exit-node mini", Command::ExitNode(Some("mini".into()))),
             (

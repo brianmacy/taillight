@@ -19,7 +19,7 @@ use taillight_mac_sys::{
 
 use crate::{
     cli::{self, BypassCommand, Command},
-    edit, go_json,
+    edit,
 };
 
 /// The settings file, under the user's home.
@@ -54,7 +54,6 @@ fn execute(command: Command) -> Result<(), String> {
             Ok(())
         }
         Command::Status { json } => status(json),
-        Command::Whois { address, json } => whois(address, json),
         Command::Login => login(),
         Command::ExitNode(name) => {
             let mut settings = load_settings()?;
@@ -198,27 +197,14 @@ fn status(json: bool) -> Result<(), String> {
         }
     };
     if json {
-        println!("{:#}", go_json::status_json(&status));
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
+        );
     } else if !connected {
         println!("Disconnected");
     } else {
         print!("{}", cli::format_status(&status));
-    }
-    Ok(())
-}
-
-fn whois(address: std::net::IpAddr, json: bool) -> Result<(), String> {
-    let manager = installed()?;
-    if manager.status() != VpnStatus::Connected {
-        return Err("not connected: `taillight up`".into());
-    }
-    let status = ask_status(&manager)?;
-    let found = go_json::whois_json(&status, address)
-        .ok_or_else(|| format!("no device has the address {address}"))?;
-    if json {
-        println!("{found:#}");
-    } else {
-        print!("{}", cli::format_whois(&found));
     }
     Ok(())
 }
