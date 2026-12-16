@@ -1,0 +1,249 @@
+//! The tailnet's DNS: what macOS is told to ask the tunnel, and where names MagicDNS does not know
+//! are sent. See docs/plan.md, phase 5.
+
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+};
+
+use crate::tunnel_settings::DnsSettings;
+
+/// MagicDNS's IPv4 address.
+pub const MAGIC_DNS_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
+/// MagicDNS's IPv6 address.
+pub const MAGIC_DNS_V6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53);
+/// The DNS port.
+pub const PORT: u16 = 53;
+
+/// The tailnet's DNS settings, as the netmap gives them, with only the resolvers Taillight can use
+/// (plain DNS).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TailnetDns {
+    /// Whether MagicDNS is on.
+    pub magic_dns: bool,
+    /// Domains to try for short names, the tailnet's own first.
+    pub search_domains: Vec<String>,
+    /// Split DNS: a domain and its resolvers. No resolvers: MagicDNS alone answers for it.
+    pub routes: BTreeMap<String, Vec<SocketAddr>>,
+    /// Resolvers for every other name, when the tailnet overrides the Mac's own DNS.
+    pub resolvers: Vec<SocketAddr>,
+}
+
+/// Where a name that MagicDNS does not know goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Upstream<'a> {
+    /// To these resolvers, the first that answers.
+    Resolvers(&'a [SocketAddr]),
+    /// Nowhere: the answer is SERVFAIL.
+    Nowhere,
+}
+
+/// The reverse zones of the tailnet's addresses: `64.100.in-addr.arpa` to `127.100.in-addr.arpa`,
+/// and its IPv6 range.
+pub fn reverse_zones() -> Vec<String> {
+    let mut zones: Vec<String> = (64..=127)
+        .map(|n| format!("{n}.100.in-addr.arpa"))
+        .collect();
+    zones.push("0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa".into());
+    zones
+}
+
+fn normalize(name: &str) -> String {
+    name.trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn in_domain(name: &str, domain: &str) -> bool {
+    name == domain
+        || name
+            .strip_suffix(domain)
+            .is_some_and(|rest| rest.ends_with('.'))
+}
+
+impl TailnetDns {
+    /// The domains MagicDNS answers for alone: those without resolvers and, with MagicDNS on, the
+    /// search domains and the reverse zones.
+    pub fn magic_domains(&self) -> Vec<String> {
+        let mut domains: Vec<String> = self
+            .routes
+            .iter()
+            .filter(|(_, resolvers)| resolvers.is_empty())
+            .map(|(domain, _)| normalize(domain))
+            .collect();
+        if self.magic_dns {
+            domains.extend(self.search_domains.iter().map(|d| normalize(d)));
+            domains.extend(reverse_zones());
+        }
+        domains.sort();
+        domains.dedup();
+        domains
+    }
+
+    /// Whether every name is to be asked here: the tailnet overrides the Mac's DNS, or an exit
+    /// node is on and there are resolvers to ask through it.
+    pub fn takes_all_names(&self, exit_node: bool, exit_node_resolvers: &[IpAddr]) -> bool {
+        !self.resolvers.is_empty() || (exit_node && !exit_node_resolvers.is_empty())
+    }
+
+    /// What macOS is told: ask MagicDNS's addresses for the tailnet's domains, or for every name.
+    /// `None` if there is nothing for the tunnel to answer.
+    pub fn settings(&self, exit_node: bool, exit_node_resolvers: &[IpAddr]) -> Option<DnsSettings> {
+        let match_domains = if self.takes_all_names(exit_node, exit_node_resolvers) {
+            vec![String::new()]
+        } else {
+            let mut domains: Vec<String> = self.routes.keys().map(|d| normalize(d)).collect();
+            domains.extend(self.magic_domains());
+            domains.sort();
+            domains.dedup();
+            domains
+        };
+        if match_domains.is_empty() {
+            return None;
+        }
+        Some(DnsSettings {
+            servers: vec![MAGIC_DNS_V4.into(), MAGIC_DNS_V6.into()],
+            match_domains,
+            search_domains: self.search_domains.iter().map(|d| normalize(d)).collect(),
+        })
+    }
+
+    /// Where a name MagicDNS does not answer goes: the most specific split-DNS route, else the
+    /// tailnet's resolvers, else, with an exit node, `exit_node_resolvers`.
+    pub fn upstream<'a>(
+        &'a self,
+        name: &str,
+        exit_node: bool,
+        exit_node_resolvers: &'a [SocketAddr],
+    ) -> Upstream<'a> {
+        let name = normalize(name);
+        let route = self
+            .routes
+            .iter()
+            .filter(|(domain, _)| in_domain(&name, &normalize(domain)))
+            .max_by_key(|(domain, _)| normalize(domain).len());
+        let resolvers = match route {
+            Some((_, resolvers)) => resolvers.as_slice(),
+            None if !self.resolvers.is_empty() => &self.resolvers,
+            None if exit_node => exit_node_resolvers,
+            None => &[],
+        };
+        if resolvers.is_empty() {
+            Upstream::Nowhere
+        } else {
+            Upstream::Resolvers(resolvers)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resolver(text: &str) -> SocketAddr {
+        text.parse().unwrap()
+    }
+
+    fn tailnet() -> TailnetDns {
+        TailnetDns {
+            magic_dns: true,
+            search_domains: vec!["example.ts.net.".into()],
+            routes: BTreeMap::from([
+                ("corp.example".into(), vec![resolver("10.0.0.53:53")]),
+                ("lab.corp.example".into(), vec![resolver("10.9.0.53:53")]),
+                ("example.ts.net".into(), vec![]),
+            ]),
+            resolvers: vec![],
+        }
+    }
+
+    const QUAD9: [IpAddr; 1] = [IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))];
+
+    #[test]
+    fn without_an_exit_node_only_the_tailnets_names_come_here() {
+        let settings = tailnet().settings(false, &QUAD9).unwrap();
+        assert_eq!(
+            settings.servers,
+            [IpAddr::from(MAGIC_DNS_V4), IpAddr::from(MAGIC_DNS_V6)]
+        );
+        assert!(settings.match_domains.contains(&"example.ts.net".into()));
+        assert!(settings.match_domains.contains(&"corp.example".into()));
+        assert!(
+            settings
+                .match_domains
+                .contains(&"64.100.in-addr.arpa".into())
+        );
+        assert!(
+            settings
+                .match_domains
+                .contains(&"127.100.in-addr.arpa".into())
+        );
+        assert!(!settings.match_domains.contains(&String::new()));
+        assert_eq!(settings.search_domains, ["example.ts.net"]);
+    }
+
+    #[test]
+    fn an_exit_node_takes_every_name() {
+        let settings = tailnet().settings(true, &QUAD9).unwrap();
+        assert_eq!(settings.match_domains, [""]);
+        // With nowhere to send them, they stay with the Mac's own resolvers.
+        let settings = tailnet().settings(true, &[]).unwrap();
+        assert_ne!(settings.match_domains, [""]);
+    }
+
+    #[test]
+    fn global_resolvers_take_every_name() {
+        let dns = TailnetDns {
+            resolvers: vec![resolver("1.1.1.1:53")],
+            ..tailnet()
+        };
+        assert_eq!(dns.settings(false, &[]).unwrap().match_domains, [""]);
+    }
+
+    #[test]
+    fn nothing_to_answer() {
+        assert_eq!(TailnetDns::default().settings(false, &QUAD9), None);
+    }
+
+    #[test]
+    fn where_names_go() {
+        let dns = tailnet();
+        let exit = [resolver("9.9.9.9:53")];
+        assert_eq!(
+            dns.upstream("host.corp.example.", false, &exit),
+            Upstream::Resolvers(&[resolver("10.0.0.53:53")])
+        );
+        // The most specific route wins.
+        assert_eq!(
+            dns.upstream("a.lab.corp.example", false, &exit),
+            Upstream::Resolvers(&[resolver("10.9.0.53:53")])
+        );
+        assert_eq!(
+            dns.upstream("www.apple.com", true, &exit),
+            Upstream::Resolvers(&exit)
+        );
+        assert_eq!(
+            dns.upstream("www.apple.com", false, &exit),
+            Upstream::Nowhere
+        );
+        let global = TailnetDns {
+            resolvers: vec![resolver("1.1.1.1:53")],
+            ..tailnet()
+        };
+        assert_eq!(
+            global.upstream("www.apple.com", true, &exit),
+            Upstream::Resolvers(&[resolver("1.1.1.1:53")])
+        );
+    }
+
+    #[test]
+    fn magic_domains() {
+        let domains = tailnet().magic_domains();
+        assert!(domains.contains(&"example.ts.net".into()));
+        assert!(domains.contains(&"0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa".into()));
+        assert!(!domains.contains(&"corp.example".into()));
+        let off = TailnetDns {
+            magic_dns: false,
+            ..tailnet()
+        };
+        assert_eq!(off.magic_domains(), ["example.ts.net"]);
+    }
+}

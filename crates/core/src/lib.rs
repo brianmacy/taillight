@@ -2,11 +2,13 @@
 //! about macOS, so it is tested with `cargo test` alone.
 
 pub mod bypass;
+pub mod dns;
 pub mod ipc;
 pub mod magic_dns;
 pub mod routes;
 pub mod settings;
 pub mod tunnel_settings;
+pub mod udp;
 
 pub use bypass::{BypassEntry, EntryError, Notice, parse_entry};
 pub use settings::{LoadError, MAX_BYPASS, Settings, SettingsError, SettingsErrorKind};

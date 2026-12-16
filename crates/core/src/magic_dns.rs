@@ -37,8 +37,8 @@ pub struct Records {
 pub enum Answer {
     /// Send this reply.
     Reply(Vec<u8>),
-    /// Not a name of the tailnet: ask another resolver.
-    Forward,
+    /// Not a name of the tailnet: ask another resolver. The name, lower-cased, without the final dot.
+    Forward(String),
     /// Not a query at all: send nothing.
     Drop,
 }
@@ -127,6 +127,11 @@ fn error_reply(query: &[u8], rcode: RCODE) -> Answer {
     Answer::Reply(reply)
 }
 
+/// SERVFAIL for a query: for one no resolver answered.
+pub fn failure(query: &[u8]) -> Answer {
+    error_reply(query, RCODE::ServerFailure)
+}
+
 /// Answers one DNS query (the payload of a UDP packet) from `records`.
 pub fn answer(records: &Records, query: &[u8]) -> Answer {
     let Ok(packet) = Packet::parse(query) else {
@@ -141,11 +146,11 @@ pub fn answer(records: &Records, query: &[u8]) -> Answer {
     let [question] = packet.questions.as_slice() else {
         return error_reply(query, RCODE::FormatError);
     };
+    let name = normalize(&question.qname.to_string());
     if !matches!(question.qclass, QCLASS::CLASS(CLASS::IN) | QCLASS::ANY) {
-        return Answer::Forward;
+        return Answer::Forward(name);
     }
 
-    let name = normalize(&question.qname.to_string());
     let mut reply = Packet::new_reply(packet.id());
     reply.set_flags(PacketFlag::AUTHORITATIVE_ANSWER | PacketFlag::RECURSION_AVAILABLE);
     if packet.has_flags(PacketFlag::RECURSION_DESIRED) {
@@ -176,12 +181,12 @@ pub fn answer(records: &Records, query: &[u8]) -> Answer {
         } else if TAILNET_V4.contains(&address) || TAILNET_V6.contains(&address) {
             *reply.rcode_mut() = RCODE::NameError;
         } else {
-            return Answer::Forward;
+            return Answer::Forward(name);
         }
     } else if records.authoritative(&name) {
         *reply.rcode_mut() = RCODE::NameError;
     } else {
-        return Answer::Forward;
+        return Answer::Forward(name);
     }
 
     match reply.build_bytes_vec_compressed() {
@@ -293,7 +298,7 @@ mod tests {
         );
         assert_eq!(
             answer(&records, &query("1.1.168.192.in-addr.arpa", TYPE::PTR)),
-            Answer::Forward
+            Answer::Forward("1.1.168.192.in-addr.arpa".into())
         );
     }
 
@@ -305,13 +310,13 @@ mod tests {
             (RCODE::NameError, vec![])
         );
         assert_eq!(
-            answer(&records, &query("www.apple.com", TYPE::A)),
-            Answer::Forward
+            answer(&records, &query("WWW.apple.com.", TYPE::A)),
+            Answer::Forward("www.apple.com".into())
         );
         // Only whole labels count: this is not under example.ts.net.
         assert_eq!(
             answer(&records, &query("notexample.ts.net", TYPE::A)),
-            Answer::Forward
+            Answer::Forward("notexample.ts.net".into())
         );
     }
 
@@ -322,6 +327,10 @@ mod tests {
         bad.truncate(16);
         assert_eq!(reply(answer(&records, &bad)), (RCODE::FormatError, vec![]));
         assert_eq!(answer(&records, &[0x12, 0x34, 0x01]), Answer::Drop);
+        assert_eq!(
+            reply(failure(&query("a.b", TYPE::A))).0,
+            RCODE::ServerFailure
+        );
 
         let mut response = Packet::new_reply(0x1234);
         response.set_flags(PacketFlag::RECURSION_DESIRED);

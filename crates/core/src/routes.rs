@@ -1,6 +1,6 @@
 //! The routes that enter the tunnel, and those that don't: see docs/adr/0003-bypass-list.md.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
@@ -80,6 +80,23 @@ pub struct Routes {
     pub included: Vec<IpNet>,
     /// Routes kept out of the tunnel, sorted and merged.
     pub excluded: Vec<IpNet>,
+}
+
+impl Routes {
+    /// Whether macOS sends traffic for `addr` into the tunnel: the most specific route wins, and an
+    /// excluded route wins a tie.
+    pub fn carries(&self, addr: IpAddr) -> bool {
+        let best = |nets: &[IpNet]| {
+            nets.iter()
+                .filter(|n| n.contains(&addr))
+                .map(IpNet::prefix_len)
+                .max()
+        };
+        match (best(&self.included), best(&self.excluded)) {
+            (Some(included), Some(excluded)) => included > excluded,
+            (included, _) => included.is_some(),
+        }
+    }
 }
 
 /// Works out the tunnel's routes. The tailnet and the subnet routes always win over the bypass
@@ -312,5 +329,22 @@ mod tests {
             routes.excluded,
             nets(&["169.254.0.0/16", "192.168.0.0/16", "fe80::/10"])
         );
+    }
+
+    #[test]
+    fn which_addresses_the_tunnel_carries() {
+        let routes = Routes {
+            included: nets(&["0.0.0.0/0", "100.64.0.0/10", "10.1.0.0/16"]),
+            excluded: nets(&["9.9.9.9/32", "10.0.0.0/8", "17.0.0.0/8"]),
+        };
+        let carries = |text: &str| routes.carries(text.parse().unwrap());
+        assert!(carries("100.100.100.100"));
+        assert!(carries("149.112.112.112"));
+        assert!(!carries("9.9.9.9"));
+        assert!(!carries("17.253.144.10"));
+        // A subnet route inside an excluded network is more specific, so it wins.
+        assert!(carries("10.1.2.3"));
+        assert!(!carries("10.2.0.1"));
+        assert!(!carries("2001:db8::1"));
     }
 }

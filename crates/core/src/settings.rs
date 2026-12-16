@@ -4,6 +4,7 @@ use std::{
     fmt::Write as _,
     fs,
     io::{self, Write as _},
+    net::IpAddr,
     path::Path,
 };
 
@@ -28,6 +29,8 @@ pub struct Settings {
     pub accept_dns: bool,
     /// What goes directly while an exit node is on.
     pub bypass: Vec<BypassEntry>,
+    /// The DNS servers asked, through the exit node, while one is on and the tailnet names none.
+    pub exit_node_resolvers: Vec<IpAddr>,
 }
 
 /// The file as written, before it is checked.
@@ -38,6 +41,7 @@ struct File {
     accept_routes: Option<bool>,
     accept_dns: Option<bool>,
     bypass: Option<Vec<String>>,
+    exit_node_resolvers: Option<Vec<String>>,
 }
 
 /// Why a settings file can't be used.
@@ -65,6 +69,9 @@ pub enum SettingsErrorKind {
     /// The list is too long.
     #[error("the bypass list has {0} entries; at most {MAX_BYPASS} are allowed")]
     TooMany(usize),
+    /// An exit node resolver is not an IP address.
+    #[error("{0:?} in exit_node_resolvers is not an IP address")]
+    Resolver(String),
 }
 
 /// Why the settings could not be loaded.
@@ -109,6 +116,18 @@ impl Settings {
                 .unwrap_or(true),
             accept_dns: file.accept_dns.or(defaults.accept_dns).unwrap_or(true),
             bypass: Vec::with_capacity(entries.len()),
+            exit_node_resolvers: file
+                .exit_node_resolvers
+                .or(defaults.exit_node_resolvers)
+                .unwrap_or_default()
+                .iter()
+                .map(|r| {
+                    r.trim().parse().map_err(|_| SettingsError {
+                        line: None,
+                        kind: SettingsErrorKind::Resolver(r.clone()),
+                    })
+                })
+                .collect::<Result<_, _>>()?,
         };
         if entries.len() > MAX_BYPASS {
             return Err(SettingsError {
@@ -163,6 +182,12 @@ impl Settings {
             for entry in &self.bypass {
                 let _ = writeln!(out, "  - {}", quoted(&entry.to_string()));
             }
+        }
+        out.push_str(
+            "exit_node_resolvers:  # DNS while an exit node is on and the tailnet names none\n",
+        );
+        for resolver in &self.exit_node_resolvers {
+            let _ = writeln!(out, "  - {}", quoted(&resolver.to_string()));
         }
         out
     }
@@ -273,7 +298,30 @@ mod tests {
                     net("2a01:b740::/32"),
                     net("2403:300::/32"),
                 ],
+                exit_node_resolvers: vec![
+                    "9.9.9.9".parse().unwrap(),
+                    "149.112.112.112".parse().unwrap()
+                ],
             }
+        );
+    }
+
+    #[test]
+    fn exit_node_resolvers_must_be_addresses() {
+        let (settings, _) =
+            Settings::from_yaml("exit_node_resolvers: [1.1.1.1, \"2606:4700:4700::1111\"]")
+                .unwrap();
+        assert_eq!(
+            settings.exit_node_resolvers,
+            [
+                "1.1.1.1".parse::<std::net::IpAddr>().unwrap(),
+                "2606:4700:4700::1111".parse().unwrap()
+            ]
+        );
+        let err = Settings::from_yaml("exit_node_resolvers: [dns.quad9.net]").unwrap_err();
+        assert_eq!(
+            err.kind,
+            SettingsErrorKind::Resolver("dns.quad9.net".into())
         );
     }
 

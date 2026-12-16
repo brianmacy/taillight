@@ -8,3 +8,6 @@ bypass:                  # goes directly while an exit node is on
   - 2620:149::/32        # Apple (APPLE-WWNET)
   - 2a01:b740::/32       # Apple (APPLE-INTERNET)
   - 2403:300::/32        # Apple (APPLE-SG)
+exit_node_resolvers:     # DNS while an exit node is on and the tailnet names no resolvers; asked through the exit node
+  - 9.9.9.9              # Quad9
+  - 149.112.112.112      # Quad9
