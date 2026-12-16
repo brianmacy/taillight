@@ -210,4 +210,56 @@ Enough for `taillight status --json` in Go's field names (phase 6).
 
 - **Tests:** status of a runtime fed a recorded netmap (the fork's existing serde test data) lists the peers with the right fields.
 
-Phases 2 to 10 get their detailed tasks here when they are next.
+### Phase 1 result (2026-12-16)
+
+Branches `packet-overlay` (`7db0f25`), `route-policy` (`d7b2d25`), `status-api` (`400bec1`) in `tsr-app-fork`, each off upstream
+`0499070`, each signed off. `app-next` = fork `main` (`.9`) + the three; conflicts were additive (tests, re-exports, changelog).
+The live tests (`tests/packet_tunnel.rs`, `tests/peers.rs`) are gated on `TS_RS_TEST_NET` and a reusable auth key, and have **not**
+run yet: the owner has to run them, or give the key to a test run himself.
+
+---
+
+## Phase 2: the bundle, the provider, and the messages
+
+### File structure
+
+| File | Responsibility |
+|---|---|
+| `crates/core/src/ipc.rs` | `Request`, `Response` between app/CLI and tunnel, JSON |
+| `crates/core/src/tunnel_settings.rs` | `TunnelSettings` (addresses, routes, DNS, MTU) from netmap facts + settings |
+| `crates/mac-sys/src/provider.rs` | `define_class!` subclass of `NEPacketTunnelProvider`, calling a Rust `TunnelHandler` |
+| `crates/mac-sys/src/packet_flow.rs` | read loop and write of `NEPacketTunnelFlow` |
+| `crates/mac-sys/src/network_settings.rs` | `TunnelSettings` → `NEPacketTunnelNetworkSettings` |
+| `crates/mac-sys/src/vpn.rs` | app side: `NETunnelProviderManager` load, save, start, stop, `sendProviderMessage` |
+| `crates/mac-sys/src/system_extension.rs` | `OSSystemExtensionRequest` activation |
+| `crates/tunnel/src/main.rs` | registers the class, `NEProvider.startSystemExtensionMode`, `dispatch_main` |
+| `crates/app/src/main.rs` | CLI when given a command, else the menu bar app |
+| `package/build.sh`, `package/*.plist`, `package/*.entitlements` | the bundle, signed ad-hoc or with `package/signing.yaml` |
+
+### Task 2.1: IPC messages (core)
+
+**Produces:** `enum Request { Status, Up, Down, Login, Logout, Apply(Settings) }`, `enum Response { Status(StatusReply), Ok,
+NeedsLogin(String /* URL */), Error(String) }`, `fn encode<T: Serialize>(&T) -> Vec<u8>`, `fn decode<T>(&[u8]) -> Result<T, IpcError>`;
+a version field in each message; messages over 1 MiB refused.
+**Tests:** round trip of each variant; a message from a newer version is refused with `IpcError::Version`; 1 MiB + 1 refused.
+
+### Task 2.2: Tunnel settings (core)
+
+**Produces:** `struct TunnelSettings { ipv4: Ipv4Addr, ipv6: Ipv6Addr, routes: Routes, dns: Option<DnsSettings>, mtu: u16 }`,
+`fn tunnel_settings(self_addrs, &Settings, exit_node_on, subnet_routes, local_networks) -> TunnelSettings`; MTU 1280.
+**Tests:** addresses carried; routes are `tunnel_routes`' result; `accept_dns: false` gives `dns: None`.
+
+### Task 2.3: `mac-sys` provider and packet flow
+
+`TunnelHandler` trait (`start(options) -> Result<TunnelSettings, String>`, `stop()`, `message(Vec<u8>) -> Vec<u8>`, `sleep()`,
+`wake()`, `packets_from_os(Vec<Vec<u8>>)`), set once per process. The class name `TaillightTunnelProvider` is fixed in the
+extension's `Info.plist`. **Test:** an example binary that registers the class and checks `NSClassFromString` finds it and that it
+is a subclass of `NEPacketTunnelProvider` (no entitlement needed).
+
+### Task 2.4: `tunnel` and `app` binaries, bundle and signing
+
+`package/build.sh [--release]` builds both, assembles `build/Taillight.app` with the extension inside, writes the version, signs
+inside out (ad-hoc without `package/signing.yaml`), and runs `codesign --verify --deep --strict` and `plutil -lint`.
+**Test:** the script exits 0 on this Mac; `codesign -d --entitlements -` shows the entitlements of ADR 0001 on both.
+
+Phase 3 (first light) needs the owner's Apple steps; it gets its tasks when those are done.
