@@ -119,6 +119,8 @@ struct Shared {
     failover: Mutex<failover::Failover>,
     /// Pings the candidate exit nodes.
     pinger: ping::Pinger,
+    /// The last hour's traffic, a sample a second.
+    history: Mutex<taillight_core::traffic::History>,
     /// When this Mac last sent more than [`BUSY_RATE`] packets a second.
     busy_at: Mutex<tokio::time::Instant>,
 }
@@ -199,6 +201,7 @@ impl Engine {
             failover: Mutex::new(failover::Failover::default()),
             pinger: ping::Pinger::default(),
             busy_at: Mutex::new(tokio::time::Instant::now()),
+            history: Mutex::default(),
         });
         runtime.spawn(bring_up(shared.clone()));
         Ok(Engine { runtime, shared })
@@ -234,6 +237,9 @@ impl Engine {
     fn answer(&self, request: Request) -> Response {
         match request {
             Request::Status => Response::Status(Box::new(self.status())),
+            Request::Traffic { since } => Response::Traffic {
+                samples: lock(&self.shared.history).since(since),
+            },
             Request::Login => login_answer(&self.runtime, &self.shared.phase, LOGIN_WAIT),
             Request::Logout => Response::Error {
                 message: "signing out comes with a later version".into(),
@@ -394,11 +400,22 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
 
 /// Logs the traffic's counts every few seconds while there is traffic, to see where a slow transfer waits.
 async fn log_traffic(shared: Arc<Shared>) {
+    // Also keeps the last hour's seconds for the traffic window.
     let mut every = tokio::time::interval(TRAFFIC_LOG);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         every.tick().await;
         let (to_mac, from_mac) = (shared.traffic.to_mac.take(), shared.traffic.from_mac.take());
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        lock(&shared.history).push(taillight_core::traffic::Sample {
+            at,
+            sent_bytes: from_mac.bytes,
+            received_bytes: to_mac.bytes,
+            sent_packets: from_mac.packets,
+            received_packets: to_mac.packets,
+        });
         if to_mac.packets + from_mac.packets > 0 {
             tracing::info!(target: "taillight_engine::traffic", "to the Mac: {to_mac}; from the Mac: {from_mac}");
         }

@@ -35,12 +35,17 @@ pub enum Request {
         /// The settings file's text.
         settings_yaml: String,
     },
+    /// The traffic's samples after `since`, in seconds since the epoch.
+    Traffic {
+        /// Seconds since the epoch; 0 for all that are kept.
+        since: u64,
+    },
 }
 
 impl Request {
     /// Whether other apps may ask it through the Mach service: only what reads.
     pub fn reads_only(&self) -> bool {
-        matches!(self, Request::Status)
+        matches!(self, Request::Status | Request::Traffic { .. })
     }
 
     /// The request's name, as sent, for logs: without the settings it may carry.
@@ -50,6 +55,7 @@ impl Request {
             Request::Login => "login",
             Request::Logout => "logout",
             Request::Apply { .. } => "apply",
+            Request::Traffic { .. } => "traffic",
         }
     }
 }
@@ -62,6 +68,11 @@ pub enum Response {
     Ok,
     /// The answer to [`Request::Status`].
     Status(Box<Status>),
+    /// The answer to [`Request::Traffic`].
+    Traffic {
+        /// Oldest first.
+        samples: Vec<crate::traffic::Sample>,
+    },
     /// Sign in at this URL in a browser.
     NeedsLogin {
         /// The URL to open.
@@ -276,9 +287,30 @@ mod tests {
             Request::Apply {
                 settings_yaml: "exit_node: \"\"\n".into(),
             },
+            Request::Traffic {
+                since: 1_800_000_000,
+            },
         ] {
             assert_eq!(decode::<Request>(&encode(&request)).unwrap(), request);
         }
+        // Other apps may read the traffic, as the status, and change nothing.
+        assert!(Request::Traffic { since: 0 }.reads_only());
+        assert!(!Request::Logout.reads_only());
+    }
+
+    #[test]
+    fn an_hour_of_traffic_fits_in_a_message() {
+        let big = crate::traffic::Sample {
+            at: 1_800_000_000,
+            sent_bytes: u64::MAX,
+            received_bytes: u64::MAX,
+            sent_packets: u64::MAX,
+            received_packets: u64::MAX,
+        };
+        let answer = Response::Traffic {
+            samples: vec![big; crate::traffic::KEPT],
+        };
+        assert!(decode::<Response>(&encode(&answer)).is_ok());
     }
 
     #[test]
@@ -290,6 +322,15 @@ mod tests {
             },
             Response::Error {
                 message: "no".into(),
+            },
+            Response::Traffic {
+                samples: vec![crate::traffic::Sample {
+                    at: 1_800_000_000,
+                    sent_bytes: 1500,
+                    received_bytes: 90_000,
+                    sent_packets: 3,
+                    received_packets: 60,
+                }],
             },
             Response::Status(Box::new(Status {
                 state: State::Running,

@@ -11,6 +11,7 @@ use taillight_core::{
     Settings,
     ipc::{self, Request, Response, State, Status},
     settings::LoadError,
+    traffic::Sample,
 };
 use taillight_mac_sys::{
     system_extension::{self, Activation},
@@ -54,6 +55,7 @@ fn execute(command: Command) -> Result<(), String> {
             Ok(())
         }
         Command::Status { json } => status(json),
+        Command::Traffic { json } => traffic(json),
         Command::Login => login(),
         Command::ExitNode(names) => {
             let mut settings = load_settings()?;
@@ -141,6 +143,37 @@ pub(crate) fn ask_status(manager: &Manager) -> Result<Status, String> {
         Response::Error { message } => Err(message),
         other => Err(format!("unexpected answer: {other:?}")),
     }
+}
+
+/// The traffic's samples after `since`, in seconds since the epoch.
+pub(crate) fn ask_traffic(manager: &Manager, since: u64) -> Result<Vec<Sample>, String> {
+    match ask(manager, &Request::Traffic { since })? {
+        Response::Traffic { samples } => Ok(samples),
+        Response::Error { message } => Err(message),
+        other => Err(format!("unexpected answer: {other:?}")),
+    }
+}
+
+/// Prints the last minute's traffic.
+fn traffic(json: bool) -> Result<(), String> {
+    let manager = installed()?;
+    if manager.status() != VpnStatus::Connected {
+        return Err("Disconnected".into());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs();
+    let samples = ask_traffic(&manager, now.saturating_sub(60))?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&samples).map_err(|e| e.to_string())?
+        );
+    } else {
+        print!("{}", cli::format_traffic(&samples));
+    }
+    Ok(())
 }
 
 /// Polls `done` until it says yes or `limit` passes.

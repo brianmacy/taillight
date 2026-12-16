@@ -2,7 +2,10 @@
 
 use std::fmt::Write as _;
 
-use taillight_core::ipc::{Device, ExitCandidate, State, Status};
+use taillight_core::{
+    ipc::{Device, ExitCandidate, State, Status},
+    traffic::{Line, Sample, stats},
+};
 
 /// What to print when the command line is wrong.
 pub const USAGE: &str = "\
@@ -12,6 +15,7 @@ usage: taillight <command>
   up                 connect
   down               disconnect
   status [--json]    this Mac, the other devices and the exit node
+  traffic [--json]   the last minute's traffic in Mbit/s: now, average and peak
   login              sign in: opens the sign-in page in the browser
   exit-node NAME...  send everything through the first healthy one of NAME... (names, MagicDNS names,
                      addresses, or auto for any other); see docs/adr/0007-exit-node-failover.md
@@ -38,6 +42,11 @@ pub enum Command {
     /// Show the status, as text or JSON.
     Status {
         /// JSON instead of text.
+        json: bool,
+    },
+    /// The last minute's traffic.
+    Traffic {
+        /// The samples as JSON instead of text.
         json: bool,
     },
     /// Sign in.
@@ -86,6 +95,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         ["down"] => Ok(Command::Down),
         ["status"] => Ok(Command::Status { json: false }),
         ["status", "--json"] => Ok(Command::Status { json: true }),
+        ["traffic"] => Ok(Command::Traffic { json: false }),
+        ["traffic", "--json"] => Ok(Command::Traffic { json: true }),
         ["login"] => Ok(Command::Login),
         ["exit-node", "off"] => Ok(Command::ExitNode(Vec::new())),
         ["exit-node", "list"] => Ok(Command::ExitNodeList),
@@ -179,6 +190,33 @@ pub fn format_status(status: &Status) -> String {
     out
 }
 
+/// The last minute's traffic as a table of Mbit/s: now, average and peak for each line.
+pub fn format_traffic(samples: &[Sample]) -> String {
+    if samples.is_empty() {
+        return "No traffic counted yet\n".into();
+    }
+    let mut out = format!(
+        "The last {} s, in Mbit/s\n{:<16}  {:>8}  {:>8}  {:>8}\n",
+        samples.len(),
+        "",
+        "now",
+        "average",
+        "peak"
+    );
+    for line in Line::ALL {
+        let s = stats(samples, line);
+        let _ = writeln!(
+            out,
+            "{:<16}  {:>8.2}  {:>8.2}  {:>8.2}",
+            line.name(),
+            s.current,
+            s.average,
+            s.peak
+        );
+    }
+    out
+}
+
 /// The peers that offer themselves as exit nodes, in the order they are tried, `*` on the one in use,
 /// with their scores (ADR 0007), then why the one in use was chosen.
 pub fn format_exit_nodes(status: &Status) -> String {
@@ -250,6 +288,8 @@ mod tests {
             ("down", Command::Down),
             ("status", Command::Status { json: false }),
             ("status --json", Command::Status { json: true }),
+            ("traffic", Command::Traffic { json: false }),
+            ("traffic --json", Command::Traffic { json: true }),
             ("login", Command::Login),
             ("exit-node mini", Command::ExitNode(vec!["mini".into()])),
             (
@@ -439,5 +479,24 @@ mod tests {
             format_status(&status),
             "Needs sign-in: run `taillight login`\n"
         );
+    }
+
+    #[test]
+    fn traffic_table() {
+        let mbit = |at: u64, sent: u64, received: u64| Sample {
+            at,
+            sent_bytes: sent * 125_000,
+            received_bytes: received * 125_000,
+            ..Sample::default()
+        };
+        let samples = [mbit(1, 1, 10), mbit(2, 3, 50), mbit(3, 2, 30)];
+        assert_eq!(
+            format_traffic(&samples),
+            "The last 3 s, in Mbit/s\n                       now   average      peak\n\
+             sent                  2.00      2.00      3.00\n\
+             received             30.00     30.00     50.00\n\
+             total                32.00     32.00     53.00\n"
+        );
+        assert_eq!(format_traffic(&[]), "No traffic counted yet\n");
     }
 }

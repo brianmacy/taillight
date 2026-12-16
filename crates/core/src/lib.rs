@@ -8,6 +8,7 @@ pub mod ipc;
 pub mod magic_dns;
 pub mod routes;
 pub mod settings;
+pub mod traffic;
 pub mod tunnel_settings;
 pub mod udp;
 
