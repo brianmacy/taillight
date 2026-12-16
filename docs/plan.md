@@ -215,7 +215,7 @@ Enough for `taillight status --json` in Go's field names (phase 6).
 Branches `packet-overlay` (`7db0f25`), `route-policy` (`d7b2d25`), `status-api` (`400bec1`) in `tsr-app-fork`, each off upstream
 `0499070`, each signed off. `app-next` = fork `main` (`.9`) + the three; conflicts were additive (tests, re-exports, changelog).
 The live tests (`tests/packet_tunnel.rs`, `tests/peers.rs`) are gated on `TS_RS_TEST_NET` and a reusable auth key, and have **not**
-run yet: the owner has to run them, or give the key to a test run himself.
+run yet: the owner has to run them with a reusable key of the tailnet; Claude never handles keys.
 
 ---
 
