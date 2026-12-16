@@ -3,7 +3,8 @@
 A macOS app for a Tailscale network, written in Rust on [our fork of tailscale-rs](https://github.com/brianmacy/tailscale-rs).
 It is meant to replace Tailscale's own macOS app on the owner's Macs. It is not made by or affiliated with Tailscale.
 
-**Status:** design done (2026-12-16); building phase 0 of the [plan](docs/plan.md). Nothing runs yet.
+**Status:** phases 0–2 of the [plan](docs/plan.md) built (2026-12-16): settings, routes, the provider, and a bundle that signs
+and verifies. Phase 3 (first light on the MacBook) waits for the owner's Apple steps in [ADR 0001](docs/adr/0001-packet-tunnel-system-extension.md).
 
 ## What it adds
 
@@ -29,7 +30,15 @@ It is meant to replace Tailscale's own macOS app on the owner's Macs. It is not 
 cargo test
 ```
 
-The app bundle and its signing come in phase 2.
+Build `build/Taillight.app`, with the tunnel inside:
+
+```bash
+package/build.sh --release
+```
+
+It signs ad hoc unless `package/signing.yaml` names a Developer ID identity, the team and the two provisioning profiles (copy
+[`signing.example.yaml`](package/signing.example.yaml); the file is not committed). An ad-hoc bundle verifies but macOS will not
+run its extension.
 
 ## Licence
 

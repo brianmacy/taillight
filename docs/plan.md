@@ -227,14 +227,13 @@ run yet: the owner has to run them with a reusable key of the tailnet; Claude ne
 |---|---|
 | `crates/core/src/ipc.rs` | `Request`, `Response` between app/CLI and tunnel, JSON |
 | `crates/core/src/tunnel_settings.rs` | `TunnelSettings` (addresses, routes, DNS, MTU) from netmap facts + settings |
-| `crates/mac-sys/src/provider.rs` | `define_class!` subclass of `NEPacketTunnelProvider`, calling a Rust `TunnelHandler` |
-| `crates/mac-sys/src/packet_flow.rs` | read loop and write of `NEPacketTunnelFlow` |
+| `crates/mac-sys/src/tunnel.rs` | `define_class!` subclass of `NEPacketTunnelProvider` calling a Rust `TunnelHandler`; read loop and write of `NEPacketTunnelFlow` |
 | `crates/mac-sys/src/network_settings.rs` | `TunnelSettings` → `NEPacketTunnelNetworkSettings` |
 | `crates/mac-sys/src/vpn.rs` | app side: `NETunnelProviderManager` load, save, start, stop, `sendProviderMessage` |
 | `crates/mac-sys/src/system_extension.rs` | `OSSystemExtensionRequest` activation |
 | `crates/tunnel/src/main.rs` | registers the class, `NEProvider.startSystemExtensionMode`, `dispatch_main` |
 | `crates/app/src/main.rs` | CLI when given a command, else the menu bar app |
-| `package/build.sh`, `package/*.plist`, `package/*.entitlements` | the bundle, signed ad-hoc or with `package/signing.yaml` |
+| `package/build.sh`, `package/*-Info.plist`, `package/*.entitlements`, `package/signing.example.yaml` | the bundle, signed ad-hoc or with `package/signing.yaml` |
 
 ### Task 2.1: IPC messages (core)
 
@@ -265,5 +264,8 @@ text travels in `providerConfiguration["settings"]`. **Test:** `tests/provider.r
 `package/build.sh [--release]` builds both, assembles `build/Taillight.app` with the extension inside, writes the version, signs
 inside out (ad-hoc without `package/signing.yaml`), and runs `codesign --verify --deep --strict` and `plutil -lint`.
 **Test:** the script exits 0 on this Mac; `codesign -d --entitlements -` shows the entitlements of ADR 0001 on both.
+`app` and `vpn.rs`/`system_extension.rs` move to phase 3: until then the tunnel's handler refuses to start ("no engine yet") and
+the app only answers `taillight version`. `@TEAM_ID@` and `@VERSION@` in the plists and entitlements are filled in at build time.
+**Done:** the script exits 0 with ad-hoc signing; both bundles show ADR 0001's entitlements.
 
 Phase 3 (first light) needs the owner's Apple steps; it gets its tasks when those are done.

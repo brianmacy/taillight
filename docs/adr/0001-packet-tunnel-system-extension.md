@@ -60,13 +60,16 @@ ID provisioning profile embedded.
 | Bundle | Entitlements |
 |---|---|
 | `Taillight.app` | `com.apple.developer.networking.networkextension` = `[packet-tunnel-provider-systemextension]`; `com.apple.developer.system-extension.install` = true; `com.apple.application-identifier` and `com.apple.developer.team-identifier` as in its profile |
-| `com.brianmacy.taillight.tunnel.systemextension` | `com.apple.developer.networking.networkextension` = `[packet-tunnel-provider-systemextension]`; `com.apple.security.app-sandbox` = true; `com.apple.security.network.client` = true; `com.apple.security.network.server` = true; identifier entitlements as in its profile |
+| `com.brianmacy.taillight.tunnel.systemextension` | `com.apple.developer.networking.networkextension` = `[packet-tunnel-provider-systemextension]`; `com.apple.security.app-sandbox` = true; `com.apple.security.application-groups` = `[<team>.com.brianmacy.taillight]`; `com.apple.security.network.client` = true; `com.apple.security.network.server` = true; identifier entitlements as in its profile |
 
 - **The `-systemextension` value** is the one for Developer ID. The plain `packet-tunnel-provider` is for the App Store only.
 - **The extension is sandboxed,** although a system extension need not be. It reads packets from strangers before it knows who sent
   them, so it gets only the network and its own container. If the sandbox forbids something the fork needs (the route socket of
   `ts_netmon` is the likely one), phase 2 finds it, and the entitlement for exactly that is added, not the sandbox removed.
-- **No app group.** The app and the tunnel share nothing on disk; they talk through the Network Extension call.
+- **One app group, for a name only.** The extension's `NEMachServiceName` must start with an app group it holds, so it holds
+  `<team>.com.brianmacy.taillight` and its Mach service is `<team>.com.brianmacy.taillight.tunnel` (the official app does the
+  same). The app holds no group: the two share nothing on disk and talk through the Network Extension call. A team-prefixed group
+  needs no registration in the developer account. Changed 2026-12-16, while building phase 2.
 - The extension sits at `Contents/Library/SystemExtensions/com.brianmacy.taillight.tunnel.systemextension`. Its `Info.plist` names
   the provider class under `NetworkExtension` → `NEProviderClasses` → `com.apple.networkextension.packet-tunnel`.
 

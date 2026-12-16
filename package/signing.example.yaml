@@ -1,0 +1,6 @@
+# Copy to package/signing.yaml (not committed) to sign with Developer ID. Without it, build.sh signs ad hoc.
+# Flat `key: value` lines only.
+identity: "Developer ID Application: Your Name (TEAMID1234)"
+team_id: TEAMID1234
+app_profile: /path/to/Taillight.provisionprofile
+tunnel_profile: /path/to/Taillight_Tunnel.provisionprofile

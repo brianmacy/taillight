@@ -1,0 +1,17 @@
+[package]
+name = "taillight-app"
+description = "Taillight's menu bar app, and its command line when given a command"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "taillight"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+taillight-core.workspace = true

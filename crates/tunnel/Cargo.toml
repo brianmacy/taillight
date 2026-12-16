@@ -1,0 +1,18 @@
+[package]
+name = "taillight-tunnel"
+description = "Taillight's system extension: the packet tunnel"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "taillight-tunnel"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+taillight-core.workspace = true
+taillight-mac-sys.workspace = true

@@ -1,0 +1,54 @@
+#!/bin/bash
+# Build Taillight.app, with its tunnel inside, in build/. Usage: build.sh [--release]
+# Signs with what package/signing.yaml names (see signing.example.yaml), or ad hoc without it.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+PROFILE=debug
+FLAGS=()
+if [[ ${1:-} == --release ]]; then
+    PROFILE=release
+    FLAGS=(--release)
+fi
+TUNNEL_ID=com.brianmacy.taillight.tunnel
+APP=build/Taillight.app
+EXT=$APP/Contents/Library/SystemExtensions/$TUNNEL_ID.systemextension
+ENTITLEMENTS=build/entitlements
+export MACOSX_DEPLOYMENT_TARGET=26.0
+
+setting() { sed -nE "s/^$1: *\"?([^\"]*)\"? *$/\1/p" package/signing.yaml; }
+if [[ -f package/signing.yaml ]]; then
+    IDENTITY=$(setting identity)
+    TEAM_ID=$(setting team_id)
+    APP_PROFILE=$(setting app_profile)
+    TUNNEL_PROFILE=$(setting tunnel_profile)
+    TIMESTAMP=--timestamp
+else
+    # Ad hoc: the bundle can be checked but macOS will not run the extension.
+    IDENTITY=-
+    TEAM_ID=0000000000
+    APP_PROFILE=
+    TUNNEL_PROFILE=
+    TIMESTAMP=--timestamp=none
+fi
+VERSION=$(sed -nE '/^\[workspace.package\]/,/^\[/s/^version = "(.*)"/\1/p' Cargo.toml)
+
+cargo build ${FLAGS[@]+"${FLAGS[@]}"} --locked -p taillight-app -p taillight-tunnel
+rm -rf "$APP" "$ENTITLEMENTS"
+mkdir -p "$APP/Contents/MacOS" "$EXT/Contents/MacOS" "$ENTITLEMENTS"
+cp "target/$PROFILE/taillight" "$APP/Contents/MacOS/Taillight"
+cp "target/$PROFILE/taillight-tunnel" "$EXT/Contents/MacOS/$TUNNEL_ID"
+fill() { sed -e "s/@VERSION@/$VERSION/g" -e "s/@TEAM_ID@/$TEAM_ID/g" "$1" > "$2"; }
+fill package/app-Info.plist "$APP/Contents/Info.plist"
+fill package/tunnel-Info.plist "$EXT/Contents/Info.plist"
+fill package/app.entitlements "$ENTITLEMENTS/app.entitlements"
+fill package/tunnel.entitlements "$ENTITLEMENTS/tunnel.entitlements"
+if [[ -n $APP_PROFILE ]]; then cp "$APP_PROFILE" "$APP/Contents/embedded.provisionprofile"; fi
+if [[ -n $TUNNEL_PROFILE ]]; then cp "$TUNNEL_PROFILE" "$EXT/Contents/embedded.provisionprofile"; fi
+plutil -lint -s "$APP/Contents/Info.plist" "$EXT/Contents/Info.plist" "$ENTITLEMENTS"/*.entitlements
+
+sign() { codesign --force --options runtime "$TIMESTAMP" --sign "$IDENTITY" "$@"; }
+# From the inside out, because the app's signature covers the extension.
+sign --entitlements "$ENTITLEMENTS/tunnel.entitlements" "$EXT"
+sign --entitlements "$ENTITLEMENTS/app.entitlements" "$APP"
+codesign --verify --deep --strict "$APP"
+echo "Built $APP $VERSION, signed by ${IDENTITY/#-/ad hoc}"
