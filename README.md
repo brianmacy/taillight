@@ -54,6 +54,13 @@ status [--json]    this Mac, the other devices and the exit node
 login              sign in: opens the sign-in page in the browser
 exit-node NAME     send everything through NAME (name, MagicDNS name or address)
 exit-node off      stop using an exit node
+exit-node list     the devices that offer themselves as exit nodes
+bypass list        what goes directly while an exit node is on
+bypass add ENTRY   add a network (17.0.0.0/8, 2620:149::/32) or `local`
+bypass remove ENTRY
+bypass reload      apply the settings file after editing it by hand
+routes on|off      use other devices' subnet routes
+dns on|off         use the tailnet's DNS settings
 version            this build's version
 ```
 

@@ -15,6 +15,13 @@ usage: taillight <command>
   login              sign in: opens the sign-in page in the browser
   exit-node NAME     send everything through NAME (name, MagicDNS name or address)
   exit-node off      stop using an exit node
+  exit-node list     the devices that offer themselves as exit nodes
+  bypass list        what goes directly while an exit node is on
+  bypass add ENTRY   add a network (17.0.0.0/8, 2620:149::/32) or `local`
+  bypass remove ENTRY
+  bypass reload      apply the settings file after editing it by hand
+  routes on|off      use other devices' subnet routes
+  dns on|off         use the tailnet's DNS settings
   version            this build's version";
 
 /// A command of the command line.
@@ -35,8 +42,37 @@ pub enum Command {
     Login,
     /// Choose the exit node, or none.
     ExitNode(Option<String>),
+    /// List the exit nodes.
+    ExitNodeList,
+    /// Show or change the bypass list.
+    Bypass(BypassCommand),
+    /// Use other devices' subnet routes, or not.
+    Routes(bool),
+    /// Use the tailnet's DNS settings, or not.
+    Dns(bool),
     /// Print the version.
     Version,
+}
+
+/// What to do with the bypass list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BypassCommand {
+    /// Print it.
+    List,
+    /// Add an entry.
+    Add(String),
+    /// Remove an entry.
+    Remove(String),
+    /// Apply the file after a hand edit.
+    Reload,
+}
+
+fn on_off(word: &str) -> Option<bool> {
+    match word {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
 }
 
 /// Reads the command line, without the program's name.
@@ -50,9 +86,20 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         ["status", "--json"] => Ok(Command::Status { json: true }),
         ["login"] => Ok(Command::Login),
         ["exit-node", "off"] => Ok(Command::ExitNode(None)),
+        ["exit-node", "list"] => Ok(Command::ExitNodeList),
         ["exit-node", name] if !name.trim().is_empty() => {
             Ok(Command::ExitNode(Some(name.trim().to_string())))
         }
+        ["bypass", "list"] => Ok(Command::Bypass(BypassCommand::List)),
+        ["bypass", "add", entry] => Ok(Command::Bypass(BypassCommand::Add(entry.to_string()))),
+        ["bypass", "remove", entry] => {
+            Ok(Command::Bypass(BypassCommand::Remove(entry.to_string())))
+        }
+        ["bypass", "reload"] => Ok(Command::Bypass(BypassCommand::Reload)),
+        ["routes", word] if on_off(word).is_some() => {
+            Ok(Command::Routes(on_off(word) == Some(true)))
+        }
+        ["dns", word] if on_off(word).is_some() => Ok(Command::Dns(on_off(word) == Some(true))),
         ["version"] => Ok(Command::Version),
         _ => Err(USAGE.to_string()),
     }
@@ -107,6 +154,31 @@ pub fn format_status(status: &Status) -> String {
     out
 }
 
+/// The peers that offer themselves as exit nodes, `*` on the one in use.
+pub fn format_exit_nodes(status: &Status) -> String {
+    let offering: Vec<&Device> = status.peers.iter().filter(|d| d.exit_node_option).collect();
+    if offering.is_empty() {
+        return "No device offers itself as an exit node\n".into();
+    }
+    let width = offering.iter().map(|d| d.name.len()).max().unwrap_or(0);
+    let mut out = String::new();
+    for device in offering {
+        let mark = if status.exit_node.as_deref() == Some(device.name.as_str()) {
+            "*"
+        } else {
+            " "
+        };
+        let online = if device.online { "online" } else { "offline" };
+        let _ = writeln!(
+            out,
+            "{mark} {:<width$}  {:<15}  {online}",
+            device.name,
+            device.ipv4.to_string()
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
@@ -132,6 +204,20 @@ mod tests {
                 Command::ExitNode(Some("100.64.0.2".into())),
             ),
             ("exit-node off", Command::ExitNode(None)),
+            ("exit-node list", Command::ExitNodeList),
+            ("bypass list", Command::Bypass(BypassCommand::List)),
+            (
+                "bypass add 17.0.0.0/8",
+                Command::Bypass(BypassCommand::Add("17.0.0.0/8".into())),
+            ),
+            (
+                "bypass remove local",
+                Command::Bypass(BypassCommand::Remove("local".into())),
+            ),
+            ("bypass reload", Command::Bypass(BypassCommand::Reload)),
+            ("routes on", Command::Routes(true)),
+            ("routes off", Command::Routes(false)),
+            ("dns off", Command::Dns(false)),
             ("version", Command::Version),
         ];
         for (line, command) in cases {
@@ -184,6 +270,32 @@ mod tests {
              100.64.0.1       macbook  this Mac\n\
              100.64.0.2       mini     online, offers exit node, routes 192.168.50.0/24\n\
              100.64.0.3       phone    offline\n"
+        );
+    }
+
+    #[test]
+    fn exit_node_list() {
+        let status = Status {
+            state: State::Running,
+            this_device: None,
+            peers: vec![
+                device("mini", 2, true, true, &[]),
+                device("phone", 3, true, false, &[]),
+                device("pi", 4, false, true, &[]),
+            ],
+            exit_node: Some("mini".into()),
+        };
+        assert_eq!(
+            format_exit_nodes(&status),
+            "* mini  100.64.0.2       online\n  pi    100.64.0.4       offline\n"
+        );
+        let none = Status {
+            peers: vec![device("phone", 3, true, false, &[])],
+            ..status
+        };
+        assert_eq!(
+            format_exit_nodes(&none),
+            "No device offers itself as an exit node\n"
         );
     }
 

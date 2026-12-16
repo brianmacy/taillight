@@ -341,7 +341,7 @@ settings are checked by a round trip through `Settings::from_yaml` (so the file'
 entries), written to the file in one step, saved into the VPN configuration, and sent to the tunnel if it is up. A file with an
 error is not applied; `bypass reload` says which line.
 **Tests:** parsing table for the new commands; `bypass add` of a duplicate or a refused entry changes nothing; `remove` of a missing
-entry is an error; host bits are cleared with a notice.
+entry is an error; host bits are cleared with a notice. **Done:** 11 app tests pass.
 
 ### Task 4.2: menu
 

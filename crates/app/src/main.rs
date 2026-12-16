@@ -1,6 +1,7 @@
 //! Taillight's menu bar app, and its command line when given a command.
 
 mod cli;
+mod edit;
 mod menu;
 mod run;
 

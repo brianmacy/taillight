@@ -17,7 +17,10 @@ use taillight_mac_sys::{
     vpn::{Manager, TUNNEL_ID, VpnStatus},
 };
 
-use crate::cli::{self, Command};
+use crate::{
+    cli::{self, BypassCommand, Command},
+    edit,
+};
 
 /// The settings file, under the user's home.
 const SETTINGS_FILE: &str = "Library/Application Support/Taillight/settings.yaml";
@@ -52,7 +55,43 @@ fn execute(command: Command) -> Result<(), String> {
         }
         Command::Status { json } => status(json),
         Command::Login => login(),
-        Command::ExitNode(name) => exit_node(name),
+        Command::ExitNode(name) => {
+            let mut settings = load_settings()?;
+            settings.exit_node = name.clone().unwrap_or_default();
+            apply(&settings)?;
+            match name {
+                Some(name) => println!("Exit node: {name}"),
+                None => println!("No exit node"),
+            }
+            Ok(())
+        }
+        Command::ExitNodeList => {
+            let manager = installed()?;
+            if manager.status() != VpnStatus::Connected {
+                return Err("connect first: `taillight up`".into());
+            }
+            print!("{}", cli::format_exit_nodes(&ask_status(&manager)?));
+            Ok(())
+        }
+        Command::Bypass(command) => bypass(command),
+        Command::Routes(on) => {
+            let settings = Settings {
+                accept_routes: on,
+                ..load_settings()?
+            };
+            apply(&settings)?;
+            println!("Subnet routes {}", if on { "on" } else { "off" });
+            Ok(())
+        }
+        Command::Dns(on) => {
+            let settings = Settings {
+                accept_dns: on,
+                ..load_settings()?
+            };
+            apply(&settings)?;
+            println!("Tailnet DNS {}", if on { "on" } else { "off" });
+            Ok(())
+        }
         Command::Version => {
             println!("taillight {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -216,9 +255,9 @@ fn login() -> Result<(), String> {
     Ok(())
 }
 
-fn exit_node(name: Option<String>) -> Result<(), String> {
-    let mut settings = load_settings()?;
-    settings.exit_node = name.clone().unwrap_or_default();
+/// Checks the settings, writes the file, saves them into the VPN configuration and sends them to the tunnel if it is up.
+pub(crate) fn apply(settings: &Settings) -> Result<(), String> {
+    let settings = edit::checked(settings)?;
     save_settings(&settings)?;
     if let Some(manager) = Manager::load()? {
         let yaml = settings.to_yaml();
@@ -236,9 +275,37 @@ fn exit_node(name: Option<String>) -> Result<(), String> {
             }
         }
     }
-    match name {
-        Some(name) => println!("Exit node: {name}"),
-        None => println!("No exit node"),
+    Ok(())
+}
+
+fn bypass(command: BypassCommand) -> Result<(), String> {
+    let settings = load_settings()?;
+    match command {
+        BypassCommand::List => {
+            if settings.bypass.is_empty() {
+                println!("The bypass list is empty");
+            }
+            for entry in &settings.bypass {
+                println!("{entry}");
+            }
+        }
+        BypassCommand::Add(entry) => {
+            let (new, notice) = edit::bypass_add(&settings, &entry)?;
+            if let Some(notice) = notice {
+                println!("{notice}");
+            }
+            apply(&new)?;
+            println!("Added");
+        }
+        BypassCommand::Remove(entry) => {
+            apply(&edit::bypass_remove(&settings, &entry)?)?;
+            println!("Removed");
+        }
+        // load_settings has checked the file; a file with an error stopped there and is not applied.
+        BypassCommand::Reload => {
+            apply(&settings)?;
+            println!("Applied {} entries", settings.bypass.len());
+        }
     }
     Ok(())
 }
