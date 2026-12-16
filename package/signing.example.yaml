@@ -4,3 +4,6 @@ identity: "Developer ID Application: Your Name (TEAMID1234)"
 team_id: TEAMID1234
 app_profile: /path/to/Taillight.provisionprofile
 tunnel_profile: /path/to/Taillight_Tunnel.provisionprofile
+# Optional: a `xcrun notarytool store-credentials` keychain profile. Without it the build is not notarized, and macOS
+# will not install its system extension.
+notary_profile: taillight-notary

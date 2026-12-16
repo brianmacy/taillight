@@ -39,7 +39,8 @@ package/build.sh --release
 
 It signs ad hoc unless `package/signing.yaml` names a Developer ID identity, the team and the two provisioning profiles (copy
 [`signing.example.yaml`](package/signing.example.yaml); the file is not committed). An ad-hoc bundle verifies but macOS will not
-run its extension.
+run its extension. A Developer ID build is notarized and stapled when `signing.yaml` names a `notary_profile` (a
+`notarytool` keychain profile); without it macOS will not install the extension either.
 
 ## Using it
 

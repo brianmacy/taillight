@@ -21,6 +21,7 @@ if [[ -f package/signing.yaml ]]; then
     TEAM_ID=$(setting team_id)
     APP_PROFILE=$(setting app_profile)
     TUNNEL_PROFILE=$(setting tunnel_profile)
+    NOTARY_PROFILE=$(setting notary_profile)
     TIMESTAMP=--timestamp
 else
     # Ad hoc: the bundle can be checked but macOS will not run the extension.
@@ -28,6 +29,7 @@ else
     TEAM_ID=0000000000
     APP_PROFILE=
     TUNNEL_PROFILE=
+    NOTARY_PROFILE=
     TIMESTAMP=--timestamp=none
 fi
 VERSION=$(sed -nE '/^\[workspace.package\]/,/^\[/s/^version = "(.*)"/\1/p' Cargo.toml)
@@ -51,4 +53,17 @@ sign() { codesign --force --options runtime "$TIMESTAMP" --sign "$IDENTITY" "$@"
 sign --entitlements "$ENTITLEMENTS/tunnel.entitlements" "$EXT"
 sign --entitlements "$ENTITLEMENTS/app.entitlements" "$APP"
 codesign --verify --deep --strict "$APP"
+
+# macOS activates a Developer ID system extension only if Apple has notarized it.
+if [[ -n $NOTARY_PROFILE ]]; then
+    ZIP=build/Taillight.zip
+    rm -f "$ZIP"
+    ditto -c -k --keepParent "$APP" "$ZIP"
+    xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+    rm -f "$ZIP"
+    xcrun stapler staple "$APP"
+    spctl -a -vvv -t exec "$APP"
+elif [[ $IDENTITY != - ]]; then
+    echo "Not notarized (no notary_profile in package/signing.yaml): macOS will not install its extension" >&2
+fi
 echo "Built $APP $VERSION, signed by ${IDENTITY/#-/ad hoc}"
