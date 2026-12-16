@@ -94,5 +94,5 @@ the log). That shows where a slow download waits.
 
 ## Still to do
 
-- Measure build 38 the same way: the first download after `up`, and five more.
+- Measure build 39 the same way: the first download after `up`, and five more.
 - Update the fork to `0.8.0+brianmacy.10`, whose packet queues are bounded, and measure again.
