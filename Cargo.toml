@@ -19,6 +19,9 @@ undocumented_unsafe_blocks = "deny"
 [workspace.dependencies]
 taillight-core = { version = "0.1.0", path = "crates/core" }
 taillight-mac-sys = { version = "0.1.0", path = "crates/mac-sys" }
+taillight-engine = { version = "0.1.0", path = "crates/engine" }
+# The fork, branch app-next, beside this repository until pushing it is approved; then a git tag.
+tailscale = { path = "../tsr-app-fork" }
 
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
@@ -31,4 +34,6 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde-saphyr = "3.0.0"
 serde_json = "1.0"
 tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+tracing = "0.1"
 thiserror = "2"

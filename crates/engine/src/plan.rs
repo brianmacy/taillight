@@ -1,0 +1,230 @@
+//! What the engine should do, worked out from the peers, the settings and the Mac's networks. No I/O.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use ipnet::IpNet;
+use taillight_core::{
+    Settings,
+    ipc::{Device, State, Status},
+    tunnel_settings::{DnsSettings, TunnelFacts, TunnelSettings, tunnel_settings},
+};
+
+/// A peer, as the engine plans with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peer {
+    /// How the menu and the CLI show it.
+    pub device: Device,
+    /// Its subnet routes.
+    pub subnet_routes: Vec<IpNet>,
+}
+
+/// What the engine applies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    /// The exit node's stable id, for the fork's route preferences.
+    pub exit_node_id: Option<String>,
+    /// Whether the fork uses the peers' subnet routes.
+    pub accept_subnet_routes: bool,
+    /// The tunnel's settings.
+    pub tunnel: TunnelSettings,
+    /// The exit node as status shows it: its name, or the setting with "(not found)".
+    pub exit_node_label: Option<String>,
+}
+
+/// The peer that `wanted` names, by short name, MagicDNS name or tailnet address, if it offers itself as an exit node.
+pub fn find_exit_node<'a>(peers: &'a [Peer], wanted: &str) -> Option<&'a Peer> {
+    let wanted = wanted.trim().trim_end_matches('.');
+    let address: Option<IpAddr> = wanted.parse().ok();
+    peers.iter().find(|peer| {
+        let d = &peer.device;
+        let named = d.name.eq_ignore_ascii_case(wanted) || d.dns_name.eq_ignore_ascii_case(wanted);
+        let addressed = address.is_some_and(|a| a == IpAddr::V4(d.ipv4) || a == IpAddr::V6(d.ipv6));
+        d.exit_node_option && (named || addressed)
+    })
+}
+
+/// Works out the route preferences and the tunnel's settings.
+pub fn plan(
+    settings: &Settings,
+    addresses: (Ipv4Addr, Ipv6Addr),
+    peers: &[Peer],
+    local_networks: &[IpNet],
+) -> Plan {
+    let wanted = settings.exit_node.trim();
+    let exit = (!wanted.is_empty()).then(|| find_exit_node(peers, wanted));
+    let subnet_routes: Vec<IpNet> = peers
+        .iter()
+        .flat_map(|p| p.subnet_routes.iter().copied())
+        .collect();
+    let facts = TunnelFacts {
+        addresses,
+        // Set but not found still sends everything into the tunnel, where nothing answers: no leak.
+        exit_node: exit.is_some(),
+        subnet_routes: &subnet_routes,
+        local_networks,
+        dns: &DnsSettings::default(),
+    };
+    let mut tunnel = tunnel_settings(settings, &facts);
+    // MagicDNS comes with phase 5; until then the Mac's own resolvers answer.
+    tunnel.dns = None;
+    Plan {
+        exit_node_id: exit.flatten().map(|p| p.device.id.clone()),
+        accept_subnet_routes: settings.accept_routes,
+        tunnel,
+        exit_node_label: exit.map(|found| match found {
+            Some(peer) => peer.device.name.clone(),
+            None => format!("{wanted} (not found)"),
+        }),
+    }
+}
+
+/// The status the menu and the CLI show, with the peers sorted by name.
+pub fn status(
+    state: State,
+    this_device: Option<Device>,
+    peers: &[Peer],
+    exit_node: Option<String>,
+) -> Status {
+    let mut peers: Vec<Device> = peers.iter().map(|p| p.device.clone()).collect();
+    peers.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then(a.id.cmp(&b.id))
+    });
+    Status {
+        state,
+        this_device,
+        peers,
+        exit_node,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use taillight_core::routes::Routes;
+
+    use super::*;
+
+    fn peer(name: &str, last: u8, exit: bool, routes: &[&str]) -> Peer {
+        Peer {
+            device: Device {
+                id: format!("id-{name}"),
+                name: name.into(),
+                dns_name: format!("{name}.example.ts.net"),
+                ipv4: Ipv4Addr::new(100, 64, 0, last),
+                ipv6: format!("fd7a:115c:a1e0::{last}").parse().unwrap(),
+                online: true,
+                exit_node_option: exit,
+                subnet_routes: routes.iter().map(|r| r.to_string()).collect(),
+            },
+            subnet_routes: routes.iter().map(|r| r.parse().unwrap()).collect(),
+        }
+    }
+
+    fn peers() -> Vec<Peer> {
+        vec![
+            peer("mini", 2, true, &["192.168.50.0/24"]),
+            peer("phone", 3, false, &[]),
+            peer("Pi", 4, true, &[]),
+        ]
+    }
+
+    fn settings(exit_node: &str, accept_routes: bool) -> Settings {
+        Settings {
+            exit_node: exit_node.into(),
+            accept_routes,
+            ..Settings::defaults()
+        }
+    }
+
+    const ME: (Ipv4Addr, Ipv6Addr) = (
+        Ipv4Addr::new(100, 64, 0, 1),
+        Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1),
+    );
+
+    fn has_default(routes: &Routes) -> bool {
+        routes.included.contains(&"0.0.0.0/0".parse().unwrap())
+            && routes.included.contains(&"::/0".parse().unwrap())
+    }
+
+    #[test]
+    fn exit_node_by_name_dns_name_or_address() {
+        let peers = peers();
+        for wanted in [
+            "mini",
+            "MINI",
+            "mini.example.ts.net.",
+            "100.64.0.2",
+            "fd7a:115c:a1e0::2",
+            " mini ",
+        ] {
+            assert_eq!(
+                find_exit_node(&peers, wanted).map(|p| p.device.name.as_str()),
+                Some("mini"),
+                "{wanted}"
+            );
+        }
+        assert_eq!(
+            find_exit_node(&peers, "pi").map(|p| p.device.name.as_str()),
+            Some("Pi")
+        );
+        // Not offering, or nobody.
+        assert!(find_exit_node(&peers, "phone").is_none());
+        assert!(find_exit_node(&peers, "100.64.0.9").is_none());
+    }
+
+    #[test]
+    fn found_exit_node_routes_everything_and_names_it() {
+        let plan = plan(&settings("mini", true), ME, &peers(), &[]);
+        assert_eq!(plan.exit_node_id.as_deref(), Some("id-mini"));
+        assert_eq!(plan.exit_node_label.as_deref(), Some("mini"));
+        assert!(has_default(&plan.tunnel.routes));
+        // Apple's network goes direct, per the defaults.
+        assert!(
+            plan.tunnel
+                .routes
+                .excluded
+                .contains(&"17.0.0.0/8".parse().unwrap())
+        );
+        assert_eq!(plan.tunnel.dns, None);
+    }
+
+    #[test]
+    fn missing_exit_node_still_keeps_traffic_in_the_tunnel() {
+        let plan = plan(&settings("gone", true), ME, &peers(), &[]);
+        assert_eq!(plan.exit_node_id, None);
+        assert_eq!(plan.exit_node_label.as_deref(), Some("gone (not found)"));
+        assert!(has_default(&plan.tunnel.routes));
+    }
+
+    #[test]
+    fn no_exit_node_no_default_route() {
+        let plan = plan(&settings("", true), ME, &peers(), &[]);
+        assert_eq!((plan.exit_node_id, plan.exit_node_label), (None, None));
+        assert!(
+            !plan
+                .tunnel
+                .routes
+                .included
+                .contains(&"0.0.0.0/0".parse().unwrap())
+        );
+        assert!(plan.tunnel.routes.excluded.is_empty());
+    }
+
+    #[test]
+    fn subnet_routes_only_when_accepted() {
+        let subnet: IpNet = "192.168.50.0/24".parse().unwrap();
+        let with = plan(&settings("", true), ME, &peers(), &[]);
+        assert!(with.accept_subnet_routes && with.tunnel.routes.included.contains(&subnet));
+        let without = plan(&settings("", false), ME, &peers(), &[]);
+        assert!(!without.accept_subnet_routes && !without.tunnel.routes.included.contains(&subnet));
+    }
+
+    #[test]
+    fn status_sorts_peers_by_name() {
+        let status = status(State::Running, None, &peers(), None);
+        let names: Vec<_> = status.peers.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["mini", "phone", "Pi"]);
+    }
+}
