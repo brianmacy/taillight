@@ -93,6 +93,17 @@ struct Node {
     failures: u32,
     /// Its most recent pings: the round trip, or `None` for no answer.
     pings: VecDeque<Option<Duration>>,
+    /// When a ping last got an answer.
+    answered_at: Option<Instant>,
+}
+
+impl Node {
+    /// Whether it has answered a ping since it last failed, if it ever did: the netmap's "online"
+    /// alone may be stale, and failing back to a dead node cuts the traffic until it fails again.
+    fn answered_since_failing(&self) -> bool {
+        self.failed_at
+            .is_none_or(|failed| self.answered_at.is_some_and(|at| at > failed))
+    }
 }
 
 impl Node {
@@ -174,8 +185,12 @@ impl Failover {
     }
 
     /// Notes a ping of a candidate: its round trip, or `None` for no answer.
-    pub fn pinged(&mut self, node: &str, round_trip: Option<Duration>) {
-        let pings = &mut self.nodes.entry(node.to_owned()).or_default().pings;
+    pub fn pinged(&mut self, node: &str, round_trip: Option<Duration>, now: Instant) {
+        let state = self.nodes.entry(node.to_owned()).or_default();
+        if round_trip.is_some() {
+            state.answered_at = Some(now);
+        }
+        let pings = &mut state.pings;
         if pings.len() == SAMPLES {
             pings.pop_front();
         }
@@ -249,11 +264,11 @@ impl Failover {
             candidates[..end].iter().position(|c| {
                 c.named
                     && usable(c)
-                    && self
-                        .nodes
-                        .get(&c.peer.device.id)
-                        .and_then(|n| n.online_since)
-                        .is_some_and(|since| now.duration_since(since) >= FAIL_BACK)
+                    && self.nodes.get(&c.peer.device.id).is_some_and(|n| {
+                        n.answered_since_failing()
+                            && n.online_since
+                                .is_some_and(|since| now.duration_since(since) >= FAIL_BACK)
+                    })
             })
         };
         let pick = match current {
@@ -617,6 +632,17 @@ mod tests {
             Some("id-mini")
         );
         let t2 = t0 + FIRST_BACKOFF.max(FAIL_BACK);
+        // Not before it has answered a ping since it failed: the netmap's "online" may be stale.
+        assert_eq!(
+            f.choose(&s, &peers, true, t2).node.as_deref(),
+            Some("id-mini")
+        );
+        f.pinged("id-nas", None, t2);
+        assert_eq!(
+            f.choose(&s, &peers, true, t2).node.as_deref(),
+            Some("id-mini")
+        );
+        f.pinged("id-nas", Some(Duration::from_millis(10)), t2);
         let choice = f.choose(&s, &peers, true, t2);
         assert_eq!(choice.node.as_deref(), Some("id-nas"));
         assert_eq!(choice.label.as_deref(), Some("nas (first choice)"));
@@ -638,6 +664,7 @@ mod tests {
             let failed = now;
             while f.choose(&s, &peers, true, now).node.as_deref() != Some("id-nas") {
                 now += Duration::from_secs(1);
+                f.pinged("id-nas", Some(Duration::from_millis(10)), now);
             }
             waits.push(now.duration_since(failed).as_secs());
         }
@@ -786,7 +813,11 @@ mod tests {
     /// Records pings of `node`, in milliseconds; 0 for one without an answer.
     fn pings(f: &mut Failover, node: &str, ms: &[u64]) {
         for &m in ms {
-            f.pinged(node, (m > 0).then(|| Duration::from_millis(m)));
+            f.pinged(
+                node,
+                (m > 0).then(|| Duration::from_millis(m)),
+                Instant::now(),
+            );
         }
     }
 

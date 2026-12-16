@@ -680,8 +680,9 @@ async fn ping_candidates(shared: Arc<Shared>) {
     while let Some(Ok((id, name, ip, round_trips))) = pings.join_next().await {
         tracing::info!(node = %name, %ours, to = %ip, ?round_trips, "pinged an exit node");
         let mut failover = lock(&shared.failover);
+        let now = tokio::time::Instant::now();
         for round_trip in round_trips {
-            failover.pinged(&id, round_trip);
+            failover.pinged(&id, round_trip, now);
         }
     }
     shared.refresh.notify_one();

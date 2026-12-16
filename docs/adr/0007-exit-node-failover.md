@@ -47,7 +47,10 @@ the netmap stale while the data path works. It only keeps an offline node from b
   stay up, the tunnel's settings are not set again (the default routes already point into the tunnel), and flows through the
   old node are reset by their ends. It is logged and shown as a short notice.
 - A node that failed is tried again after 30 s, then with backoff to 5 min. The preferred one is used again after it has been
-  healthy for 60 s straight.
+  healthy for 60 s straight: online in the netmap for 60 s, and (from build 60) answering a ping since it failed. The netmap
+  can call a dead node online for minutes, and failing back to one cuts traffic for the ~5 s until it fails again.
+- Fail-back to a named node does not wait for quiet traffic: the user asked for that node first, and new flows recover after a
+  brief reset. Only `auto` waits for quiet before moving to a better node.
 
 ### None healthy
 
@@ -120,6 +123,11 @@ sources, and the fork had none of Go's exceptions for replies), so **no exit nod
 JetKVM hid it, being broken itself. Build 59 has the fork's fix (`return-traffic`), and a round of probes also counts as
 answered when anything else came back from beyond the tailnet meanwhile, so a slow node carrying traffic is not failed for a
 lost probe.
+
+Build 59, the same two nodes, `exit-node exit-test-a exit-test-b`, curl every 2–6 s: **fail-over in about 5 s** after
+`tailscale down` on a (curl 000 at +1 s, 200 through b at +5 s). No fail-back in 115 s, because a's container had stopped (a
+was dead, though the netmap still said online): Taillight tried a again at +30 s and +100 s and found it dead within 5 s each
+time, with a curl 000 during one of them. Build 60 fails back only to a node that has answered a ping since it failed.
 
 ## Tests
 
