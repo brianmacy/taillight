@@ -41,12 +41,16 @@ apps on the Mac
    ▼
 utun ── NEPacketTunnelFlow ── engine ── fork: overlay "packets" transport ── WireGuard ── UDP / DERP ── peers
                                  │
-                                 └── 100.100.100.100:53 → the fork's netstack (loopback route) → MagicDNS in the engine
+                                 └── UDP to 100.100.100.100:53 → MagicDNS in the engine, before the fork
 ```
 
 - **The fork gets a second overlay transport** that carries raw IP packets: change set `packet-overlay`. Its data plane already
   has the shape for it: overlay transports are channels of packets (`DataplaneActor::new_overlay_transport`), and its outbound
   router has a `Loopback` route meant for MagicDNS. Today the netstack is the only overlay.
+- **MagicDNS is answered in the engine, at the packet level** (changed 2026-12-16, while planning phase 5): the engine takes UDP
+  packets for `100.100.100.100:53` and `[fd7a:115c:a1e0::53]:53` out of what macOS sends before they reach the fork, and writes the
+  answers back. The fork installs no route for those addresses in production, and in packet mode its netstack receives nothing, so
+  the loopback route would have needed both changed for no gain.
 - **The extension's own sockets never enter the tunnel.** macOS keeps a packet tunnel provider's traffic out of its own tunnel, so
   the fork's UDP and DERP connections go out over Wi-Fi or Ethernet as now.
 - **Routes and DNS are set with `setTunnelNetworkSettings`** and set again when the netmap, the settings or the Mac's networks

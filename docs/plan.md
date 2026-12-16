@@ -185,7 +185,7 @@ impl PacketReceiver { pub async fn recv(&mut self) -> Option<Vec<bytes::BytesMut
 
 - Inbound: packets for the node's own tailnet addresses go to the packet transport once one exists, instead of the netstack.
   Outbound: what the embedder sends is routed by the overlay router as the netstack's packets are.
-- `100.100.100.100/32` and `fd7a:115c:a1e0::53/128` stay routed to the netstack (`Loopback`), for MagicDNS in phase 5.
+- `100.100.100.100/32` and `fd7a:115c:a1e0::53/128`: no route in the fork; the engine answers them (ADR 0001, phase 5).
 - **Tests:** in `ts_runtime`, two runtimes joined by the data plane's in-memory underlay as the existing tests do; a UDP/IPv4 and an
   IPv6 packet sent into A's tunnel arrive at B's tunnel unchanged; a packet to an address no peer has is dropped; a packet to
   100.100.100.100 does not leave.
@@ -349,4 +349,53 @@ An *Exit Node* submenu: *None*, then each peer that offers itself, offline ones 
 menu's actions carry data (`ExitNode(Option<String>)`), so the menu bar keeps each build's actions in a list and a click finds its
 action by the item's tag. *Settings → Bypass* (ADR 0003) comes with the settings window in phase 6.
 **Tests:** the submenu for a status with two exit nodes, one in use and one offline. **Done:** 13 app tests pass.
+
+## Phase 5: DNS
+
+### Decisions
+
+- **Where queries are answered.** The engine takes UDP packets for `100.100.100.100:53` and `[fd7a:115c:a1e0::53]:53` out of
+  `packets_from_os` and answers them itself (ADR 0001). TCP to port 53 there is not answered; macOS asks over UDP, and MagicDNS
+  answers are small.
+- **What macOS sends to us** (`NEDNSSettings`): servers `100.100.100.100` and `fd7a:115c:a1e0::53`; match domains are the tailnet's
+  domain, the split-DNS domains (`Routes`) and the reverse zones `64.100.in-addr.arpa` … and `0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa`;
+  everything else stays with the Mac's own resolvers. All names (`""`) only when the tailnet sets global resolvers
+  ("override local DNS") or an exit node is on, so DNS goes where the traffic goes. Search domains: the tailnet's `Domains`.
+- **Answers.** Names of the tailnet (self, peers, `ExtraRecords`): A, AAAA, and PTR for their addresses; NXDOMAIN for other names
+  in the tailnet's domain. Split-DNS domains and everything else are forwarded: to the route's or the global resolvers, or, with an
+  exit node and no global resolvers, to the exit node's DNS (task 5.4). A route with no resolvers (`Routes` value empty or nil)
+  means "answer from MagicDNS only", as Go.
+- **Forwarding** sends plain DNS over UDP. A resolver the tunnel routes (a tailnet or subnet address, or anything while an exit node
+  is on) is reached with packets built from this device's tailnet address and sent into the fork; their answers are taken out of
+  what the fork returns, by source port, before macOS sees them. Any other resolver is asked from an ordinary socket of the
+  extension, which macOS keeps out of the tunnel. DoH and DoT resolvers in the netmap are skipped with a warning for now.
+- **DNS parsing** uses `hickory-proto` (MIT or Apache-2.0), not hand-written parsing.
+
+### Task 5.1: fork `dns-config`
+
+`ts_control::DnsConfig` (owned: resolvers, routes, search domains, MagicDNS on, extra records, exit-node-filtered set) in
+`StateUpdate`; a nil `DNSConfig` keeps the last one (capability 2021-04-12); `Device::dns_config()`. Off upstream main, its own
+change set, merged into `app-next`.
+**Tests:** a map response with a `DNSConfig` gives the owned config; one without it leaves the last one; a resolver `"1.1.1.1"`
+becomes `1.1.1.1:53`.
+
+### Task 5.2: MagicDNS answers (core)
+
+`core::magic_dns`: `Records` (names → addresses, built from self, peers and extra records, lower-cased, without the final dot) and
+`answer(&Records, domains, query: &[u8]) -> Answer { Reply(Vec<u8>), Forward }`.
+**Tests:** A and AAAA for a peer; PTR for its address; NXDOMAIN for an unknown name in the tailnet's domain; `Forward` for names
+outside; case and the final dot do not matter; a malformed query gets FORMERR.
+
+### Task 5.3: engine DNS
+
+Packet interception (IPv4 and IPv6 UDP, checksums), forwarding as above with a 5 s timeout and at most 256 queries in flight,
+and the tunnel's DNS settings from the config. **Tests:** a query packet in gives a reply packet with addresses and ports swapped
+and valid checksums; DNS settings for: no exit node, exit node, global resolvers, `accept_dns: false` (no DNS settings at all).
+
+### Task 5.4: fork `exit-node-dns`
+
+With an exit node and no global resolvers, Go asks the exit node's peer API (DoH at `/dns-query`). That needs TCP over the tailnet
+in packet mode, which the fork does not have yet; this task adds it. Until then the engine forwards those queries over UDP to the
+resolvers in the settings file's `exit_node_resolvers` (default Quad9: `9.9.9.9`, `149.112.112.112`), through the exit node, so
+nothing leaves this Mac outside the tunnel.
 
