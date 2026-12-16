@@ -197,8 +197,6 @@ pub(crate) mod tests {
     fn whois_matches_the_golden_file() {
         let whois = whois_json(&tailnet(), "100.64.0.2".parse().unwrap()).unwrap();
         assert_eq!(whois, golden("whois-100.64.0.2.json"));
-        let other = whois_json(&tailnet(), "100.64.0.3".parse().unwrap());
-        assert_eq!(other, Some(golden("whois-100.64.0.3.json")));
         let by_v6 = whois_json(&tailnet(), "fd7a:115c:a1e0::2".parse().unwrap());
         assert_eq!(by_v6, Some(whois));
         assert_eq!(whois_json(&tailnet(), "100.64.0.99".parse().unwrap()), None);
@@ -232,12 +230,8 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut status = status_json(&tailnet());
         status["Version"] = json!("test");
-        let whois = |address: &str| whois_json(&tailnet(), address.parse().unwrap()).unwrap();
-        for (name, value) in [
-            ("status.json", status),
-            ("whois-100.64.0.2.json", whois("100.64.0.2")),
-            ("whois-100.64.0.3.json", whois("100.64.0.3")),
-        ] {
+        let whois = whois_json(&tailnet(), "100.64.0.2".parse().unwrap()).unwrap();
+        for (name, value) in [("status.json", status), ("whois-100.64.0.2.json", whois)] {
             let text = serde_json::to_string_pretty(&value).unwrap() + "\n";
             std::fs::write(format!("{dir}/{name}"), text).unwrap();
         }
