@@ -1,0 +1,23 @@
+{
+  "Node": {
+    "Addresses": [
+      "100.64.0.3/32",
+      "fd7a:115c:a1e0::3/128"
+    ],
+    "Hostinfo": {
+      "App": "tailscale-rs (porthole/0.1.3 port/4500)",
+      "Hostname": "studio",
+      "OS": ""
+    },
+    "Key": "nodekey:0000000000000000000000000000000000000000000000000000000000000003",
+    "Name": "studio.example.ts.net.",
+    "Online": true,
+    "StableID": "n3CNTRL",
+    "User": 8
+  },
+  "UserProfile": {
+    "DisplayName": "Friend",
+    "ID": 8,
+    "LoginName": "friend@example.com"
+  }
+}
