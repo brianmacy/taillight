@@ -34,8 +34,11 @@ pub const DERP_PENALTY: Duration = Duration::from_millis(25);
 pub const LOSS_PENALTY: Duration = Duration::from_millis(200);
 /// Added to the score of a node that failed within [`RECENT_FAILURE`].
 pub const FAILURE_PENALTY: Duration = Duration::from_millis(300);
-/// How long a failure counts against a node's score.
+/// How long a failure counts against a node's score; it doubles with each failure in a row, so a node
+/// that pings well but does not forward (such as broken NAT) is not taken again and again.
 pub const RECENT_FAILURE: Duration = Duration::from_secs(600);
+/// The longest a failure counts against a node's score.
+pub const LONGEST_RECENT_FAILURE: Duration = Duration::from_secs(24 * 3600);
 /// A node is clearly better when its score is lower by this share of the one in use's, in percent...
 pub const SWITCH_SHARE: u32 = 30;
 /// ...and by at least this much.
@@ -86,6 +89,8 @@ struct Node {
     failure: Option<String>,
     /// How long it is left alone the next time it fails.
     backoff: Option<Duration>,
+    /// Failures in a row: since it last worked in use for [`FORGIVEN_AFTER`].
+    failures: u32,
     /// Its most recent pings: the round trip, or `None` for no answer.
     pings: VecDeque<Option<Duration>>,
 }
@@ -115,8 +120,10 @@ impl Node {
     }
 
     fn failed_recently(&self, now: Instant) -> bool {
+        let doublings = self.failures.saturating_sub(1).min(16);
+        let window = (RECENT_FAILURE * 2u32.pow(doublings)).min(LONGEST_RECENT_FAILURE);
         self.failed_at
-            .is_some_and(|at| now.duration_since(at) < RECENT_FAILURE)
+            .is_some_and(|at| now.duration_since(at) < window)
     }
 }
 
@@ -158,6 +165,7 @@ impl Failover {
             state.missed = 0;
             if now.duration_since(since) >= FORGIVEN_AFTER {
                 state.backoff = None;
+                state.failures = 0;
             }
             return false;
         }
@@ -188,6 +196,7 @@ impl Failover {
         let backoff = state.backoff.unwrap_or(FIRST_BACKOFF);
         state.failed_until = Some(now + backoff);
         state.failed_at = Some(now);
+        state.failures += 1;
         state.backoff = Some((backoff * 2).min(LONGEST_BACKOFF));
         state.missed = 0;
         state.failure = Some(why.to_owned());
@@ -1003,5 +1012,29 @@ mod tests {
             (status[1].name.as_str(), status[1].score_ms),
             ("alpha", None)
         );
+    }
+
+    #[test]
+    fn a_node_that_pings_well_but_does_not_forward_is_not_taken_again_and_again() {
+        let s = settings(&[AUTO], WhenNoExitNode::Block);
+        let peers = [direct(exit("kvm", 2, true)), direct(exit("nas", 3, true))];
+        let mut f = Failover::default();
+        pings(&mut f, "id-kvm", &[5; SAMPLES]);
+        pings(&mut f, "id-nas", &[40; SAMPLES]);
+        let t0 = Instant::now();
+        // kvm pings best, so auto takes it, and each time the probes through it fail at once.
+        let mut taken = Vec::new();
+        let mut t = Duration::ZERO;
+        while t <= Duration::from_secs(4 * 3600) {
+            let now = t0 + t;
+            if f.choose(&s, &peers, true, now).node.as_deref() == Some("id-kvm") {
+                taken.push(t.as_secs() / 60);
+                fail(&mut f, "id-kvm", now);
+            }
+            t += Duration::from_secs(5);
+        }
+        // Taken again when its penalty of 10, 20, 40, 80 min has passed and it has been clearly
+        // better for 3 min: 5 times in 4 hours, not every 13 min.
+        assert_eq!(taken, [0, 13, 36, 79, 162], "minutes");
     }
 }

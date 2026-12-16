@@ -82,7 +82,9 @@ stays in use. It has no preference list and no direct fallback. Its blackhole wi
   through the node in use, because the fork sends all default-route traffic to the one chosen exit node; measuring the others'
   way out needs the fork's `exit-node-dns` (DNS over the node's peer API, as Go), after which the score can use it.
 - **Score** (ms, lower is better): the middle round trip of the answered pings, + 25 ms through DERP, + a share of 200 ms for the
-  share lost, + 300 ms if it failed in the last 10 min. Under 2 answers: no score ("not measured").
+  share lost, + 300 ms if it failed in the last 10 min; that window doubles with each failure in a row (up to a day) and
+  starts again once the node has worked in use for 5 min, so a node that pings well but does not forward (broken NAT) is taken
+  again after 13, 36, 79, 162 min rather than every 13 min (build 53). Under 2 answers: no score ("not measured").
 - **Order:** named nodes keep their order; `auto` is the rest, best score first, then the unmeasured, direct first, then by name.
 - **First choice:** before any score exists, the first in that order ("auto, not measured yet"); as soon as the pings are in (a
   few seconds), it moves to the best if that is better at all and traffic is quiet.
