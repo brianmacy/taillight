@@ -20,7 +20,7 @@ changes compared with Tailscale's app 1.106.
 | A fixed UDP port, path-change log | 41641 | its own port, so a router rule can match it; every path change logged | `.9` |
 | **The node's actors waiting for each other** (the mini's hang of 2026-12-15) | n/a | fixed: every bus message says whether it merges, drops or waits (`BusMessage`), packet queues are bounded, and reconnects to control no longer lock up. Packets from macOS wait for space, as Go's TUN reader does | `.10` |
 
-Taillight needs **`.14` or later**. Until a tag has our own change sets, it builds from `app-next` (ADR 0002), which is `main` of
+Taillight needs **`.14` or later**; build 51 is on `.15` (aba0e0e), taken from the fork's local `main` before it is pushed. Until a tag has our own change sets, it builds from `app-next` (ADR 0002), which is `main` of
 the day plus them.
 
 ## Still open in the fork, from the owner's review of 2026-12-14
@@ -30,7 +30,7 @@ the day plus them.
 | Capability version 152 claims features that are not there (M6) | port Retry-After (capability versions 137 and 147), the one that changes how control treats us. 152 itself is needed for the post-quantum handshake | fork `retry-after`, phase 7 |
 | No node-key renewal; device approval looks like a rejected key (M9) | fork `login-states` | phase 7 |
 | Tailnet Lock is not enforced (M8) | not built. The soak checks that the tailnet does not use it; if it ever does, Taillight must refuse to start rather than ignore it | phase 8 |
-| After an idle spell, the first direct path waits up to 5 s on DERP again (3 of 6 trials with build 47 on `.14`, 0 of 3 with our `path-sooner` on build 36): `.14` takes a path only after half a probe period | gap-design is fixing it in the fork | next fork release |
+| After an idle spell, the first direct path waited up to 5 s on DERP again (3 of 6 trials with build 47 on `.14`, 0 of 3 with our `path-sooner` on build 36) | `.15` takes the direct path from the first pong, as Go: 0.02 s in the fork's tests; a restarted peer is back in 0.2 s, not 112 s | `.15`, build 51; to measure on the MacBook |
 | The flood limit counts single IPv6 addresses | as wireguard-go; left | |
 
 ## Added by the app

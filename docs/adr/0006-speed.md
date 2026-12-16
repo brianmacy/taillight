@@ -56,7 +56,8 @@ so the download went through DERP. Fixed below.
 
 Build 47, on the fork's `.14`: downloads from homenas at 97.5 and 93.7 Mbit/s, 16–18% CPU, 35 MB; the first download after `up`
 is no longer slow. After an idle spell, 3 of 6 trials stayed on DERP for 5 s (0 of 3 on build 36 with `path-sooner`): open in
-the fork, see ADR 0004.
+the fork, see ADR 0004. Build 51 is on `.15`, which takes the first pong's path (0.02 s in the fork's tests): to be measured
+with `package/measure.sh`.
 
 ## Found and fixed
 
