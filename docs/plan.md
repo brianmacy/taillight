@@ -348,5 +348,5 @@ entry is an error; host bits are cleared with a notice. **Done:** 11 app tests p
 An *Exit Node* submenu: *None*, then each peer that offers itself, offline ones disabled, a check mark on the one in use. The
 menu's actions carry data (`ExitNode(Option<String>)`), so the menu bar keeps each build's actions in a list and a click finds its
 action by the item's tag. *Settings → Bypass* (ADR 0003) comes with the settings window in phase 6.
-**Tests:** the submenu for a status with two exit nodes, one in use and one offline.
+**Tests:** the submenu for a status with two exit nodes, one in use and one offline. **Done:** 13 app tests pass.
 

@@ -4,7 +4,7 @@ use std::sync::{Mutex, PoisonError};
 
 use taillight_core::ipc::{State, Status};
 use taillight_mac_sys::{
-    menu_bar::{MenuAction, MenuHandler, MenuState},
+    menu_bar::{MenuAction, MenuEntry, MenuHandler, MenuState},
     vpn::{Manager, VpnStatus},
 };
 
@@ -56,10 +56,17 @@ impl MenuHandler for AppMenu {
             MenuAction::SignIn => Some("Signing in…".into()),
             _ => None,
         });
+        let is_sign_in = action == MenuAction::SignIn;
         let result = match action {
             MenuAction::Install => run::install(),
             MenuAction::Connect => run::up(),
             MenuAction::Disconnect => run::installed().and_then(|m| m.stop()),
+            MenuAction::ExitNode(name) => run::load_settings().and_then(|settings| {
+                run::apply(&taillight_core::Settings {
+                    exit_node: name.unwrap_or_default(),
+                    ..settings
+                })
+            }),
             MenuAction::SignIn => run::installed()
                 .and_then(|m| run::start_login(&m))
                 .map(|url| {
@@ -67,7 +74,7 @@ impl MenuHandler for AppMenu {
                 }),
         };
         match result {
-            Ok(()) if action != MenuAction::SignIn => self.set_notice(None),
+            Ok(()) if !is_sign_in => self.set_notice(None),
             Ok(()) => {}
             Err(message) => self.set_notice(Some(message)),
         }
@@ -89,25 +96,76 @@ pub enum Tunnel {
     Unknown(String),
 }
 
+fn item(title: &str, action: MenuAction) -> MenuEntry {
+    MenuEntry::Item {
+        title: title.into(),
+        action,
+        checked: false,
+        enabled: true,
+    }
+}
+
+/// The Exit Node submenu: None, then each peer that offers itself; a check mark on the one in use.
+fn exit_node_menu(status: &Status) -> MenuEntry {
+    let current = status.exit_node.as_deref();
+    let mut entries = vec![MenuEntry::Item {
+        title: "None".into(),
+        action: MenuAction::ExitNode(None),
+        checked: current.is_none(),
+        enabled: true,
+    }];
+    let offering: Vec<_> = status.peers.iter().filter(|d| d.exit_node_option).collect();
+    if let Some(current) = current
+        && !offering.iter().any(|d| d.name == current)
+    {
+        // Set but not found: shown, so it is clear why nothing goes out.
+        entries.push(MenuEntry::Item {
+            title: current.into(),
+            action: MenuAction::ExitNode(Some(current.into())),
+            checked: true,
+            enabled: false,
+        });
+    }
+    if !offering.is_empty() {
+        entries.push(MenuEntry::Separator);
+    }
+    for device in offering {
+        entries.push(MenuEntry::Item {
+            title: device.name.clone(),
+            action: MenuAction::ExitNode(Some(device.name.clone())),
+            checked: current == Some(device.name.as_str()),
+            enabled: device.online,
+        });
+    }
+    MenuEntry::Submenu {
+        title: "Exit Node".into(),
+        entries,
+    }
+}
+
 /// The menu's contents.
 pub fn menu_state(tunnel: Tunnel, notice: Option<&str>) -> MenuState {
-    let (mut lines, actions, connected) = match tunnel {
+    let (mut lines, entries, connected) = match tunnel {
         Tunnel::NotInstalled => (
             vec!["Not installed".to_string()],
-            vec![MenuAction::Install],
+            vec![item("Install…", MenuAction::Install)],
             false,
         ),
         Tunnel::Down => (
             vec!["Disconnected".to_string()],
-            vec![MenuAction::Connect],
+            vec![item("Connect", MenuAction::Connect)],
             false,
         ),
         Tunnel::Connecting => (
             vec!["Connecting…".to_string()],
-            vec![MenuAction::Disconnect],
+            vec![item("Disconnect", MenuAction::Disconnect)],
             false,
         ),
-        Tunnel::Unknown(message) => (vec![message], vec![MenuAction::Disconnect], false),
+        Tunnel::Unknown(message) => (
+            vec![message],
+            vec![item("Disconnect", MenuAction::Disconnect)],
+            false,
+        ),
         Tunnel::Up(status) => {
             let mut lines = vec![cli::state_text(status.state).to_string()];
             if let Some(me) = &status.this_device {
@@ -116,12 +174,15 @@ pub fn menu_state(tunnel: Tunnel, notice: Option<&str>) -> MenuState {
             if let Some(exit) = &status.exit_node {
                 lines.push(format!("Exit node: {exit}"));
             }
-            let mut actions = Vec::new();
+            let mut entries = Vec::new();
             if status.state == State::NeedsLogin {
-                actions.push(MenuAction::SignIn);
+                entries.push(item("Sign In…", MenuAction::SignIn));
             }
-            actions.push(MenuAction::Disconnect);
-            (lines, actions, status.state == State::Running)
+            if status.state == State::Running {
+                entries.push(exit_node_menu(&status));
+            }
+            entries.push(item("Disconnect", MenuAction::Disconnect));
+            (lines, entries, status.state == State::Running)
         }
     };
     if let Some(notice) = notice {
@@ -129,7 +190,7 @@ pub fn menu_state(tunnel: Tunnel, notice: Option<&str>) -> MenuState {
     }
     MenuState {
         lines,
-        actions,
+        entries,
         connected,
     }
 }
@@ -158,12 +219,12 @@ mod tests {
     #[test]
     fn each_state_offers_the_next_step() {
         assert_eq!(
-            menu_state(Tunnel::NotInstalled, None).actions,
-            [MenuAction::Install]
+            menu_state(Tunnel::NotInstalled, None).entries,
+            [item("Install…", MenuAction::Install)]
         );
         assert_eq!(
-            menu_state(Tunnel::Down, None).actions,
-            [MenuAction::Connect]
+            menu_state(Tunnel::Down, None).entries,
+            [item("Connect", MenuAction::Connect)]
         );
         let needs_login = Status {
             state: State::NeedsLogin,
@@ -172,8 +233,11 @@ mod tests {
             exit_node: None,
         };
         assert_eq!(
-            menu_state(Tunnel::Up(needs_login), None).actions,
-            [MenuAction::SignIn, MenuAction::Disconnect]
+            menu_state(Tunnel::Up(needs_login), None).entries,
+            [
+                item("Sign In…", MenuAction::SignIn),
+                item("Disconnect", MenuAction::Disconnect)
+            ]
         );
     }
 
@@ -196,6 +260,76 @@ mod tests {
                 "Finish signing in in the browser"
             ]
         );
-        assert_eq!(state.actions, [MenuAction::Disconnect]);
+        assert_eq!(
+            state.entries.last(),
+            Some(&item("Disconnect", MenuAction::Disconnect))
+        );
+    }
+
+    fn peer(name: &str, online: bool, exit: bool) -> Device {
+        Device {
+            name: name.into(),
+            id: format!("id-{name}"),
+            online,
+            exit_node_option: exit,
+            ..me()
+        }
+    }
+
+    fn check(title: &str, name: Option<&str>, checked: bool, enabled: bool) -> MenuEntry {
+        MenuEntry::Item {
+            title: title.into(),
+            action: MenuAction::ExitNode(name.map(Into::into)),
+            checked,
+            enabled,
+        }
+    }
+
+    #[test]
+    fn exit_node_submenu() {
+        let peers = vec![
+            peer("mini", true, true),
+            peer("phone", true, false),
+            peer("pi", false, true),
+        ];
+        let status = Status {
+            state: State::Running,
+            this_device: None,
+            peers,
+            exit_node: Some("mini".into()),
+        };
+        let MenuEntry::Submenu { title, entries } = exit_node_menu(&status) else {
+            panic!("not a submenu")
+        };
+        assert_eq!(title, "Exit Node");
+        assert_eq!(
+            entries,
+            [
+                check("None", None, false, true),
+                MenuEntry::Separator,
+                check("mini", Some("mini"), true, true),
+                check("pi", Some("pi"), false, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_exit_node_is_shown_checked() {
+        let status = Status {
+            state: State::Running,
+            this_device: None,
+            peers: vec![],
+            exit_node: Some("gone (not found)".into()),
+        };
+        let MenuEntry::Submenu { entries, .. } = exit_node_menu(&status) else {
+            panic!("not a submenu")
+        };
+        assert_eq!(
+            entries,
+            [
+                check("None", None, false, true),
+                check("gone (not found)", Some("gone (not found)"), true, false)
+            ]
+        );
     }
 }

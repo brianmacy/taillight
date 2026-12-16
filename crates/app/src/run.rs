@@ -105,7 +105,7 @@ fn settings_path() -> Result<PathBuf, String> {
 }
 
 /// The settings file, or the defaults if there is none yet.
-fn load_settings() -> Result<Settings, String> {
+pub(crate) fn load_settings() -> Result<Settings, String> {
     let path = settings_path()?;
     match Settings::load(&path) {
         Ok((settings, _)) => Ok(settings),

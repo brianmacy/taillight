@@ -8,8 +8,8 @@ use objc2::{
     runtime::AnyObject, sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSImage, NSMenu, NSMenuItem, NSStatusBar,
-    NSStatusItem, NSVariableStatusItemLength,
+    NSApplication, NSApplicationActivationPolicy, NSControlStateValueOn, NSImage, NSMenu,
+    NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, ns_string};
 
@@ -21,14 +21,39 @@ const REFRESH: Duration = Duration::from_secs(2);
 pub struct MenuState {
     /// Lines of information at the top, not clickable.
     pub lines: Vec<String>,
-    /// The actions offered, in order.
-    pub actions: Vec<MenuAction>,
+    /// The entries below them, in order. Quit always comes last.
+    pub entries: Vec<MenuEntry>,
     /// Whether the icon shows the tunnel as up.
     pub connected: bool,
 }
 
+/// An entry of the menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MenuEntry {
+    /// A clickable item.
+    Item {
+        /// What it says.
+        title: String,
+        /// What a click does.
+        action: MenuAction,
+        /// Whether it has a check mark.
+        checked: bool,
+        /// Whether it can be clicked.
+        enabled: bool,
+    },
+    /// A submenu.
+    Submenu {
+        /// What it says.
+        title: String,
+        /// Its entries.
+        entries: Vec<MenuEntry>,
+    },
+    /// A line between groups.
+    Separator,
+}
+
 /// What the user can choose.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuAction {
     /// Install the extension and the VPN configuration.
     Install,
@@ -38,24 +63,8 @@ pub enum MenuAction {
     Disconnect,
     /// Sign in in the browser.
     SignIn,
-}
-
-impl MenuAction {
-    const ALL: [MenuAction; 4] = [
-        MenuAction::Install,
-        MenuAction::Connect,
-        MenuAction::Disconnect,
-        MenuAction::SignIn,
-    ];
-
-    fn title(self) -> &'static str {
-        match self {
-            MenuAction::Install => "Install…",
-            MenuAction::Connect => "Connect",
-            MenuAction::Disconnect => "Disconnect",
-            MenuAction::SignIn => "Sign In…",
-        }
-    }
+    /// Use this exit node, by name, or none.
+    ExitNode(Option<String>),
 }
 
 /// The app's side of the menu. Both are called on threads other than the main thread.
@@ -81,17 +90,18 @@ define_class!(
     // SAFETY: NSObject may be subclassed, and Target does not implement Drop.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Arc<dyn MenuHandler>]
+    #[ivars = Clicks]
     struct Target;
 
     impl Target {
         // SAFETY: an action method, as NSMenuItem calls it.
         #[unsafe(method(act:))]
         fn act(&self, item: &NSMenuItem) {
-            let Some(action) = usize::try_from(item.tag()).ok().and_then(|i| MenuAction::ALL.get(i).copied()) else {
+            let actions = self.ivars().actions.borrow();
+            let Some(action) = usize::try_from(item.tag()).ok().and_then(|i| actions.get(i).cloned()) else {
                 return;
             };
-            let handler = self.ivars().clone();
+            let handler = self.ivars().handler.clone();
             thread::spawn(move || handler.act(action));
         }
     }
@@ -100,9 +110,18 @@ define_class!(
     unsafe impl NSObjectProtocol for Target {}
 );
 
+/// The handler, and the actions of the menu shown now: an item's tag is its action's index.
+struct Clicks {
+    handler: Arc<dyn MenuHandler>,
+    actions: RefCell<Vec<MenuAction>>,
+}
+
 impl Target {
     fn new(main: MainThreadMarker, handler: Arc<dyn MenuHandler>) -> Retained<Self> {
-        let this = Self::alloc(main).set_ivars(handler);
+        let this = Self::alloc(main).set_ivars(Clicks {
+            handler,
+            actions: RefCell::default(),
+        });
         // SAFETY: NSObject's init, on a fresh object.
         unsafe { msg_send![super(this), init] }
     }
@@ -164,25 +183,9 @@ fn show(main: MainThreadMarker, state: &MenuState) {
         if !state.lines.is_empty() {
             menu.addItem(&NSMenuItem::separatorItem(main));
         }
-        for action in &state.actions {
-            let index = MenuAction::ALL
-                .iter()
-                .position(|a| a == action)
-                .unwrap_or_default();
-            // SAFETY: `act:` is a method of the target set below.
-            let item = unsafe {
-                NSMenuItem::initWithTitle_action_keyEquivalent(
-                    NSMenuItem::alloc(main),
-                    &NSString::from_str(action.title()),
-                    Some(sel!(act:)),
-                    ns_string!(""),
-                )
-            };
-            item.setTag(index as isize);
-            // SAFETY: the target lives as long as the app.
-            unsafe { item.setTarget(Some(&*ui.target as &AnyObject)) };
-            menu.addItem(&item);
-        }
+        let mut actions = Vec::new();
+        add_entries(main, &menu, &state.entries, &ui.target, &mut actions);
+        *ui.target.ivars().actions.borrow_mut() = actions;
         menu.addItem(&NSMenuItem::separatorItem(main));
         // SAFETY: NSApplication implements terminate: for a menu item.
         let quit = unsafe {
@@ -196,4 +199,54 @@ fn show(main: MainThreadMarker, state: &MenuState) {
         menu.addItem(&quit);
         ui.item.setMenu(Some(&menu));
     });
+}
+
+/// Adds `entries` to `menu`, collecting their actions in `actions`.
+fn add_entries(
+    main: MainThreadMarker,
+    menu: &NSMenu,
+    entries: &[MenuEntry],
+    target: &Target,
+    actions: &mut Vec<MenuAction>,
+) {
+    for entry in entries {
+        match entry {
+            MenuEntry::Separator => menu.addItem(&NSMenuItem::separatorItem(main)),
+            MenuEntry::Submenu { title, entries } => {
+                let title = NSString::from_str(title);
+                let submenu = NSMenu::initWithTitle(NSMenu::alloc(main), &title);
+                submenu.setAutoenablesItems(false);
+                add_entries(main, &submenu, entries, target, actions);
+                let item = NSMenuItem::new(main);
+                item.setTitle(&title);
+                item.setSubmenu(Some(&submenu));
+                menu.addItem(&item);
+            }
+            MenuEntry::Item {
+                title,
+                action,
+                checked,
+                enabled,
+            } => {
+                // SAFETY: `act:` is a method of the target set below.
+                let item = unsafe {
+                    NSMenuItem::initWithTitle_action_keyEquivalent(
+                        NSMenuItem::alloc(main),
+                        &NSString::from_str(title),
+                        Some(sel!(act:)),
+                        ns_string!(""),
+                    )
+                };
+                item.setTag(actions.len() as isize);
+                actions.push(action.clone());
+                // SAFETY: the target lives as long as the app.
+                unsafe { item.setTarget(Some(target as &AnyObject)) };
+                item.setEnabled(*enabled);
+                if *checked {
+                    item.setState(NSControlStateValueOn);
+                }
+                menu.addItem(&item);
+            }
+        }
+    }
 }
