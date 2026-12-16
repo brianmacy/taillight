@@ -159,7 +159,12 @@ impl Engine {
         let response = match ipc::decode::<Request>(message) {
             Ok(request) => {
                 let name = request.name();
-                tracing::info!(request = name, "a request from the app");
+                // Status is asked every few seconds, by the menu and by Porthole.
+                if request.reads_only() {
+                    tracing::debug!(request = name, "a request");
+                } else {
+                    tracing::info!(request = name, "a request from the app");
+                }
                 let response = self.answer(request);
                 if let Response::Error { message } = &response {
                     tracing::warn!(request = name, %message, "answered with an error");

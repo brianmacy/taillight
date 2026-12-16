@@ -72,11 +72,12 @@ names stay with the Mac's own resolvers. While an exit node is on, or when the t
 there and goes where the traffic goes: through the exit node to `exit_node_resolvers` (Quad9 by default) unless the tailnet names
 resolvers. Resolvers given as DNS over HTTPS or TLS are skipped for now.
 
-**Logs.** The tunnel writes its errors, the app's requests and any crash to the system log (in zsh, `log` alone is a
-built-in command, hence the full path):
+**Logs.** The tunnel writes its errors, the app's requests (not the frequent status), each peer's change of path (direct or
+DERP) and any crash to the system log, which keeps them. In zsh, `log` alone is a built-in command that prints nothing, hence the
+full path:
 
 ```bash
-/usr/bin/log show --info --last 1h --predicate 'subsystem == "com.brianmacy.taillight"'
+/usr/bin/log show --last 1h --predicate 'subsystem == "com.brianmacy.taillight"'
 ```
 
 **Other apps.** Apps signed by the same team can ask the running Taillight for its status (state, this Mac, the devices and

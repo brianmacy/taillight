@@ -20,10 +20,15 @@ pub const SUBSYSTEM: &str = "com.brianmacy.taillight";
 /// The extension's log.
 pub static LOG: LazyLock<Logger> = LazyLock::new(|| Logger::new(SUBSYSTEM, "tunnel"));
 
-/// Taillight's own crates log from INFO up; the rest from WARN up.
+/// Where tailscale-rs says that a peer is reached another way (direct, or through DERP).
+const PATHS: &str = "ts_runtime::path";
+
+/// Taillight's own crates log from INFO up, as do changes of a peer's path; the rest from WARN up.
 fn wanted(metadata: &Metadata<'_>) -> bool {
     let level = *metadata.level();
-    level <= Level::WARN || (level <= Level::INFO && metadata.target().starts_with("taillight"))
+    let target = metadata.target();
+    level <= Level::WARN
+        || (level <= Level::INFO && (target.starts_with("taillight") || target == PATHS))
 }
 
 /// An event's message, then its fields as `name=value`.
@@ -81,8 +86,8 @@ impl Subscriber for OsLog {
         event.record(&mut line);
         let level = match *metadata.level() {
             Level::ERROR => os_log::Level::Error,
-            Level::WARN => os_log::Level::Default,
-            _ => os_log::Level::Info,
+            // Info is kept only in memory, and is soon gone: what passes `wanted` is worth keeping.
+            _ => os_log::Level::Default,
         };
         let text = format!("{}: {}{}", metadata.target(), line.message, line.fields);
         self.0.write(level, &text);
@@ -107,12 +112,13 @@ pub fn init() {
 mod tests {
     use super::*;
 
-    /// Whether `text` is in the test subsystem's log, looking `tries` times a quarter second apart.
+    /// Whether `text` is in the test subsystem's log, looking `tries` times a quarter second apart. Without
+    /// `--info`, as a person would look and as the log keeps it.
     fn in_system_log(text: &str, tries: usize) -> bool {
         (0..tries).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(250));
             let output = std::process::Command::new("/usr/bin/log")
-                .args(["show", "--info", "--last", "1m", "--style", "compact", "--predicate"])
+                .args(["show", "--last", "1m", "--style", "compact", "--predicate"])
                 .arg(format!("subsystem == \"com.brianmacy.taillight.test\" AND eventMessage CONTAINS \"{text}\""))
                 .output()
                 .expect("log show runs");
@@ -130,7 +136,18 @@ mod tests {
             tracing::error!(message = "the cause", "{marker} with two messages");
             tracing::warn!(target: "ts_control", "{marker} from the fork");
             tracing::info!(target: "ts_control", "{marker} fork chatter");
+            tracing::info!(target: PATHS, peer = "mini", "{marker} direct path");
+            tracing::info!(target: "taillight_engine", "{marker} ours");
+            tracing::debug!(target: "taillight_engine", "{marker} our detail");
         });
+        assert!(in_system_log(
+            &format!("{marker} direct path peer=mini"),
+            20
+        ));
+        assert!(in_system_log(
+            &format!("taillight_engine: {marker} ours"),
+            20
+        ));
         assert!(in_system_log(&format!("{marker} reason=boom"), 20));
         assert!(in_system_log(
             &format!("{marker} with two messages message=the cause"),
@@ -142,5 +159,6 @@ mod tests {
         ));
         // Written at the same moment as the two found above.
         assert!(!in_system_log(&format!("{marker} fork chatter"), 1));
+        assert!(!in_system_log(&format!("{marker} our detail"), 1));
     }
 }
