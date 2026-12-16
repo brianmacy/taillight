@@ -10,7 +10,10 @@ mod traffic;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::Path,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -123,6 +126,10 @@ struct Shared {
     history: Mutex<taillight_core::traffic::History>,
     /// When this Mac last sent more than [`BUSY_RATE`] packets a second.
     busy_at: Mutex<tokio::time::Instant>,
+    /// The peers' subnet routes, so that what comes from them is not taken for the exit node's.
+    subnet_routes: Mutex<Vec<IpNet>>,
+    /// Packets received from beyond the tailnet and its subnet routes: through the exit node.
+    from_beyond: AtomicU64,
 }
 
 impl Shared {
@@ -201,6 +208,8 @@ impl Engine {
             failover: Mutex::new(failover::Failover::default()),
             pinger: ping::Pinger::default(),
             busy_at: Mutex::new(tokio::time::Instant::now()),
+            subnet_routes: Mutex::new(Vec::new()),
+            from_beyond: AtomicU64::new(0),
             history: Mutex::default(),
         });
         runtime.spawn(bring_up(shared.clone()));
@@ -377,6 +386,16 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
             if packets.is_empty() {
                 continue;
             }
+            let beyond = {
+                let subnets = lock(&for_os.subnet_routes);
+                packets
+                    .iter()
+                    .filter(|p| taillight_core::routes::from_beyond(p, &subnets))
+                    .count()
+            };
+            for_os
+                .from_beyond
+                .fetch_add(beyond as u64, Ordering::Relaxed);
             let bytes = packets.iter().map(Vec::len).sum();
             let started = std::time::Instant::now();
             let written = for_os.os.write_packets(&packets);
@@ -526,7 +545,10 @@ async fn watch_exit_node(shared: Arc<Shared>) {
         } else {
             PROBE_FIRST_WAIT
         };
-        let answered = probe_round(&shared, wait).await;
+        let before = shared.from_beyond.load(Ordering::Relaxed);
+        let probed = probe_round(&shared, wait).await;
+        let traffic = shared.from_beyond.load(Ordering::Relaxed) > before;
+        let answered = round_answered(probed, traffic);
         last = Some(node.clone());
         let Some(answered) = answered else {
             missed = false;
@@ -539,6 +561,13 @@ async fn watch_exit_node(shared: Arc<Shared>) {
             shared.refresh.notify_one();
         }
     }
+}
+
+/// Whether a round shows the exit node in use works: a probe answered, or anything else came back
+/// from beyond the tailnet through it meanwhile, such as a slow node's replies to this Mac's own
+/// traffic. `None` if it can't be told.
+fn round_answered(probed: Option<bool>, traffic: bool) -> Option<bool> {
+    if traffic { Some(true) } else { probed }
 }
 
 /// How long to wait before the next round of probes: soon after one went unanswered, every
@@ -699,6 +728,10 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         let choice = failover.choose(&settings, &peers, quiet, now);
         (choice, failover.status(&settings, &peers, now))
     };
+    *lock(&shared.subnet_routes) = peers
+        .iter()
+        .flat_map(|p| p.subnet_routes.iter().copied())
+        .collect();
     let plan = plan::plan(
         &settings,
         &choice,
@@ -907,6 +940,15 @@ mod tests {
         assert!(in_use <= Duration::from_secs(7), "{in_use:?}");
         // Idle, nobody notices a wait.
         assert_eq!(probe_pause(false, 0), PROBE_IDLE);
+    }
+
+    #[test]
+    fn traffic_from_beyond_the_tailnet_answers_for_a_slow_exit_node() {
+        assert_eq!(round_answered(Some(false), true), Some(true));
+        assert_eq!(round_answered(None, true), Some(true));
+        assert_eq!(round_answered(Some(false), false), Some(false));
+        assert_eq!(round_answered(Some(true), false), Some(true));
+        assert_eq!(round_answered(None, false), None);
     }
 
     #[test]

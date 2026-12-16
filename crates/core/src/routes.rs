@@ -17,6 +17,25 @@ pub const TAILNET_V6: Ipv6Net =
         Err(_) => panic!("valid prefix"),
     };
 
+/// Whether an IP packet came from beyond the tailnet and its subnet routes: while an exit node is
+/// in use, only the exit node can have sent it, so it shows the node forwards (ADR 0007).
+pub fn from_beyond(packet: &[u8], subnet_routes: &[IpNet]) -> bool {
+    let source: IpAddr = match packet.first().map(|b| b >> 4) {
+        Some(4) if packet.len() >= 20 => {
+            Ipv4Addr::from(<[u8; 4]>::try_from(&packet[12..16]).unwrap_or_default()).into()
+        }
+        Some(6) if packet.len() >= 40 => {
+            Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).unwrap_or_default()).into()
+        }
+        _ => return false,
+    };
+    let tailnet = match source {
+        IpAddr::V4(v4) => TAILNET_V4.contains(&v4),
+        IpAddr::V6(v6) => TAILNET_V6.contains(&v6),
+    };
+    !tailnet && !subnet_routes.iter().any(|net| net.contains(&source))
+}
+
 /// Whether two networks share any address.
 pub fn overlaps(a: IpNet, b: IpNet) -> bool {
     a.contains(&b.network()) || b.contains(&a.network())
@@ -135,6 +154,31 @@ pub fn tunnel_routes(inputs: &RouteInputs) -> Routes {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn packets_from_beyond_the_tailnet_and_its_subnets() {
+        let v4 = |src: [u8; 4]| {
+            let mut packet = vec![0x45; 20];
+            packet[12..16].copy_from_slice(&src);
+            packet
+        };
+        let v6 = |src: Ipv6Addr| {
+            let mut packet = vec![0x60; 40];
+            packet[8..24].copy_from_slice(&src.octets());
+            packet
+        };
+        let subnets = [net("192.168.50.0/24")];
+        assert!(from_beyond(&v4([9, 9, 9, 9]), &subnets));
+        assert!(!from_beyond(&v4([100, 101, 2, 3]), &subnets));
+        assert!(!from_beyond(&v4([192, 168, 50, 7]), &subnets));
+        assert!(from_beyond(&v6("2620:fe::fe".parse().unwrap()), &subnets));
+        assert!(!from_beyond(
+            &v6("fd7a:115c:a1e0::1".parse().unwrap()),
+            &subnets
+        ));
+        assert!(!from_beyond(&[0x45, 0, 0], &subnets));
+        assert!(!from_beyond(&[], &subnets));
+    }
+
     use super::*;
     use crate::BypassEntry;
 

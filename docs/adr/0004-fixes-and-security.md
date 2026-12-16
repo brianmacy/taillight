@@ -44,6 +44,7 @@ the day plus them.
 | **Logs** | its own files | `os_log` under `com.brianmacy.taillight`. No keys, no auth URLs with tokens, no packet contents. Addresses of peers at debug level only |
 | **Code** | Go and Swift | Rust; `unsafe` only in `mac-sys`, each block with `// SAFETY:` |
 | **Dependencies** | | `cargo deny check` and `cargo audit` before each release, as Porthole. Not set up yet: with CI, phase 10 |
+| **Replies from beyond the tailnet** | let in: Go's filter keeps the UDP flows this node sent and lets in TCP other than a first SYN and ICMP replies and errors | the same, from the fork's `return-traffic` (build 59); before it, the fork's filter dropped every reply through an exit node or subnet router, because control's rules name only tailnet sources |
 | **IPv6 while an exit node is on** | sent through the exit node | the same, and never directly unless on the bypass list ([ADR 0003](0003-bypass-list.md)) |
 
 ## Not chosen

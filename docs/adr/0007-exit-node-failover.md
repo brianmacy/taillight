@@ -113,6 +113,14 @@ With minimac-jetkvm (1.106.6) as the only exit node: its kernel has no netfilter
 Each time `block` held (no curl got through) and the internet came back with `exit-node off`. Still to do: fail-over between
 two working exit nodes (containers on the mini), fail-back, and cutting this Mac off from control and DERP.
 
+With two exit nodes that do forward (`exit-test-a` and `-b`, Tailscale 1.106.6 in userspace mode in containers on the mini;
+the official app gets through them): build 55 failed both within 5 s and blocked, and no curl got through while one was in use.
+Not a probe that was too strict: the fork dropped every reply from beyond the tailnet (control's rules name only tailnet
+sources, and the fork had none of Go's exceptions for replies), so **no exit node had ever forwarded for Taillight**. The
+JetKVM hid it, being broken itself. Build 59 has the fork's fix (`return-traffic`), and a round of probes also counts as
+answered when anything else came back from beyond the tailnet meanwhile, so a slow node carrying traffic is not failed for a
+lost probe.
+
 ## Tests
 
 - Unit (engine, pure): the choice for a list and a table of health states; hysteresis; fail-back timing; `block` and `direct`.
