@@ -30,7 +30,7 @@ the day plus them.
 | Capability version 152 claims features that are not there (M6) | port Retry-After (capability versions 137 and 147), the one that changes how control treats us. 152 itself is needed for the post-quantum handshake | fork `retry-after`, phase 7 |
 | No node-key renewal; device approval looks like a rejected key (M9) | fork `login-states` | phase 7 |
 | Tailnet Lock is not enforced (M8) | not built. The soak checks that the tailnet does not use it; if it ever does, Taillight must refuse to start rather than ignore it | phase 8 |
-| After an idle spell, the first direct path waited up to 5 s on DERP again (3 of 6 trials with build 47 on `.14`, 0 of 3 with our `path-sooner` on build 36) | `.15` takes the direct path from the first pong, as Go: 0.02 s in the fork's tests; a restarted peer is back in 0.2 s, not 112 s | `.15`, build 51; to measure on the MacBook |
+| After an idle spell, the first direct path waited up to 5 s on DERP again (3 of 6 trials with build 47 on `.14`, 0 of 3 with our `path-sooner` on build 36) | `.15` takes the direct path from the first pong, as Go: 0.02 s in the fork's tests; a restarted peer is back in 0.2 s, not 112 s | `.15`, build 51: on the MacBook, after 62 s idle, 9 of 9 trials direct in 0 to 0.25 s (2026-12-16) |
 | The flood limit counts single IPv6 addresses | as wireguard-go; left | |
 
 ## Added by the app
