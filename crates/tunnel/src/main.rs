@@ -1,6 +1,9 @@
 //! Taillight's system extension: the packet tunnel macOS starts when the VPN connects.
 
+mod log;
+
 use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     sync::{Arc, PoisonError, RwLock},
 };
@@ -82,12 +85,20 @@ impl TunnelHandler for Handler {
     }
 
     fn message(&self, message: Vec<u8>) -> Vec<u8> {
-        match &*self.engine.read().unwrap_or_else(PoisonError::into_inner) {
-            Some(engine) => engine.message(&message),
-            None => ipc::encode(&Response::Error {
-                message: "the tunnel is not running".into(),
-            }),
-        }
+        // A panic is in the system log (see log::init); the app still gets an answer.
+        let answer = catch_unwind(AssertUnwindSafe(|| {
+            match &*self.engine.read().unwrap_or_else(PoisonError::into_inner) {
+                Some(engine) => engine.message(&message),
+                None => ipc::encode(&Response::Error {
+                    message: "the tunnel has no engine: it was stopped or did not start".into(),
+                }),
+            }
+        }));
+        answer.unwrap_or_else(|_| {
+            ipc::encode(&Response::Error {
+                message: "the tunnel failed while answering; see the system log".into(),
+            })
+        })
     }
 
     // Sleep and wake come with plan phase 6.
@@ -103,5 +114,6 @@ impl TunnelHandler for Handler {
 }
 
 fn main() {
+    log::init();
     tunnel::run(Handler::default())
 }

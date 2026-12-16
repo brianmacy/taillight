@@ -29,6 +29,18 @@ pub enum Request {
     },
 }
 
+impl Request {
+    /// The request's name, as sent, for logs: without the settings it may carry.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Request::Status => "status",
+            Request::Login => "login",
+            Request::Logout => "logout",
+            Request::Apply { .. } => "apply",
+        }
+    }
+}
+
 /// The tunnel's answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "response", rename_all = "snake_case")]

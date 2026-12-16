@@ -4,6 +4,7 @@ pub mod interfaces;
 pub mod menu_bar;
 mod network_settings;
 pub mod off_main;
+pub mod os_log;
 pub mod system_extension;
 pub mod tunnel;
 pub mod vpn;

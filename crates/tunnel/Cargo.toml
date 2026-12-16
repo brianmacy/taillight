@@ -18,3 +18,4 @@ ipnet.workspace = true
 taillight-engine.workspace = true
 taillight-core.workspace = true
 taillight-mac-sys.workspace = true
+tracing.workspace = true

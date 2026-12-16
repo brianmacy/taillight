@@ -72,6 +72,12 @@ names stay with the Mac's own resolvers. While an exit node is on, or when the t
 there and goes where the traffic goes: through the exit node to `exit_node_resolvers` (Quad9 by default) unless the tailnet names
 resolvers. Resolvers given as DNS over HTTPS or TLS are skipped for now.
 
+**Logs.** The tunnel writes its errors, the app's requests and any crash to the system log:
+
+```bash
+log show --info --last 1h --predicate 'subsystem == "com.brianmacy.taillight"'
+```
+
 ## Licence
 
 Apache-2.0. The fork of tailscale-rs is BSD-3-Clause.

@@ -147,10 +147,21 @@ impl Engine {
     /// Answers a message from the app.
     pub fn message(&self, message: &[u8]) -> Vec<u8> {
         let response = match ipc::decode::<Request>(message) {
-            Ok(request) => self.answer(request),
-            Err(e) => Response::Error {
-                message: e.to_string(),
-            },
+            Ok(request) => {
+                let name = request.name();
+                tracing::info!(request = name, "a request from the app");
+                let response = self.answer(request);
+                if let Response::Error { message } = &response {
+                    tracing::warn!(request = name, %message, "answered with an error");
+                }
+                response
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "a message from the app could not be read");
+                Response::Error {
+                    message: e.to_string(),
+                }
+            }
         };
         ipc::encode(&response)
     }
@@ -158,24 +169,7 @@ impl Engine {
     fn answer(&self, request: Request) -> Response {
         match request {
             Request::Status => Response::Status(Box::new(self.status())),
-            Request::Login => {
-                let mut phases = self.shared.phase.subscribe();
-                // Waits until control has said whether a login is needed; a timeout leaves Starting, answered below.
-                self.runtime
-                    .block_on(tokio::time::timeout(
-                        LOGIN_WAIT,
-                        phases.wait_for(|phase| *phase != Phase::Starting),
-                    ))
-                    .ok();
-                match self.shared.phase.borrow().clone() {
-                    Phase::NeedsLogin(url) => Response::NeedsLogin { url },
-                    Phase::Running => Response::Ok,
-                    Phase::Failed(message) => Response::Error { message },
-                    Phase::Starting => Response::Error {
-                        message: "control has not answered yet; try again".into(),
-                    },
-                }
-            }
+            Request::Login => login_answer(&self.runtime, &self.shared.phase, LOGIN_WAIT),
             Request::Logout => Response::Error {
                 message: "signing out comes with a later version".into(),
             },
@@ -237,6 +231,26 @@ impl Engine {
     /// Stops the device and its tasks.
     pub fn stop(self) {
         self.runtime.shutdown_timeout(STOP_TIMEOUT);
+    }
+}
+
+/// Waits until control has said whether a login is needed, then answers a login request.
+/// Called from threads outside the runtime: the timer is made inside `block_on`, where the runtime's clock is.
+fn login_answer(runtime: &Runtime, phase: &watch::Sender<Phase>, wait: Duration) -> Response {
+    let mut phases = phase.subscribe();
+    // A timeout leaves Starting, answered below.
+    runtime.block_on(async {
+        tokio::time::timeout(wait, phases.wait_for(|phase| *phase != Phase::Starting))
+            .await
+            .is_ok()
+    });
+    match phase.borrow().clone() {
+        Phase::NeedsLogin(url) => Response::NeedsLogin { url },
+        Phase::Running => Response::Ok,
+        Phase::Failed(message) => Response::Error { message },
+        Phase::Starting => Response::Error {
+            message: "control has not answered yet; try again".into(),
+        },
     }
 }
 
@@ -465,5 +479,53 @@ fn peer(node: &NodeInfo) -> Peer {
             user_id: node.user_id,
         },
         subnet_routes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runtime() -> Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    // The extension asks from a plain thread, outside the runtime, as these tests do.
+    #[test]
+    fn login_answers_from_outside_the_runtime() {
+        let runtime = runtime();
+        let phase = watch::Sender::new(Phase::NeedsLogin("https://login.example/a".into()));
+        assert_eq!(
+            login_answer(&runtime, &phase, LOGIN_WAIT),
+            Response::NeedsLogin {
+                url: "https://login.example/a".into()
+            }
+        );
+    }
+
+    #[test]
+    fn login_waits_for_control() {
+        let runtime = runtime();
+        let phase = watch::Sender::new(Phase::Starting);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                phase.send_replace(Phase::Running);
+            });
+            assert_eq!(login_answer(&runtime, &phase, LOGIN_WAIT), Response::Ok);
+        });
+    }
+
+    #[test]
+    fn login_says_when_control_is_silent() {
+        let runtime = runtime();
+        let phase = watch::Sender::new(Phase::Starting);
+        assert!(matches!(
+            login_answer(&runtime, &phase, Duration::from_millis(20)),
+            Response::Error { .. }
+        ));
     }
 }

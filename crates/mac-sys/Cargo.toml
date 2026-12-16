@@ -18,6 +18,9 @@ objc2-network-extension.workspace = true
 objc2-system-extensions.workspace = true
 taillight-core.workspace = true
 
+[build-dependencies]
+cc.workspace = true
+
 # As for the whole workspace, except that unsafe code is allowed here.
 [lints.rust]
 missing_docs = "warn"

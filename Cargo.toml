@@ -17,6 +17,7 @@ unsafe_op_in_unsafe_fn = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [workspace.dependencies]
+cc = "1.14"
 taillight-core = { version = "0.1.0", path = "crates/core" }
 taillight-mac-sys = { version = "0.1.0", path = "crates/mac-sys" }
 taillight-engine = { version = "0.1.0", path = "crates/engine" }
