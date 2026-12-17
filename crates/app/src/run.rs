@@ -50,7 +50,7 @@ fn execute(command: Command) -> Result<(), String> {
         Command::Install => install(),
         Command::Up => up(),
         Command::Down => {
-            installed()?.stop()?;
+            down(&installed()?)?;
             println!("Disconnected");
             Ok(())
         }
@@ -214,9 +214,19 @@ pub(crate) fn up() -> Result<(), String> {
             manager.status()
         ));
     }
+    // From now on macOS connects at boot and again after a drop, until `down`.
+    manager.set_stays_connected(true)?;
     let status = ask_status(&manager)?;
     println!("{}", cli::state_line(&status));
     Ok(())
+}
+
+/// Disconnects, and keeps macOS from connecting again until `up`.
+pub(crate) fn down(manager: &Manager) -> Result<(), String> {
+    if manager.stays_connected() {
+        manager.set_stays_connected(false)?;
+    }
+    manager.stop()
 }
 
 fn status(json: bool) -> Result<(), String> {

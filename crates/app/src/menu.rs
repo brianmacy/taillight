@@ -77,7 +77,7 @@ impl MenuHandler for AppMenu {
         let result = match action {
             MenuAction::Install => run::install(),
             MenuAction::Connect => run::up(),
-            MenuAction::Disconnect => run::installed().and_then(|m| m.stop()),
+            MenuAction::Disconnect => run::installed().and_then(|m| run::down(&m)),
             MenuAction::ExitNode(name) => run::load_settings().and_then(|settings| {
                 run::apply(&taillight_core::Settings {
                     exit_nodes: name,

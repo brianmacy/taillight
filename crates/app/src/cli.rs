@@ -12,8 +12,8 @@ pub const USAGE: &str = "\
 usage: taillight <command>
 
   install            install the tunnel and its VPN configuration (asks for approval)
-  up                 connect
-  down               disconnect
+  up                 connect, and stay connected (at boot, after a drop) until down
+  down               disconnect, and stay so
   status [--json]    this Mac, the other devices and the exit node
   traffic [--json]   the last minute's traffic in Mbit/s: now, average and peak
   login              sign in: opens the sign-in page in the browser

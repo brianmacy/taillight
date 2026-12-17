@@ -51,8 +51,8 @@ With no arguments `Taillight` is the menu bar app; its *Start at Login* has macO
 
 ```text
 install            install the tunnel and its VPN configuration (asks for approval)
-up                 connect
-down               disconnect
+up                 connect, and stay connected (at boot, after a drop) until down
+down               disconnect, and stay so
 status [--json]    this Mac, the other devices and the exit node
 traffic [--json]   the last minute's traffic in Mbit/s: now, average and peak; the menu's Traffic… draws it
 login              sign in: opens the sign-in page in the browser

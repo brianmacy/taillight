@@ -9,7 +9,8 @@ use block2::RcBlock;
 use objc2::{AnyThread, rc::Retained, runtime::AnyObject};
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSError, NSString};
 use objc2_network_extension::{
-    NETunnelProviderManager, NETunnelProviderProtocol, NETunnelProviderSession, NEVPNStatus,
+    NEOnDemandRule, NEOnDemandRuleConnect, NEOnDemandRuleInterfaceType, NETunnelProviderManager,
+    NETunnelProviderProtocol, NETunnelProviderSession, NEVPNStatus,
 };
 
 use crate::tunnel::SETTINGS_KEY;
@@ -209,6 +210,34 @@ impl Manager {
             NEVPNStatus::Disconnecting => VpnStatus::Disconnecting,
             _ => VpnStatus::Invalid,
         }
+    }
+
+    /// Whether macOS keeps the tunnel up: it connects at boot, and again after it drops, while on.
+    pub fn stays_connected(&self) -> bool {
+        // SAFETY: a getter on a loaded manager.
+        unsafe { self.0.isOnDemandEnabled() }
+    }
+
+    /// Turns [`stays_connected`](Self::stays_connected) on or off, with one rule: connect on any
+    /// network. It has to be off before [`stop`](Self::stop), or macOS connects again at once.
+    pub fn set_stays_connected(&self, on: bool) -> Result<(), String> {
+        // SAFETY: a fresh rule, and setters taking valid objects.
+        unsafe {
+            let rule = NEOnDemandRuleConnect::new();
+            rule.setInterfaceTypeMatch(NEOnDemandRuleInterfaceType::Any);
+            let rule: Retained<NEOnDemandRule> = Retained::into_super(rule);
+            self.0
+                .setOnDemandRules(Some(&NSArray::from_retained_slice(&[rule])));
+            self.0.setOnDemandEnabled(on);
+        }
+        // SAFETY: valid handlers; macOS copies them.
+        wait_for("saving the VPN configuration", |done| unsafe {
+            self.0.saveToPreferencesWithCompletionHandler(Some(done))
+        })?;
+        // SAFETY: as above.
+        wait_for("loading the VPN configuration", |done| unsafe {
+            self.0.loadFromPreferencesWithCompletionHandler(done)
+        })
     }
 
     /// Sends a message to the running tunnel and waits for its answer.

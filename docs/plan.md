@@ -452,3 +452,11 @@ Not yet: by peer, and tailnet vs. exit node.
 end of the menu, checked while it is on; a click turns it over, and macOS's refusal (an app outside a folder of applications,
 or not signed) shows in the menu. **Tests:** the menu entries for on and off; the call itself is checked on the MacBook.
 **Done (build 63):** as above; nothing changes until the user turns it on.
+
+### Task 6.3: connect at boot, stay connected
+
+**mac-sys:** `Manager::{stays_connected, set_stays_connected}`: VPN on demand with one rule, connect on any network. **App:**
+`up` (and *Connect*) turns it on once connected, so macOS connects at boot and again after a drop; `down` (and *Disconnect*)
+turns it off before stopping, or macOS would connect again at once. **Tests:** none can run here without the VPN on this Mac;
+checked on the MacBook: connect, restart, connected; disconnect, restart, disconnected.
+**Done (build 64):** as above; checking on the MacBook is the owner's.
