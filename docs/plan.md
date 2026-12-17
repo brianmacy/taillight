@@ -445,3 +445,10 @@ statistics from a fixed series (the drawing itself is checked by eye).
 15 min and 1 h to choose from; the values under the pointer; a gap where the tunnel was down; system colours, so light and dark
 mode both work. The example `traffic_window` draws a fixed series into PNGs, which is how the drawing was checked, in both modes.
 Not yet: by peer, and tailnet vs. exit node.
+
+### Task 6.2: start at login
+
+**mac-sys:** `login_item::{is_on, set}` over `SMAppService.mainAppService`, as in Porthole. **App:** *Start at Login* at the
+end of the menu, checked while it is on; a click turns it over, and macOS's refusal (an app outside a folder of applications,
+or not signed) shows in the menu. **Tests:** the menu entries for on and off; the call itself is checked on the MacBook.
+**Done (build 63):** as above; nothing changes until the user turns it on.

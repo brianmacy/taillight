@@ -69,6 +69,8 @@ pub enum MenuAction {
     ExitNode(Vec<String>),
     /// Open the traffic window.
     Traffic,
+    /// Have macOS open Taillight at login, or not.
+    StartAtLogin(bool),
 }
 
 /// The app's side of the menu, and where the traffic window gets its samples. All are called on

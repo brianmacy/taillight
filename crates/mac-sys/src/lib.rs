@@ -2,6 +2,7 @@
 
 pub mod host;
 pub mod interfaces;
+pub mod login_item;
 pub mod menu_bar;
 mod network_settings;
 pub mod off_main;

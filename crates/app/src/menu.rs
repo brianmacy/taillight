@@ -7,6 +7,7 @@ use taillight_core::{
     settings::AUTO,
 };
 use taillight_mac_sys::{
+    login_item,
     menu_bar::{MenuAction, MenuEntry, MenuHandler, MenuState},
     traffic_window::TrafficSource,
     vpn::{Manager, VpnStatus},
@@ -61,7 +62,9 @@ impl MenuHandler for AppMenu {
                 _ => Tunnel::Down,
             },
         };
-        menu_state(tunnel, notice.as_deref())
+        let mut state = menu_state(tunnel, notice.as_deref());
+        state.entries.extend(login_entries(login_item::is_on()));
+        state
     }
 
     fn act(&self, action: MenuAction) {
@@ -83,6 +86,7 @@ impl MenuHandler for AppMenu {
             }),
             // The menu bar opens the window itself, on the main thread.
             MenuAction::Traffic => Ok(()),
+            MenuAction::StartAtLogin(on) => login_item::set(on),
             MenuAction::SignIn => run::installed()
                 .and_then(|m| run::start_login(&m))
                 .map(|url| {
@@ -173,6 +177,19 @@ fn exit_node_menu(status: &Status) -> MenuEntry {
         title: "Exit Node".into(),
         entries,
     }
+}
+
+/// The last entries before Quit: whether macOS opens Taillight at login; a click turns it over.
+pub fn login_entries(on: bool) -> [MenuEntry; 2] {
+    [
+        MenuEntry::Separator,
+        MenuEntry::Item {
+            title: "Start at Login".into(),
+            action: MenuAction::StartAtLogin(!on),
+            checked: on,
+            enabled: true,
+        },
+    ]
 }
 
 /// The menu's contents.
@@ -312,6 +329,23 @@ mod tests {
                 item("Disconnect", MenuAction::Disconnect)
             ]
         );
+    }
+
+    #[test]
+    fn start_at_login_shows_its_state_and_turns_it_over() {
+        for on in [false, true] {
+            let [separator, login] = login_entries(on);
+            assert_eq!(separator, MenuEntry::Separator);
+            assert_eq!(
+                login,
+                MenuEntry::Item {
+                    title: "Start at Login".into(),
+                    action: MenuAction::StartAtLogin(!on),
+                    checked: on,
+                    enabled: true,
+                }
+            );
+        }
     }
 
     fn peer(name: &str, online: bool, exit: bool) -> Device {

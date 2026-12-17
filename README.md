@@ -46,7 +46,7 @@ run its extension. A Developer ID build is notarized and stapled when `signing.y
 
 ## Using it
 
-With no arguments `Taillight` is the menu bar app. With a command it is the command line, for example
+With no arguments `Taillight` is the menu bar app; its *Start at Login* has macOS open it when you log in. With a command it is the command line, for example
 `/Applications/Taillight.app/Contents/MacOS/Taillight status`:
 
 ```text
