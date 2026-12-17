@@ -74,8 +74,9 @@ const PING_GAP: Duration = Duration::from_millis(300);
 const BUSY_RATE: u64 = 20;
 /// How long the traffic must have been below [`BUSY_RATE`] to be quiet.
 const QUIET_AFTER: Duration = Duration::from_secs(30);
-/// How long after a wake an unanswered probe does not count: the network may still be coming back.
-const WAKE_GRACE: Duration = Duration::from_secs(15);
+/// How long after a wake or a change of the Mac's networks an unanswered probe does not count: the
+/// network may still be coming back.
+const SETTLE: Duration = Duration::from_secs(15);
 
 /// What the engine needs from macOS.
 pub trait Os: Send + Sync + 'static {
@@ -132,25 +133,39 @@ struct Shared {
     subnet_routes: Mutex<Vec<IpNet>>,
     /// Packets received from beyond the tailnet and its subnet routes: through the exit node.
     from_beyond: AtomicU64,
-    /// Whether the Mac sleeps, and when it last woke.
+    /// Whether the Mac sleeps, and whether its networks are settled.
     rest: Mutex<Rest>,
 }
 
-/// The Mac's sleep, as macOS tells the tunnel.
-#[derive(Debug, Clone, Copy, Default)]
+/// The Mac's sleep, as macOS tells the tunnel, and its own networks, as last seen.
+#[derive(Debug, Clone, Default)]
 struct Rest {
     asleep: bool,
-    woke_at: Option<tokio::time::Instant>,
+    /// When it last woke or its networks last changed.
+    unsettled_at: Option<tokio::time::Instant>,
+    networks: Option<Vec<IpNet>>,
 }
 
 impl Rest {
-    /// Whether an unanswered probe counts against the exit node at `now`: not while the Mac
-    /// sleeps, nor for [`WAKE_GRACE`] after it woke.
+    /// Notes the Mac's own networks; a change, such as Wi-Fi to a hotspot, unsettles them.
+    fn networks_seen(&mut self, networks: &[IpNet], now: tokio::time::Instant) {
+        let mut networks = networks.to_vec();
+        networks.sort();
+        networks.dedup();
+        if self.networks.as_ref().is_some_and(|last| *last != networks) {
+            self.unsettled_at = Some(now);
+        }
+        self.networks = Some(networks);
+    }
+
+    /// Whether an unanswered probe counts against the exit node at `now`: not while the Mac sleeps
+    /// or has no network of its own, nor for [`SETTLE`] after it woke or its networks changed.
     fn misses_count(&self, now: tokio::time::Instant) -> bool {
         !self.asleep
+            && self.networks.as_ref().is_none_or(|n| !n.is_empty())
             && self
-                .woke_at
-                .is_none_or(|woke| now.duration_since(woke) >= WAKE_GRACE)
+                .unsettled_at
+                .is_none_or(|at| now.duration_since(at) >= SETTLE)
     }
 }
 
@@ -355,10 +370,10 @@ impl Engine {
     /// The Mac woke up: for a moment the exit node's silence does not count against it.
     pub fn wake(&self) {
         tracing::info!("the Mac woke up");
-        *lock(&self.shared.rest) = Rest {
-            asleep: false,
-            woke_at: Some(tokio::time::Instant::now()),
-        };
+        let mut rest = lock(&self.shared.rest);
+        rest.asleep = false;
+        rest.unsettled_at = Some(tokio::time::Instant::now());
+        drop(rest);
         self.shared.refresh.notify_one();
     }
 
@@ -588,8 +603,15 @@ async fn watch_exit_node(shared: Arc<Shared>) {
         let probed = probe_round(&shared, wait).await;
         let traffic = shared.from_beyond.load(Ordering::Relaxed) > before;
         let now = tokio::time::Instant::now();
-        let answered = round_answered(probed, traffic)
-            .filter(|&answered| answered || lock(&shared.rest).misses_count(now));
+        let answered = round_answered(probed, traffic).filter(|&answered| {
+            answered || {
+                // Lost Wi-Fi looks like a dead exit node: look at the Mac's networks first.
+                if let Ok(networks) = shared.os.local_networks() {
+                    lock(&shared.rest).networks_seen(&networks, now);
+                }
+                lock(&shared.rest).misses_count(now)
+            }
+        });
         last = Some(node.clone());
         let Some(answered) = answered else {
             missed = false;
@@ -763,6 +785,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
     );
     let tailnet_dns = tailnet_dns(shared, shared.device.dns_config().await.map_err(text)?);
     let now = tokio::time::Instant::now();
+    lock(&shared.rest).networks_seen(&local_networks, now);
     let quiet = now.duration_since(*lock(&shared.busy_at)) >= QUIET_AFTER;
     let (choice, exit_candidates) = {
         let mut failover = lock(&shared.failover);
@@ -998,16 +1021,37 @@ mod tests {
         assert!(Rest::default().misses_count(now));
         let asleep = Rest {
             asleep: true,
-            woke_at: None,
+            ..Rest::default()
         };
         assert!(!asleep.misses_count(now));
         let woke = Rest {
-            asleep: false,
-            woke_at: Some(now),
+            unsettled_at: Some(now),
+            ..Rest::default()
         };
         assert!(!woke.misses_count(now));
-        assert!(!woke.misses_count(now + WAKE_GRACE - Duration::from_millis(1)));
-        assert!(woke.misses_count(now + WAKE_GRACE));
+        assert!(!woke.misses_count(now + SETTLE - Duration::from_millis(1)));
+        assert!(woke.misses_count(now + SETTLE));
+    }
+
+    #[test]
+    fn misses_do_not_count_without_a_network_nor_just_after_it_changes() {
+        let nets =
+            |list: &[&str]| -> Vec<IpNet> { list.iter().map(|n| n.parse().unwrap()).collect() };
+        let now = tokio::time::Instant::now();
+        let mut rest = Rest::default();
+        // The first look is no change; the same networks in another order are none either.
+        rest.networks_seen(&nets(&["192.168.1.0/24", "fd00:1::/64"]), now);
+        rest.networks_seen(&nets(&["fd00:1::/64", "192.168.1.0/24"]), now);
+        assert!(rest.misses_count(now));
+        // Wi-Fi gone: no network of its own.
+        let later = now + Duration::from_secs(60);
+        rest.networks_seen(&[], later);
+        assert!(!rest.misses_count(later + SETTLE));
+        // On a hotspot: settled only after a while.
+        let hotspot = later + Duration::from_secs(5);
+        rest.networks_seen(&nets(&["172.20.10.0/28"]), hotspot);
+        assert!(!rest.misses_count(hotspot + SETTLE - Duration::from_millis(1)));
+        assert!(rest.misses_count(hotspot + SETTLE));
     }
 
     #[test]

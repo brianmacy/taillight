@@ -80,6 +80,9 @@ stays in use. It has no preference list and no direct fallback. Its blackhole wi
   node is not judged.
 - Sleep (build 66): while the Mac sleeps, and for 15 s after it wakes, an unanswered round does not count against the node, so
   the Wi-Fi coming back after a wake is not taken for a failed exit node. An answered round counts as always.
+- Network changes (build 67): the same 15 s after the Mac's own networks change (Wi-Fi to a hotspot or Ethernet), and no
+  unanswered round counts while it has no network at all. They are looked at on each refresh (5 s) and again at each unanswered
+  round, so losing Wi-Fi is seen before it can fail the node.
 - Not yet: the fork's own signals (handshake not completed, nothing received while sending, path lost, disco ping). The engine has
   `Failover::fail` for them; the fork does not report them yet.
 

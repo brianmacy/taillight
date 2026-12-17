@@ -467,3 +467,12 @@ checked on the MacBook: connect, restart, connected; disconnect, restart, discon
 for `WAKE_GRACE` (15 s) after it wakes, an unanswered exit-node probe does not count (ADR 0007); an answered one does. Getting
 peers back after a wake is the fork's link monitor's (since `.1`), checked in the soak (ADR 0005: peers answer within 10 s).
 **Tests:** `misses_do_not_count_while_asleep_nor_just_after_waking`. **Done (build 66).**
+
+### Task 6.5: network changes
+
+Already so since first light: each refresh (5 s) reads the Mac's own networks and sets the tunnel's settings again if `local`
+changed what stays out; the fork's link monitor rebinds the tailnet's sockets. **Engine:** a change of those networks starts the
+same 15 s as a wake, and with no network at all no unanswered exit-node probe counts; at an unanswered probe they are read again
+first. **Tests:** `misses_do_not_count_without_a_network_nor_just_after_it_changes`; `this_macs_networks_leave_out_loopback`
+reads this Mac's real interfaces. Switching Wi-Fi, hotspot and Ethernet is checked on the MacBook (ADR 0005's soak).
+**Done (build 67).**
