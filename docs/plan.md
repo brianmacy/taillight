@@ -50,7 +50,7 @@ Each phase ends with a test that shows it works. Points marked **owner** need th
 | 3 | First light on the MacBook: sign in, reach a peer, on/off from menu and CLI | owner: Apple steps of ADR 0001, install, approvals, sign in; then `taillight status` shows peers and `ping` of a peer's tailnet address works | **owner** |
 | 4 | Exit nodes and the bypass list in tunnel, menu and CLI; exit node `auto` and fail-over (ADR 0007) | the exit node and bypass rows of ADR 0005's soak table | |
 | 5 | Fork `dns-config`, `exit-node-dns`; MagicDNS and split DNS in the engine | resolver tests on real sockets; names resolve on the MacBook | |
-| 6 | Menu complete, start at login, connect at boot, sleep/wake, network changes; `status --json` and `whois --json` for Porthole; the traffic window | Porthole's viewer finds the mini through Taillight; restart test | |
+| 6 | Menu complete, start at login, connect at boot, sleep/wake, network changes; Porthole asks through `taillight-client` (decided 2026-12-16, in place of Go-format `status --json`/`whois --json`); the traffic window | Porthole's viewer finds the mini through Taillight; restart test | |
 | 7 | Fork `login-states`, `retry-after`: sign out, approval, key expiry | fork tests on the register state machine; sign out and in on the MacBook | |
 | 8 | Switch the MacBook, 7-day soak | ADR 0005's soak table | **owner** |
 | 9 | Fork `peerapi-taildrop`; Taildrop in app and CLI | send a file each way between the MacBook and a phone | |
@@ -460,3 +460,10 @@ or not signed) shows in the menu. **Tests:** the menu entries for on and off; th
 turns it off before stopping, or macOS would connect again at once. **Tests:** none can run here without the VPN on this Mac;
 checked on the MacBook: connect, restart, connected; disconnect, restart, disconnected.
 **Done (build 64):** as above; checking on the MacBook is the owner's.
+
+### Task 6.4: sleep and wake
+
+**Tunnel:** the provider's `sleep` and `wake` go to `Engine::{sleep, wake}`, which log them. **Engine:** while the Mac sleeps and
+for `WAKE_GRACE` (15 s) after it wakes, an unanswered exit-node probe does not count (ADR 0007); an answered one does. Getting
+peers back after a wake is the fork's link monitor's (since `.1`), checked in the soak (ADR 0005: peers answer within 10 s).
+**Tests:** `misses_do_not_count_while_asleep_nor_just_after_waking`. **Done (build 66).**

@@ -142,10 +142,17 @@ impl TunnelHandler for Handler {
         })
     }
 
-    // Sleep and wake come with plan phase 6.
-    fn sleep(&self) {}
+    fn sleep(&self) {
+        if let Some(engine) = &*self.engine.read().unwrap_or_else(PoisonError::into_inner) {
+            engine.sleep();
+        }
+    }
 
-    fn wake(&self) {}
+    fn wake(&self) {
+        if let Some(engine) = &*self.engine.read().unwrap_or_else(PoisonError::into_inner) {
+            engine.wake();
+        }
+    }
 
     fn packets_from_os(&self, packets: Vec<Vec<u8>>) {
         if let Some(engine) = &*self.engine.read().unwrap_or_else(PoisonError::into_inner) {

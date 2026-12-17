@@ -74,6 +74,8 @@ const PING_GAP: Duration = Duration::from_millis(300);
 const BUSY_RATE: u64 = 20;
 /// How long the traffic must have been below [`BUSY_RATE`] to be quiet.
 const QUIET_AFTER: Duration = Duration::from_secs(30);
+/// How long after a wake an unanswered probe does not count: the network may still be coming back.
+const WAKE_GRACE: Duration = Duration::from_secs(15);
 
 /// What the engine needs from macOS.
 pub trait Os: Send + Sync + 'static {
@@ -130,6 +132,26 @@ struct Shared {
     subnet_routes: Mutex<Vec<IpNet>>,
     /// Packets received from beyond the tailnet and its subnet routes: through the exit node.
     from_beyond: AtomicU64,
+    /// Whether the Mac sleeps, and when it last woke.
+    rest: Mutex<Rest>,
+}
+
+/// The Mac's sleep, as macOS tells the tunnel.
+#[derive(Debug, Clone, Copy, Default)]
+struct Rest {
+    asleep: bool,
+    woke_at: Option<tokio::time::Instant>,
+}
+
+impl Rest {
+    /// Whether an unanswered probe counts against the exit node at `now`: not while the Mac
+    /// sleeps, nor for [`WAKE_GRACE`] after it woke.
+    fn misses_count(&self, now: tokio::time::Instant) -> bool {
+        !self.asleep
+            && self
+                .woke_at
+                .is_none_or(|woke| now.duration_since(woke) >= WAKE_GRACE)
+    }
 }
 
 impl Shared {
@@ -210,6 +232,7 @@ impl Engine {
             busy_at: Mutex::new(tokio::time::Instant::now()),
             subnet_routes: Mutex::new(Vec::new()),
             from_beyond: AtomicU64::new(0),
+            rest: Mutex::new(Rest::default()),
             history: Mutex::default(),
         });
         runtime.spawn(bring_up(shared.clone()));
@@ -321,6 +344,22 @@ impl Engine {
                 tracing::debug!(%message, "packets from macOS were not taken");
             }
         }
+    }
+
+    /// The Mac is about to sleep.
+    pub fn sleep(&self) {
+        tracing::info!("the Mac sleeps");
+        lock(&self.shared.rest).asleep = true;
+    }
+
+    /// The Mac woke up: for a moment the exit node's silence does not count against it.
+    pub fn wake(&self) {
+        tracing::info!("the Mac woke up");
+        *lock(&self.shared.rest) = Rest {
+            asleep: false,
+            woke_at: Some(tokio::time::Instant::now()),
+        };
+        self.shared.refresh.notify_one();
     }
 
     /// Stops the device, waiting for it to clean up (at most [`STOP_TIMEOUT`]), then its tasks. Called from macOS's
@@ -548,14 +587,15 @@ async fn watch_exit_node(shared: Arc<Shared>) {
         let before = shared.from_beyond.load(Ordering::Relaxed);
         let probed = probe_round(&shared, wait).await;
         let traffic = shared.from_beyond.load(Ordering::Relaxed) > before;
-        let answered = round_answered(probed, traffic);
+        let now = tokio::time::Instant::now();
+        let answered = round_answered(probed, traffic)
+            .filter(|&answered| answered || lock(&shared.rest).misses_count(now));
         last = Some(node.clone());
         let Some(answered) = answered else {
             missed = false;
             continue;
         };
         missed = !answered;
-        let now = tokio::time::Instant::now();
         if lock(&shared.failover).probed(&node, answered, now) {
             missed = false;
             shared.refresh.notify_one();
@@ -950,6 +990,24 @@ mod tests {
         assert_eq!(round_answered(Some(false), false), Some(false));
         assert_eq!(round_answered(Some(true), false), Some(true));
         assert_eq!(round_answered(None, false), None);
+    }
+
+    #[test]
+    fn misses_do_not_count_while_asleep_nor_just_after_waking() {
+        let now = tokio::time::Instant::now();
+        assert!(Rest::default().misses_count(now));
+        let asleep = Rest {
+            asleep: true,
+            woke_at: None,
+        };
+        assert!(!asleep.misses_count(now));
+        let woke = Rest {
+            asleep: false,
+            woke_at: Some(now),
+        };
+        assert!(!woke.misses_count(now));
+        assert!(!woke.misses_count(now + WAKE_GRACE - Duration::from_millis(1)));
+        assert!(woke.misses_count(now + WAKE_GRACE));
     }
 
     #[test]

@@ -78,6 +78,8 @@ stays in use. It has no preference list and no direct fallback. Its blackhole wi
   that breaks in use within 7 s while anything is sent (build 54; build 53 took 18 s in the live test, as it waited a full
   period first, called a curl every 5 s idle, and asked the resolvers one after the other). A resolver on the bypass list is not asked; with none left the
   node is not judged.
+- Sleep (build 66): while the Mac sleeps, and for 15 s after it wakes, an unanswered round does not count against the node, so
+  the Wi-Fi coming back after a wake is not taken for a failed exit node. An answered round counts as always.
 - Not yet: the fork's own signals (handshake not completed, nothing received while sending, path lost, disco ping). The engine has
   `Failover::fail` for them; the fork does not report them yet.
 
