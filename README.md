@@ -33,7 +33,7 @@ Nothing has run on a tailnet yet: first light needs a notarized build, see [ADR 
 cargo test
 ```
 
-Build `build/Taillight.app`, with the tunnel inside:
+Build `build/<build number>/Taillight.app`, with the tunnel inside:
 
 ```bash
 package/build.sh --release

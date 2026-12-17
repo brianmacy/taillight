@@ -261,7 +261,7 @@ text travels in `providerConfiguration["settings"]`. **Test:** `tests/provider.r
 
 ### Task 2.4: `tunnel` and `app` binaries, bundle and signing
 
-`package/build.sh [--release]` builds both, assembles `build/Taillight.app` with the extension inside, writes the version, signs
+`package/build.sh [--release]` builds both, assembles `build/<build number>/Taillight.app` with the extension inside, writes the version, signs
 inside out (ad-hoc without `package/signing.yaml`), and runs `codesign --verify --deep --strict` and `plutil -lint`.
 **Test:** the script exits 0 on this Mac; `codesign -d --entitlements -` shows the entitlements of ADR 0001 on both.
 `app` and `vpn.rs`/`system_extension.rs` move to phase 3: until then the tunnel's handler refuses to start ("no engine yet") and

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build Taillight.app, with its tunnel inside, in build/. Usage: build.sh [--release]
+# Build Taillight.app, with its tunnel inside, in build/<build number>/. Usage: build.sh [--release]
 # Signs with what package/signing.yaml names (see signing.example.yaml), or ad hoc without it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -10,9 +10,13 @@ if [[ ${1:-} == --release ]]; then
     FLAGS=(--release)
 fi
 TUNNEL_ID=com.brianmacy.taillight.tunnel
-APP=build/Taillight.app
+# macOS replaces an active system extension only with one of another CFBundleVersion, so each commit gets its own.
+BUILD=$(git rev-list --count HEAD)
+# Each build has its own folder, so a new one never replaces the one being installed.
+OUT=build/$BUILD
+APP=$OUT/Taillight.app
 EXT=$APP/Contents/Library/SystemExtensions/$TUNNEL_ID.systemextension
-ENTITLEMENTS=build/entitlements
+ENTITLEMENTS=$OUT/entitlements
 export MACOSX_DEPLOYMENT_TARGET=26.0
 
 setting() { sed -nE "s/^$1: *\"?([^\"]*)\"? *$/\1/p" package/signing.yaml; }
@@ -33,8 +37,6 @@ else
     TIMESTAMP=--timestamp=none
 fi
 VERSION=$(sed -nE '/^\[workspace.package\]/,/^\[/s/^version = "(.*)"/\1/p' Cargo.toml)
-# macOS replaces an active system extension only with one of another CFBundleVersion, so each commit gets its own.
-BUILD=$(git rev-list --count HEAD)
 
 cargo build ${FLAGS[@]+"${FLAGS[@]}"} --locked -p taillight-app -p taillight-tunnel
 rm -rf "$APP" "$ENTITLEMENTS"
@@ -58,7 +60,7 @@ codesign --verify --deep --strict "$APP"
 
 # macOS activates a Developer ID system extension only if Apple has notarized it.
 if [[ -n $NOTARY_PROFILE ]]; then
-    ZIP=build/Taillight.zip
+    ZIP=$OUT/Taillight.zip
     rm -f "$ZIP"
     ditto -c -k --keepParent "$APP" "$ZIP"
     xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait

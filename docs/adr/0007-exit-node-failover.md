@@ -141,7 +141,11 @@ a-2's container, which keeps the node and its state:
 | **Fail-back** to a-2 | 06:18:15 | **83 s** after the restore: within the 30 s hold and the 60 s ping window; HTTP 200 throughout |
 
 Fail-over took longer than the 5 s of build 59, where a's whole node went away: here a-2 stayed in the netmap and only stopped
-answering, so it took two missed probe rounds. Still to do: cutting this Mac off from control and DERP.
+answering, so it took two missed probe rounds.
+
+Build 64 (fork `.17`), 2026-12-17, the same nodes and outage: **fail-over in 9 s** (a-2 cut 11:56:51 ET, through b with HTTP 200
+at 11:57:00) and **fail-back 60 s after the restore** (back on a-2 at 11:58:35). Pings to peers, SSH to the mini and HTTP to a
+subnet device worked alongside. Still to do: cutting this Mac off from control and DERP.
 
 ## Tests
 
