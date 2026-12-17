@@ -150,7 +150,17 @@ answering, so it took two missed probe rounds.
 
 Build 64 (fork `.17`), 2026-12-17, the same nodes and outage: **fail-over in 9 s** (a-2 cut 11:56:51 ET, through b with HTTP 200
 at 11:57:00) and **fail-back 60 s after the restore** (back on a-2 at 11:58:35). Pings to peers, SSH to the mini and HTTP to a
-subnet device worked alongside. Still to do: cutting this Mac off from control and DERP.
+subnet device worked alongside.
+
+Build 68 (fork `.18`), 2026-12-17 18:25–18:29 ET, with a pf anchor dropping this Mac's traffic to and from control (Tailscale's
+192.200.0.0/24 and 2606:b740:49::/64) and to every DERP node in the default map, no exit node set: in 18 rounds, about 8 s
+apart, the mini, the NAS, the JetKVM and the iPhone answered pings (mostly 4–14 ms; the sleeping iPhone sometimes about 1.1 s),
+all four paths stayed direct, a new SSH connection to the mini and an HTTP request worked each round, and the state stayed
+Connected. After the unload, control answered, the state was Running and the mini direct. Not yet shown: that connections
+already open were cut too. A new connection to control was refused, but the log has no "control went silent", which the fork
+logs at error after 120 s without a word from control, and the home region changed at 18:28:38 with fresh latencies. pf keeps
+passing a flow it already has state for, so the next run kills those states after loading (`pfctl -k`) and is checked by that
+log line. Exit-node behaviour without control or DERP is also still to do.
 
 ## Tests
 

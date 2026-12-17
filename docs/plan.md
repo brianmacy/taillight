@@ -476,3 +476,7 @@ same 15 s as a wake, and with no network at all no unanswered exit-node probe co
 first. **Tests:** `misses_do_not_count_without_a_network_nor_just_after_it_changes`; `this_macs_networks_leave_out_loopback`
 reads this Mac's real interfaces. Switching Wi-Fi, hotspot and Ethernet is checked on the MacBook (ADR 0005's soak).
 **Done (build 67).**
+
+**Without control and DERP** (ADR 0007, build 68, 2026-12-17): with new connections to both blocked for 4 minutes, peers,
+SSH and direct paths kept working and Taillight stayed connected. To do: the same with connections already open cut too
+(the pf states killed), and with an exit node set.
