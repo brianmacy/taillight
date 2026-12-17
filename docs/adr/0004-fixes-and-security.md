@@ -20,7 +20,7 @@ changes compared with Tailscale's app 1.106.
 | A fixed UDP port, path-change log | 41641 | its own port, so a router rule can match it; every path change logged | `.9` |
 | **The node's actors waiting for each other** (the mini's hang of 2026-12-15) | n/a | fixed: every bus message says whether it merges, drops or waits (`BusMessage`), packet queues are bounded, and reconnects to control no longer lock up. Packets from macOS wait for space, as Go's TUN reader does | `.10` |
 
-Taillight needs **`.14` or later**; build 51 is on `.15` (aba0e0e), taken from the fork's local `main` before it is pushed. Until a tag has our own change sets, it builds from `app-next` (ADR 0002), which is `main` of
+Taillight needs **`.16` or later** (replies from beyond the tailnet); build 61 is on `.16` (4be33f3), taken from the fork's local `main` before it is pushed. Until a tag has our own change sets, it builds from `app-next` (ADR 0002), which is `main` of
 the day plus them.
 
 ## Still open in the fork, from the owner's review of 2026-12-14
