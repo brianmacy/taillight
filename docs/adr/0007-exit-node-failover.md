@@ -129,6 +129,20 @@ Build 59, the same two nodes, `exit-node exit-test-a exit-test-b`, curl every 2â
 was dead, though the netmap still said online): Taillight tried a again at +30 s and +100 s and found it dead within 5 s each
 time, with a curl 000 during one of them. Build 60 fails back only to a node that has answered a ping since it failed.
 
+Build 61 (fork `.16`), 2026-12-17, `exit-node exit-test-a-2 exit-test-b`, the outage made with `iptables -I OUTPUT -j DROP` in
+a-2's container, which keeps the node and its state:
+
+| Step | Time (ET) | |
+|---|---|---|
+| Through a-2 | 06:15:53 | HTTP 200 |
+| a-2 cut | 06:16:05 | requests fail from about 06:16:10 |
+| **Fail-over** to b | 06:16:17 | **12 s** from the cut, about 7 s of failed requests |
+| a-2 restored | 06:16:52 | |
+| **Fail-back** to a-2 | 06:18:15 | **83 s** after the restore: within the 30 s hold and the 60 s ping window; HTTP 200 throughout |
+
+Fail-over took longer than the 5 s of build 59, where a's whole node went away: here a-2 stayed in the netmap and only stopped
+answering, so it took two missed probe rounds. Still to do: cutting this Mac off from control and DERP.
+
 ## Tests
 
 - Unit (engine, pure): the choice for a list and a table of health states; hysteresis; fail-back timing; `block` and `direct`.
