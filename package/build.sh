@@ -63,7 +63,13 @@ if [[ -n $NOTARY_PROFILE ]]; then
     ZIP=$OUT/Taillight.zip
     rm -f "$ZIP"
     ditto -c -k --keepParent "$APP" "$ZIP"
-    xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+    if ! xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait; then
+        echo "Notarizing failed. \"No Keychain password item found\" usually means this shell can't read the login" >&2
+        echo "keychain (a sandbox, or ssh), not that the profile is gone: check with" >&2
+        echo "  xcrun notarytool history --keychain-profile $NOTARY_PROFILE" >&2
+        echo "from the same shell, then from Terminal, before storing it again." >&2
+        exit 1
+    fi
     rm -f "$ZIP"
     xcrun stapler staple "$APP"
     spctl -a -vvv -t exec "$APP"
