@@ -42,7 +42,9 @@ package/build.sh --release
 It signs ad hoc unless `package/signing.yaml` names a Developer ID identity, the team and the two provisioning profiles (copy
 [`signing.example.yaml`](package/signing.example.yaml); the file is not committed). An ad-hoc bundle verifies but macOS will not
 run its extension. A Developer ID build is notarized and stapled when `signing.yaml` names a `notary_profile` (a
-`notarytool` keychain profile); without it macOS will not install the extension either.
+`notarytool` keychain profile); without it macOS will not install the extension either. A notarized build also gets
+`build/<build number>/Taillight-<version>-<build>.dmg`, the app and a link to Applications, itself signed, notarized and
+stapled: drag Taillight to Applications, open it, and choose *Install* in its menu.
 
 ## Using it
 

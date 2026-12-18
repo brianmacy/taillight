@@ -73,6 +73,21 @@ if [[ -n $NOTARY_PROFILE ]]; then
     rm -f "$ZIP"
     xcrun stapler staple "$APP"
     spctl -a -vvv -t exec "$APP"
+
+    # The disk image people download: the app and a link to Applications, signed, notarized and stapled too.
+    DMG=$OUT/Taillight-$VERSION-$BUILD.dmg
+    STAGE=$OUT/dmg
+    rm -rf "$STAGE" "$DMG"
+    mkdir -p "$STAGE"
+    ditto "$APP" "$STAGE/Taillight.app"
+    ln -s /Applications "$STAGE/Applications"
+    hdiutil create -quiet -volname "Taillight $VERSION" -srcfolder "$STAGE" -fs HFS+ -format UDZO "$DMG"
+    rm -rf "$STAGE"
+    codesign --force "$TIMESTAMP" --sign "$IDENTITY" "$DMG"
+    xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun stapler staple "$DMG"
+    spctl -a -vvv -t open --context context:primary-signature "$DMG"
+    echo "Disk image: $DMG"
 elif [[ $IDENTITY != - ]]; then
     echo "Not notarized (no notary_profile in package/signing.yaml): macOS will not install its extension" >&2
 fi
