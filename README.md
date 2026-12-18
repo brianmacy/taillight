@@ -46,7 +46,7 @@ run its extension. A Developer ID build is notarized and stapled when `signing.y
 
 ## Using it
 
-With no arguments `Taillight` is the menu bar app; its *Start at Login* has macOS open it when you log in. The menu says when this Mac's key expires within two weeks; *Sign In…* signs in again with a new key once it has, and *Sign Out* signs out. With a command it is the command line, for example
+With no arguments `Taillight` is the menu bar app; its *Start at Login* has macOS open it when you log in. The menu shows the state, the account, this Mac's name and address and the exit node; *My Devices* and *Network Devices* list the other devices, online or not, and a click copies a device's address. While no exit node is healthy and Taillight blocks the internet, the icon says *Blocked*, Notification Center says so once, and *Turn Exit Node Off* comes first in the menu. The menu says when this Mac's key expires within two weeks; *Sign In…* signs in again with a new key once it has, and *Sign Out* signs out. With a command it is the command line, for example
 `/Applications/Taillight.app/Contents/MacOS/Taillight status`:
 
 ```text

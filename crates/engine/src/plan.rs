@@ -32,6 +32,8 @@ pub struct Plan {
     pub tunnel: TunnelSettings,
     /// The exit node as status shows it: its name, or the setting with "(not found)".
     pub exit_node_label: Option<String>,
+    /// An exit node is wanted, none is healthy, and the internet is blocked until one is.
+    pub blocking: bool,
 }
 
 /// The peer that `wanted` names, by short name, MagicDNS name or tailnet address, if it offers itself as an exit node.
@@ -76,6 +78,7 @@ pub fn plan(
         accept_subnet_routes: settings.accept_routes,
         tunnel,
         exit_node_label: choice.label.clone(),
+        blocking: choice.node.is_none() && choice.default_routes,
     }
 }
 
@@ -218,6 +221,7 @@ pub(crate) mod tests {
         );
         assert_eq!(plan.exit_node_id.as_deref(), Some("id-mini"));
         assert_eq!(plan.exit_node_label.as_deref(), Some("mini (first choice)"));
+        assert!(!plan.blocking);
         assert!(has_default(&plan.tunnel.routes));
         // Apple's network goes direct, per the defaults.
         assert!(
@@ -265,6 +269,7 @@ pub(crate) mod tests {
             plan.exit_node_label.as_deref(),
             Some("none healthy, blocking: gone not found")
         );
+        assert!(plan.blocking);
         assert!(has_default(&plan.tunnel.routes));
     }
 
@@ -278,6 +283,7 @@ pub(crate) mod tests {
             &TailnetDns::default(),
         );
         assert_eq!((plan.exit_node_id, plan.exit_node_label), (None, None));
+        assert!(!plan.blocking);
         assert!(
             !plan
                 .tunnel

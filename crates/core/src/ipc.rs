@@ -136,6 +136,10 @@ pub struct Status {
     /// not known. Past means expired: sign in again.
     #[serde(default)]
     pub key_expiry: Option<u64>,
+    /// No exit node is healthy and `when_no_exit_node` is `block`: nothing reaches the internet
+    /// until one is, or the exit node is turned off.
+    #[serde(default)]
+    pub blocking: bool,
 }
 
 /// An exit node as `auto` sees it (ADR 0007).
@@ -365,6 +369,7 @@ mod tests {
                 magic_dns_suffix: "example.ts.net".into(),
                 problem: String::new(),
                 key_expiry: None,
+                blocking: true,
             })),
         ] {
             assert_eq!(decode::<Response>(&encode(&response)).unwrap(), response);

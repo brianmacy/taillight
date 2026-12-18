@@ -9,7 +9,8 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSControlStateValueOn, NSImage, NSMenu,
-    NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSStatusBar, NSStatusItem,
+    NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, ns_string};
 
@@ -27,6 +28,8 @@ pub struct MenuState {
     pub entries: Vec<MenuEntry>,
     /// Whether the icon shows the tunnel as up.
     pub connected: bool,
+    /// A word beside the icon, for a state that needs the user, such as `Blocked`; empty for none.
+    pub badge: String,
 }
 
 /// An entry of the menu.
@@ -71,6 +74,8 @@ pub enum MenuAction {
     ExitNode(Vec<String>),
     /// Open the traffic window.
     Traffic,
+    /// Put this text on the clipboard, such as a device's address.
+    Copy(String),
     /// Have macOS open Taillight at login, or not.
     StartAtLogin(bool),
 }
@@ -113,6 +118,10 @@ define_class!(
             let handler = self.ivars().handler.clone();
             if action == MenuAction::Traffic {
                 traffic_window::open(self.mtm(), handler);
+                return;
+            }
+            if let MenuAction::Copy(text) = &action {
+                copy(text);
                 return;
             }
             thread::spawn(move || handler.act(action));
@@ -184,6 +193,11 @@ fn show(main: MainThreadMarker, state: &MenuState) {
                 image.setTemplate(true);
             }
             button.setImage(image.as_deref());
+            if state.badge.is_empty() {
+                button.setTitle(ns_string!(""));
+            } else {
+                button.setTitle(&NSString::from_str(&format!(" {}", state.badge)));
+            }
         }
         let menu = NSMenu::new(main);
         menu.setAutoenablesItems(false);
@@ -212,6 +226,15 @@ fn show(main: MainThreadMarker, state: &MenuState) {
         menu.addItem(&quit);
         ui.item.setMenu(Some(&menu));
     });
+}
+
+/// Puts `text` on the general pasteboard, as Copy does.
+fn copy(text: &str) {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    // SAFETY: NSPasteboardTypeString is an immutable constant of AppKit.
+    let kind = unsafe { NSPasteboardTypeString };
+    pasteboard.setString_forType(&NSString::from_str(text), kind);
 }
 
 /// Adds `entries` to `menu`, collecting their actions in `actions`.

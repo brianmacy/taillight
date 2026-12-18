@@ -17,6 +17,7 @@ objc2-foundation.workspace = true
 objc2-network-extension.workspace = true
 objc2-service-management.workspace = true
 objc2-system-extensions.workspace = true
+objc2-user-notifications.workspace = true
 taillight-core.workspace = true
 thiserror.workspace = true
 

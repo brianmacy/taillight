@@ -1005,6 +1005,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         exit_nodes: settings.exit_nodes.clone(),
         magic_dns_suffix: magic_dns_suffix.unwrap_or_default(),
         key_expiry,
+        blocking: plan.blocking,
         ..plan::status(
             State::Running,
             Some(me.device),

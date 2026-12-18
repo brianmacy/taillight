@@ -5,6 +5,7 @@ pub mod interfaces;
 pub mod login_item;
 pub mod menu_bar;
 mod network_settings;
+pub mod notification;
 pub mod off_main;
 pub mod os_log;
 pub mod system_extension;

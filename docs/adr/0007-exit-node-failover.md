@@ -56,6 +56,18 @@ the netmap stale while the data path works. It only keeps an offline node from b
 
 - `block` (the default): the default routes stay in the tunnel and the engine drops what would leave through an exit node, as Go's
   `UnresolvedExitNodeID` does. Tailnet traffic and the bypass list still work. The menu shows "Exit node: none healthy, blocking".
+
+  **Making the block obvious (2026-12-18).** On 2026-12-18 the MacBook lost all internet this way twice: the test exit nodes
+  couldn't forward. The block is the tunnel's, so it stays when the menu app quits, and the menu gave no clear way out. Since
+  build 76:
+  - `Status::blocking` says so;
+  - the icon has *Blocked* beside it;
+  - the menu's second line says why, and *Turn Exit Node Off* comes first;
+  - Notification Center says so once when blocking starts;
+  - `taillight status` says so and names `taillight exit-node off`.
+
+  Quitting the app still leaves the block in place: it is the point of `block`. `taillight exit-node off` from a terminal is
+  the way out without the app.
 - `direct`: the tunnel's settings are set without the default routes until a node is healthy again, so traffic leaves the
   normal way. The menu says so.
 - Either way, it recovers by itself as soon as a candidate passes its checks.
