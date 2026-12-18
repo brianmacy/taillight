@@ -217,6 +217,16 @@ impl Engine {
         settings_yaml: Option<&str>,
         state_dir: &Path,
     ) -> Result<Engine, String> {
+        Self::start_with(os, settings_yaml, state_dir, |_| {})
+    }
+
+    /// [`Engine::start`], with a last change to the device's config: for tests, another control server.
+    fn start_with(
+        os: Arc<dyn Os>,
+        settings_yaml: Option<&str>,
+        state_dir: &Path,
+        adjust: impl FnOnce(&mut Config),
+    ) -> Result<Engine, String> {
         let settings = match settings_yaml {
             Some(text) => {
                 Settings::from_yaml(text)
@@ -242,6 +252,7 @@ impl Engine {
                 config.client_name = Some(CLIENT_NAME.into());
                 config.requested_hostname = host_name;
                 config.old_node_key = old_node_key;
+                adjust(&mut config);
                 Device::new(&config, None).await
             })
             .map_err(|e| format!("the engine did not start: {e}"))?;
@@ -1122,6 +1133,11 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         .dns_name
         .split_once('.')
         .map(|(_, suffix)| suffix.to_owned());
+    // One lock of the PeerAPI, released before the status is locked: a std mutex is not reentrant, and
+    // a second lock in the same statement waits forever (build 88).
+    let peerapi = lock(&shared.peerapi).clone();
+    let peerapi_port = peerapi.as_ref().map(|api| api.port());
+    let inbox = peerapi.map(|api| api.inbox()).unwrap_or_default();
     *lock(&shared.status) = Status {
         users,
         exit_node_id: plan.exit_node_id.clone(),
@@ -1131,11 +1147,8 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         key_expiry,
         blocking: plan.blocking,
         taildrop,
-        peerapi_port: lock(&shared.peerapi).as_ref().map(|api| api.port()),
-        inbox: lock(&shared.peerapi)
-            .as_ref()
-            .map(|api| api.inbox())
-            .unwrap_or_default(),
+        peerapi_port,
+        inbox,
         ..plan::status(
             State::Running,
             Some(me.device),
@@ -1241,6 +1254,9 @@ fn peer(node: &NodeInfo) -> Peer {
         subnet_routes,
     }
 }
+
+#[cfg(test)]
+mod full_path_test;
 
 #[cfg(test)]
 mod tests {

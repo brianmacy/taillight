@@ -1,0 +1,245 @@
+//! The whole engine, as the tunnel runs it, against a control server and a peer on this machine: it
+//! reaches Running, packets go both ways between macOS and the peer, and they still do, and the state
+//! stays Running, once Taildrop takes files on the tunnel's own TCP/IP stack. Build 88 failed all of
+//! this: with Taildrop on, the status was never made again, and the receive loop waited on a lock.
+
+use std::{
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{Mutex, mpsc},
+    time::{Duration, Instant},
+};
+
+use serde_json::{Value, json};
+use taillight_core::{
+    ipc::{Request, Response, State},
+    udp,
+};
+use tailscale::testing::{Relay, TestControl, TestNode, free_port};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use ts_keys::NodeState;
+
+use super::*;
+
+/// The engine's tailnet address, as the test control server gives it.
+const MAC: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
+const MAC_V6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1);
+/// The ports of the packets between macOS and the peer.
+const MAC_PORT: u16 = 5353;
+const PEER_PORT: u16 = 4242;
+/// The longest any step may take.
+const PATIENCE: Duration = Duration::from_secs(40);
+
+/// macOS, as far as the engine sees it: packets written to the Mac arrive on a channel.
+struct Mac(Mutex<mpsc::Sender<Vec<u8>>>);
+
+impl Os for Mac {
+    fn set_settings(&self, _: &TunnelSettings) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), String> {
+        let to_mac = self.0.lock().unwrap();
+        for packet in packets {
+            to_mac.send(packet.clone()).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn local_networks(&self) -> Result<Vec<IpNet>, String> {
+        Ok(Vec::new())
+    }
+
+    fn host_name(&self) -> Option<String> {
+        Some("test-mac".into())
+    }
+}
+
+/// Waits until `done` is true of the engine's status.
+fn wait_for_status(engine: &Engine, what: &str, done: impl Fn(&Status) -> bool) -> Status {
+    let start = Instant::now();
+    loop {
+        let status = engine.status();
+        if done(&status) {
+            return status;
+        }
+        assert!(
+            start.elapsed() < PATIENCE,
+            "{what}: still {:?} after {PATIENCE:?} ({})",
+            status.state,
+            status.problem
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Packets go from the peer to macOS and from macOS to the peer. The peer resends until one arrives,
+/// since the first packets may go before the peers have found each other.
+fn packets_flow_both_ways(
+    engine: &Engine,
+    peer_runtime: &tokio::runtime::Runtime,
+    peer: &TestNode,
+    from_tailnet: &mpsc::Receiver<Vec<u8>>,
+    word: &[u8],
+) {
+    let socket = peer_runtime.block_on(peer.bind(PEER_PORT));
+    let peer_at = SocketAddr::new(peer.address().into(), PEER_PORT);
+    let mac_at = SocketAddr::new(MAC.into(), MAC_PORT);
+
+    // Tailnet to macOS.
+    let start = Instant::now();
+    let arrived = loop {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "no packet from the peer reached macOS"
+        );
+        peer_runtime.block_on(socket.send_to(mac_at, word)).unwrap();
+        let Ok(packet) = from_tailnet.recv_timeout(Duration::from_secs(1)) else {
+            continue;
+        };
+        if let Some(datagram) = udp::parse(&packet)
+            && datagram.payload == word
+        {
+            break (datagram.src, datagram.dst);
+        }
+    };
+    assert_eq!(arrived, (peer_at, mac_at));
+
+    // macOS to the tailnet.
+    let reply = udp::build(mac_at, peer_at, b"reply").unwrap();
+    engine.packets_from_os(vec![reply]);
+    let (from, payload) = peer_runtime
+        .block_on(async { tokio::time::timeout(PATIENCE, socket.recv_from_bytes()).await })
+        .expect("macOS's packet reached the peer")
+        .unwrap();
+    assert_eq!((from, payload.as_ref()), (mac_at, &b"reply"[..]));
+}
+
+/// The node control describes this Mac as.
+fn describe_mac(keys: &NodeState, disco_key: Value, udp_port: u16) -> Value {
+    let addresses = [format!("{MAC}/32"), format!("{MAC_V6}/128")];
+    json!({
+        "ID": 1,
+        "StableID": "n1",
+        "Name": "test-mac.example.ts.net.",
+        "User": 1,
+        "Cap": 152,
+        "Key": keys.node_keys.public,
+        "DiscoKey": disco_key,
+        "Addresses": addresses,
+        "AllowedIPs": addresses,
+        "HomeDERP": 1,
+        "Endpoints": [format!("127.0.0.1:{udp_port}")],
+    })
+}
+
+/// The whole test may take this long; past it, something waits forever, as build 88's status did.
+const WATCHDOG: Duration = Duration::from_secs(180);
+
+#[test]
+fn packets_flow_and_the_state_stays_running_with_taildrop_on() {
+    let (done, finished) = mpsc::channel();
+    let test = std::thread::spawn(move || {
+        full_path_with_taildrop();
+        done.send(()).ok();
+    });
+    match finished.recv_timeout(WATCHDOG) {
+        Ok(()) => test.join().unwrap(),
+        // The test panicked: pass its panic on.
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            std::panic::resume_unwind(test.join().unwrap_err())
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            panic!("the engine hung: no answer in {WATCHDOG:?}")
+        }
+    }
+}
+
+fn full_path_with_taildrop() {
+    let peer_runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let relay = Relay::default();
+    let (control, peer, mac_port) = peer_runtime.block_on(async {
+        let control = TestControl::start().await;
+        let peer = TestNode::start(2, NodeState::generate(), free_port().await, &relay).await;
+        (control, peer, free_port().await)
+    });
+
+    // The engine's keys, written where it keeps them, so that control can name its node key.
+    let state_dir = tempfile::tempdir().unwrap();
+    let keys = NodeState::generate();
+    peer_runtime
+        .block_on(tailscale::config::save_key_file(
+            state_dir.path().join(KEY_FILE),
+            &(&keys).into(),
+        ))
+        .unwrap();
+    let (to_mac, from_tailnet) = mpsc::channel();
+    let url = control.url.clone();
+    let engine = Engine::start_with(
+        Arc::new(Mac(Mutex::new(to_mac))),
+        None,
+        state_dir.path(),
+        |config| {
+            config.control_server_url = url;
+            config.udp_port = mac_port;
+        },
+    )
+    .unwrap();
+
+    // Control sends each node its netmap once the engine has asked for one.
+    peer_runtime.block_on(control.wait_for(|requests| requests.streams == 1));
+    let mac = describe_mac(&keys, control.disco_key(), mac_port);
+    let every_port = json!({"First": 0, "Last": u16::MAX});
+    control.send(&json!({
+        "Node": mac,
+        "Peers": [peer.describe()],
+        "PacketFilter": [{"SrcIPs": ["*"], "DstPorts": [{"IP": "*", "Ports": every_port}]}],
+        "UserProfiles": [{"ID": 1, "LoginName": "someone@example.com", "DisplayName": "Someone"}],
+    }));
+    peer.knows_described(mac, 0..=u16::MAX);
+
+    let running = wait_for_status(&engine, "running", |s| {
+        s.state == State::Running && !s.peers.is_empty()
+    });
+    assert_eq!(running.peerapi_port, None);
+    packets_flow_both_ways(&engine, &peer_runtime, &peer, &from_tailnet, b"before");
+
+    // Taildrop on: the PeerAPI is advertised, and the status is still made, with the state Running.
+    assert_eq!(engine.answer(Request::Taildrop { on: true }), Response::Ok);
+    let with_taildrop = wait_for_status(&engine, "the PeerAPI in the status", |s| {
+        s.peerapi_port.is_some()
+    });
+    assert_eq!(with_taildrop.state, State::Running);
+    let peerapi_port = with_taildrop.peerapi_port.unwrap();
+    packets_flow_both_ways(&engine, &peer_runtime, &peer, &from_tailnet, b"after");
+
+    // A file sent from the peer arrives through the tunnel's own TCP/IP stack and is in the inbox.
+    let answer = peer_runtime.block_on(async {
+        let to = SocketAddr::new(MAC.into(), peerapi_port);
+        let mut stream = tokio::time::timeout(PATIENCE, peer.tcp_connect(PEER_PORT + 1, to))
+            .await
+            .expect("the PeerAPI answered the connection");
+        let body = b"hello from the peer";
+        let head = format!(
+            "PUT /v0/put/hello.txt HTTP/1.1\r\nHost: peer\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(body).await.unwrap();
+        let mut answer = vec![0; 1024];
+        let n = tokio::time::timeout(PATIENCE, stream.read(&mut answer))
+            .await
+            .expect("the PeerAPI answered the file")
+            .unwrap();
+        String::from_utf8_lossy(&answer[..n]).into_owned()
+    });
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let with_file = wait_for_status(&engine, "the file in the inbox", |s| !s.inbox.is_empty());
+    assert_eq!(with_file.state, State::Running);
+    assert_eq!(with_file.inbox[0].name, "hello.txt");
+    assert_eq!(with_file.inbox[0].bytes, 19);
+
+    engine.stop();
+}

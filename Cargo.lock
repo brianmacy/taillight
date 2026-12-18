@@ -2496,6 +2496,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "ipnet",
+ "serde_json",
  "simple-dns",
  "taillight-core",
  "taillight-taildrop",
@@ -2556,7 +2557,7 @@ dependencies = [
 
 [[package]]
 name = "tailscale"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "cfg-if",
  "rand",
@@ -2756,7 +2757,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "ts_array256"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "heapless",
  "smallvec",
@@ -2766,7 +2767,7 @@ dependencies = [
 
 [[package]]
 name = "ts_bart"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "cfg-if",
  "heapless",
@@ -2778,7 +2779,7 @@ dependencies = [
 
 [[package]]
 name = "ts_bart_packetfilter"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "hashbrown 0.17.2",
  "smallvec",
@@ -2791,7 +2792,7 @@ dependencies = [
 
 [[package]]
 name = "ts_bitset"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "cfg-if",
  "static_assertions",
@@ -2799,14 +2800,14 @@ dependencies = [
 
 [[package]]
 name = "ts_capabilityversion"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "ts_control"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2841,7 +2842,7 @@ dependencies = [
 
 [[package]]
 name = "ts_control_noise"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "base64",
  "bytes",
@@ -2862,7 +2863,7 @@ dependencies = [
 
 [[package]]
 name = "ts_control_serde"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "base64",
  "ipnet",
@@ -2880,7 +2881,7 @@ dependencies = [
 
 [[package]]
 name = "ts_dataplane"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "bitrs",
  "bytes",
@@ -2898,7 +2899,7 @@ dependencies = [
 
 [[package]]
 name = "ts_derp"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "bytes",
  "crypto_box",
@@ -2923,7 +2924,7 @@ dependencies = [
 
 [[package]]
 name = "ts_disco_protocol"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "aead 0.6.1",
  "crypto_box",
@@ -2937,7 +2938,7 @@ dependencies = [
 
 [[package]]
 name = "ts_dynbitset"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "smallvec",
  "ts_bitset",
@@ -2945,7 +2946,7 @@ dependencies = [
 
 [[package]]
 name = "ts_http_util"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "bytes",
  "futures",
@@ -2964,7 +2965,7 @@ dependencies = [
 
 [[package]]
 name = "ts_keys"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "crypto_box",
  "serde",
@@ -2976,7 +2977,7 @@ dependencies = [
 
 [[package]]
 name = "ts_kv_store"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "smallvec",
  "thiserror",
@@ -2984,7 +2985,7 @@ dependencies = [
 
 [[package]]
 name = "ts_kv_store_kameo"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "futures",
  "kameo",
@@ -2995,7 +2996,7 @@ dependencies = [
 
 [[package]]
 name = "ts_kv_store_tokio"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "thiserror",
  "tokio",
@@ -3005,7 +3006,7 @@ dependencies = [
 
 [[package]]
 name = "ts_netcheck"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "bytes",
  "futures-util",
@@ -3021,7 +3022,7 @@ dependencies = [
 
 [[package]]
 name = "ts_netmon"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -3047,7 +3048,7 @@ dependencies = [
 
 [[package]]
 name = "ts_netstack_smoltcp"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "bytes",
  "flume",
@@ -3061,7 +3062,7 @@ dependencies = [
 
 [[package]]
 name = "ts_nodecapability"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "cfg-if",
  "serde",
@@ -3070,7 +3071,7 @@ dependencies = [
 
 [[package]]
 name = "ts_noise"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "aead 0.6.1",
  "blake2",
@@ -3086,7 +3087,7 @@ dependencies = [
 
 [[package]]
 name = "ts_packet"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "aead 0.6.1",
  "bytes",
@@ -3098,7 +3099,7 @@ dependencies = [
 
 [[package]]
 name = "ts_packetfilter"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "hashbrown 0.17.2",
  "ipnet",
@@ -3108,7 +3109,7 @@ dependencies = [
 
 [[package]]
 name = "ts_packetfilter_serde"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "ipnet",
  "nom",
@@ -3120,7 +3121,7 @@ dependencies = [
 
 [[package]]
 name = "ts_packetfilter_state"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "ts_packetfilter",
  "ts_packetfilter_serde",
@@ -3128,7 +3129,7 @@ dependencies = [
 
 [[package]]
 name = "ts_peercapability"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "serde",
  "url",
@@ -3136,7 +3137,7 @@ dependencies = [
 
 [[package]]
 name = "ts_portmapper"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "httparse",
  "rand",
@@ -3150,11 +3151,15 @@ dependencies = [
 
 [[package]]
 name = "ts_runtime"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
+ "base64",
  "bytes",
  "futures",
  "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "itertools",
  "jiff 1.1.1",
@@ -3162,6 +3167,7 @@ dependencies = [
  "kameo_actors",
  "libc",
  "rand",
+ "serde_json",
  "smallvec",
  "smol_str",
  "socket2",
@@ -3172,7 +3178,9 @@ dependencies = [
  "tracing",
  "ts_bart",
  "ts_bart_packetfilter",
+ "ts_capabilityversion",
  "ts_control",
+ "ts_control_noise",
  "ts_dataplane",
  "ts_derp",
  "ts_disco_protocol",
@@ -3182,6 +3190,7 @@ dependencies = [
  "ts_netcheck",
  "ts_netmon",
  "ts_netstack_smoltcp",
+ "ts_noise",
  "ts_packet",
  "ts_packetfilter",
  "ts_packetfilter_state",
@@ -3196,11 +3205,11 @@ dependencies = [
 
 [[package]]
 name = "ts_time"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 
 [[package]]
 name = "ts_tls_util"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "tokio",
  "tokio-rustls",
@@ -3211,7 +3220,7 @@ dependencies = [
 
 [[package]]
 name = "ts_transport"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "dyn-eq",
  "dyn-hash",
@@ -3224,7 +3233,7 @@ dependencies = [
 
 [[package]]
 name = "ts_tunnel"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "aead 0.6.1",
  "blake2",
@@ -3241,7 +3250,7 @@ dependencies = [
 
 [[package]]
 name = "ts_util"
-version = "0.8.0+brianmacy.18"
+version = "0.8.0+brianmacy.19"
 dependencies = [
  "futures-core",
  "heapless",
