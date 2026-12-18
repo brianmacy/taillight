@@ -22,7 +22,7 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use taillight_core::taildrop;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
 
@@ -61,13 +61,37 @@ pub async fn serve(
     senders: Arc<Senders>,
     received: Arc<OnReceived>,
 ) -> std::io::Result<()> {
+    let listener = Arc::new(listener);
+    let accept = move || {
+        let listener = listener.clone();
+        async move { listener.accept().await.map_err(|e| e.to_string()) }
+    };
+    serve_from(accept, folder, senders, received)
+        .await
+        .map_err(std::io::Error::other)
+}
+
+/// Takes files into `folder` on the connections that `accept` gives, with each peer's address,
+/// until it fails or the task is dropped: from a listener of a userspace network stack, so that no
+/// socket of the OS listens.
+pub async fn serve_from<S, F, A>(
+    mut accept: F,
+    folder: PathBuf,
+    senders: Arc<Senders>,
+    received: Arc<OnReceived>,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: FnMut() -> A,
+    A: Future<Output = Result<(S, SocketAddr), String>>,
+{
     let server = Arc::new(Server {
         folder,
         senders,
         received,
     });
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = accept().await?;
         let server = server.clone();
         tokio::spawn(async move {
             let service = service_fn(move |request| {

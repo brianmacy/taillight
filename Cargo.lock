@@ -2457,10 +2457,12 @@ dependencies = [
 name = "taillight-app"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "serde_json",
  "taillight-core",
  "taillight-mac-sys",
  "taillight-taildrop",
+ "tempfile",
  "tokio",
 ]
 
@@ -2492,14 +2494,17 @@ dependencies = [
 name = "taillight-engine"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "ipnet",
  "simple-dns",
  "taillight-core",
+ "taillight-taildrop",
  "tailscale",
  "tempfile",
  "tokio",
  "tracing",
  "ts_keys",
+ "ts_netstack_smoltcp",
  "ts_packet",
  "ts_tunnel",
 ]

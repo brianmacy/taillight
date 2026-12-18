@@ -10,10 +10,13 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+base64.workspace = true
 ipnet.workspace = true
 tailscale.workspace = true
 taillight-core.workspace = true
-tokio.workspace = true
+taillight-taildrop.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+ts_netstack_smoltcp.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

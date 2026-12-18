@@ -32,7 +32,10 @@ tailscale = { path = "../tsr-app-fork" }
 ts_tunnel = { path = "../tsr-app-fork/crates/net/protocol/ts_tunnel" }
 ts_keys = { path = "../tsr-app-fork/crates/utils/ts_keys" }
 ts_packet = { path = "../tsr-app-fork/crates/utils/ts_packet" }
+# The fork's userspace TCP/IP stack: Taildrop's PeerAPI runs on it inside the tunnel, so no socket of macOS listens.
+ts_netstack_smoltcp = { path = "../tsr-app-fork/crates/net/overlay/ts_netstack_smoltcp", features = ["tokio"] }
 
+base64 = "0.23"
 block2 = "0.6.2"
 bytes = "1"
 futures-util = { version = "0.3", default-features = false }

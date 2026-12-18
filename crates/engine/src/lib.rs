@@ -4,12 +4,13 @@
 pub mod debug_log;
 pub mod dns;
 mod failover;
+mod peerapi;
 mod ping;
 pub mod plan;
 mod traffic;
 
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -18,6 +19,7 @@ use std::{
     time::Duration,
 };
 
+use base64::Engine as _;
 use ipnet::IpNet;
 use taillight_core::{
     Settings,
@@ -142,8 +144,8 @@ struct Shared {
     from_beyond: AtomicU64,
     /// Whether the Mac sleeps, and whether its networks are settled.
     rest: Mutex<Rest>,
-    /// The menu bar app's PeerAPI port, as advertised (Taildrop).
-    peerapi_port: Mutex<Option<u16>>,
+    /// Taildrop's PeerAPI, while the menu bar app wants files taken.
+    peerapi: Mutex<Option<Arc<peerapi::PeerApi>>>,
 }
 
 /// The Mac's sleep, as macOS tells the tunnel, and its own networks, as last seen.
@@ -260,7 +262,7 @@ impl Engine {
             busy_at: Mutex::new(tokio::time::Instant::now()),
             subnet_routes: Mutex::new(Vec::new()),
             from_beyond: AtomicU64::new(0),
-            peerapi_port: Mutex::new(None),
+            peerapi: Mutex::new(None),
             rest: Mutex::new(Rest::default()),
             history: Mutex::default(),
         });
@@ -315,18 +317,32 @@ impl Engine {
                 Ok(()) => Response::Ok,
                 Err(message) => Response::Error { message },
             },
-            Request::PeerApi { port } => {
-                match self
-                    .runtime
-                    .block_on(self.shared.device.set_peerapi_port(port))
+            Request::Taildrop { on } => match self.runtime.block_on(set_taildrop(&self.shared, on))
+            {
+                Ok(()) => Response::Ok,
+                Err(message) => Response::Error { message },
+            },
+            Request::TakeFile { name, offset } => {
+                let api = lock(&self.shared.peerapi).clone();
+                match api
+                    .ok_or_else(|| "Taildrop is off".to_string())
+                    .and_then(|api| api.chunk(&name, offset))
                 {
-                    Ok(()) => {
-                        *lock(&self.shared.peerapi_port) = port;
-                        Response::Ok
-                    }
-                    Err(e) => Response::Error {
-                        message: format!("the PeerAPI can't be advertised: {e}"),
+                    Ok((data, end)) => Response::FileChunk {
+                        data: base64::engine::general_purpose::STANDARD.encode(data),
+                        end,
                     },
+                    Err(message) => Response::Error { message },
+                }
+            }
+            Request::FileTaken { name } => {
+                let api = lock(&self.shared.peerapi).clone();
+                match api
+                    .ok_or_else(|| "Taildrop is off".to_string())
+                    .and_then(|api| api.taken(&name))
+                {
+                    Ok(()) => Response::Ok,
+                    Err(message) => Response::Error { message },
                 }
             }
             Request::Apply { settings_yaml } => match Settings::from_yaml(&settings_yaml) {
@@ -558,8 +574,11 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
     let for_os = shared.clone();
     tokio::spawn(async move {
         while let Some(mut packets) = receiver.recv().await {
+            let peerapi = lock(&for_os.peerapi).clone();
             packets.retain(|packet| {
-                !for_os.dns.take_reply(packet) && !for_os.pinger.take_reply(packet)
+                !for_os.dns.take_reply(packet)
+                    && !for_os.pinger.take_reply(packet)
+                    && !peerapi.as_ref().is_some_and(|api| api.take(packet))
             });
             if packets.is_empty() {
                 continue;
@@ -598,9 +617,74 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
     Ok(())
 }
 
+/// Starts or stops taking files (Taildrop): the PeerAPI on this Mac's tailnet addresses, on the tunnel's
+/// own TCP/IP stack, and advertised to peers. Starting needs the device signed in.
+async fn set_taildrop(shared: &Arc<Shared>, on: bool) -> Result<(), String> {
+    let running = lock(&shared.peerapi).is_some();
+    if on == running {
+        return Ok(());
+    }
+    if !on {
+        lock(&shared.peerapi).take();
+        return shared
+            .device
+            .set_peerapi_port(None)
+            .await
+            .map_err(|e| format!("the PeerAPI can't be withdrawn: {e}"));
+    }
+    shared.sender()?;
+    let text = |e: tailscale::Error| e.to_string();
+    let ips = vec![
+        IpAddr::V4(shared.device.ipv4_addr().await.map_err(text)?),
+        IpAddr::V6(shared.device.ipv6_addr().await.map_err(text)?),
+    ];
+    let port = peerapi_port();
+    let weak = Arc::downgrade(shared);
+    let senders: Arc<taillight_taildrop::Senders> = Arc::new({
+        let weak = weak.clone();
+        move |from| {
+            weak.upgrade()
+                .and_then(|shared| may_send(&lock(&shared.status), from))
+        }
+    });
+    let out = move |packet| {
+        if let Some(shared) = weak.upgrade() {
+            let _ = shared.send_or_drop(vec![packet]);
+        }
+    };
+    let api =
+        peerapi::PeerApi::start(ips, port, shared.state_dir.join("taildrop"), senders, out).await?;
+    *lock(&shared.peerapi) = Some(Arc::new(api));
+    shared
+        .device
+        .set_peerapi_port(Some(port))
+        .await
+        .map_err(|e| format!("the PeerAPI can't be advertised: {e}"))
+}
+
+/// A port for the PeerAPI: one of the dynamic ports, different at each start, as Go's.
+fn peerapi_port() -> u16 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    49152 + (nanos % 16384) as u16
+}
+
+/// The name of the peer at `from`, if it may send this Mac files: the same user's, untagged.
+fn may_send(status: &Status, from: IpAddr) -> Option<String> {
+    let me = status.this_device.as_ref()?;
+    let peer = status
+        .peers
+        .iter()
+        .find(|peer| IpAddr::V4(peer.ipv4) == from || IpAddr::V6(peer.ipv6) == from)?;
+    taillight_core::taildrop::may_send(peer, me).then(|| peer.name.clone())
+}
+
 /// Logs the traffic's counts every few seconds while there is traffic, to see where a slow transfer waits.
 async fn log_traffic(shared: Arc<Shared>) {
     // Also keeps the last hour's seconds for the traffic window.
+    // Each second goes to the debug log; the info log has a line a minute.
+    let (mut minute, mut seconds) = ((0u64, 0u64, 0u64, 0u64), 0);
     let mut every = tokio::time::interval(TRAFFIC_LOG);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -618,7 +702,22 @@ async fn log_traffic(shared: Arc<Shared>) {
             exit_node_bytes: from_mac.exit_node_bytes + to_mac.exit_node_bytes,
         });
         if to_mac.packets + from_mac.packets > 0 {
-            tracing::info!(target: "taillight_engine::traffic", "to the Mac: {to_mac}; from the Mac: {from_mac}");
+            tracing::debug!(target: "taillight_engine::traffic", "to the Mac: {to_mac}; from the Mac: {from_mac}");
+        }
+        minute.0 += to_mac.packets;
+        minute.1 += to_mac.bytes;
+        minute.2 += from_mac.packets;
+        minute.3 += from_mac.bytes;
+        seconds += 1;
+        if seconds == 60 {
+            let (to_packets, to_bytes, from_packets, from_bytes) = minute;
+            if to_packets + from_packets > 0 {
+                tracing::info!(
+                    target: "taillight_engine::traffic",
+                    "the last minute: to the Mac {to_packets} packets, {to_bytes} bytes; from the Mac {from_packets} packets, {from_bytes} bytes"
+                );
+            }
+            (minute, seconds) = ((0, 0, 0, 0), 0);
         }
     }
 }
@@ -1032,7 +1131,11 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         key_expiry,
         blocking: plan.blocking,
         taildrop,
-        peerapi_port: *lock(&shared.peerapi_port),
+        peerapi_port: lock(&shared.peerapi).as_ref().map(|api| api.port()),
+        inbox: lock(&shared.peerapi)
+            .as_ref()
+            .map(|api| api.inbox())
+            .unwrap_or_default(),
         ..plan::status(
             State::Running,
             Some(me.device),

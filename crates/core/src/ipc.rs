@@ -40,10 +40,23 @@ pub enum Request {
         /// Seconds since the epoch; 0 for all that are kept.
         since: u64,
     },
-    /// Advertise the menu bar app's PeerAPI on this port, or none (Taildrop).
-    PeerApi {
-        /// The port on this device's tailnet addresses.
-        port: Option<u16>,
+    /// Take files from peers (Taildrop) or stop: the tunnel runs the PeerAPI and advertises it.
+    Taildrop {
+        /// Whether to take them.
+        on: bool,
+    },
+    /// Part of a file that arrived and waits in the tunnel, from `offset`: the menu bar app moves it
+    /// to the user's folder. The answer is [`Response::FileChunk`].
+    TakeFile {
+        /// Its name, as in [`Status::inbox`].
+        name: String,
+        /// How much of it the app has already.
+        offset: u64,
+    },
+    /// The app has the whole file: the tunnel deletes its copy.
+    FileTaken {
+        /// Its name, as in [`Status::inbox`].
+        name: String,
     },
 }
 
@@ -61,7 +74,9 @@ impl Request {
             Request::Logout => "logout",
             Request::Apply { .. } => "apply",
             Request::Traffic { .. } => "traffic",
-            Request::PeerApi { .. } => "peerapi",
+            Request::Taildrop { .. } => "taildrop",
+            Request::TakeFile { .. } => "take-file",
+            Request::FileTaken { .. } => "file-taken",
         }
     }
 }
@@ -85,6 +100,13 @@ pub enum Response {
     NeedsLogin {
         /// The URL to open.
         url: String,
+    },
+    /// The answer to [`Request::TakeFile`].
+    FileChunk {
+        /// The bytes from the offset asked for, in standard base64; empty at the end.
+        data: String,
+        /// Whether these are the file's last bytes.
+        end: bool,
     },
     /// The request failed; the text says why, for people.
     Error {
@@ -149,9 +171,23 @@ pub struct Status {
     /// Whether the tailnet lets this device send and take files (Taildrop).
     #[serde(default)]
     pub taildrop: bool,
-    /// The PeerAPI port this device advertises, as the menu bar app told the tunnel.
+    /// The PeerAPI port this device advertises while it takes files; `None` while it does not.
     #[serde(default)]
     pub peerapi_port: Option<u16>,
+    /// Files that arrived and wait in the tunnel for the menu bar app, oldest first.
+    #[serde(default)]
+    pub inbox: Vec<InboxFile>,
+}
+
+/// A file that arrived through Taildrop and waits in the tunnel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxFile {
+    /// Its name.
+    pub name: String,
+    /// The device that sent it; empty if not known, as for a file kept from before a restart.
+    pub sender: String,
+    /// Its size.
+    pub bytes: u64,
 }
 
 /// An exit node as `auto` sees it (ADR 0007).
@@ -344,8 +380,14 @@ mod tests {
             Request::Status,
             Request::Login,
             Request::Logout,
-            Request::PeerApi { port: Some(41000) },
-            Request::PeerApi { port: None },
+            Request::Taildrop { on: true },
+            Request::TakeFile {
+                name: "a.txt".into(),
+                offset: 3,
+            },
+            Request::FileTaken {
+                name: "a.txt".into(),
+            },
             Request::Apply {
                 settings_yaml: "exit_node: \"\"\n".into(),
             },
@@ -387,6 +429,10 @@ mod tests {
             Response::Error {
                 message: "no".into(),
             },
+            Response::FileChunk {
+                data: "aGk=".into(),
+                end: true,
+            },
             Response::Traffic {
                 samples: vec![crate::traffic::Sample {
                     at: 1_800_000_000,
@@ -424,6 +470,11 @@ mod tests {
                 blocking: true,
                 taildrop: true,
                 peerapi_port: Some(41000),
+                inbox: vec![InboxFile {
+                    name: "a.txt".into(),
+                    sender: "phone".into(),
+                    bytes: 3,
+                }],
             })),
         ] {
             assert_eq!(decode::<Response>(&encode(&response)).unwrap(), response);
