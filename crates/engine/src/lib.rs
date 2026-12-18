@@ -1,6 +1,7 @@
 //! The engine: the fork's `Device` in packet mode, behind the tunnel. It signs in, keeps the routes and the tunnel's
 //! settings current, carries packets between macOS and the tailnet, and answers the app's messages.
 
+pub mod debug_log;
 pub mod dns;
 mod failover;
 mod ping;
@@ -220,6 +221,7 @@ impl Engine {
             }
             None => Settings::defaults(),
         };
+        debug_log::set(&settings.debug_log);
         std::fs::create_dir_all(state_dir)
             .map_err(|e| format!("can't make {}: {e}", state_dir.display()))?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -312,6 +314,7 @@ impl Engine {
             },
             Request::Apply { settings_yaml } => match Settings::from_yaml(&settings_yaml) {
                 Ok((settings, _)) => {
+                    debug_log::set(&settings.debug_log);
                     *lock(&self.shared.settings) = settings;
                     self.shared.refresh.notify_one();
                     Response::Ok

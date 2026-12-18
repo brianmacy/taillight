@@ -86,6 +86,9 @@ full path:
 /usr/bin/log show --last 1h --predicate 'subsystem == "com.brianmacy.taillight"'
 ```
 
+To find a fault, list log targets under `debug_log:` in the settings file, for example `ts_runtime::path_discoverer` and
+`ts_runtime::disco`, and run `taillight bypass reload`: their debug lines go to the system log too, until the list is emptied.
+
 **Other apps.** Apps signed by the same team can ask the running Taillight for its status (state, this Mac, the devices and
 their owners) with the `taillight-client` crate, without running the CLI. The extension serves this on its Mach service
 (`TEAM.com.brianmacy.taillight.tunnel`, its `NEMachServiceName`), and XPC checks both ends' signatures: the extension answers only

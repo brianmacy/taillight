@@ -6,6 +6,7 @@ use std::{
     sync::LazyLock,
 };
 
+use taillight_engine::debug_log;
 use taillight_mac_sys::os_log::{self, Logger};
 use tracing::{
     Event, Level, Metadata, Subscriber,
@@ -24,11 +25,13 @@ pub static LOG: LazyLock<Logger> = LazyLock::new(|| Logger::new(SUBSYSTEM, "tunn
 const PATHS: &str = "ts_runtime::path";
 
 /// Taillight's own crates log from INFO up, as do changes of a peer's path; the rest from WARN up.
+/// The targets in the settings' `debug_log` log from DEBUG up.
 fn wanted(metadata: &Metadata<'_>) -> bool {
     let level = *metadata.level();
     let target = metadata.target();
     level <= Level::WARN
         || (level <= Level::INFO && (target.starts_with("taillight") || target == PATHS))
+        || (level <= Level::DEBUG && debug_log::wanted(target))
 }
 
 /// An event's message, then its fields as `name=value`.
@@ -69,7 +72,11 @@ impl Subscriber for OsLog {
     }
 
     fn max_level_hint(&self) -> Option<LevelFilter> {
-        Some(LevelFilter::INFO)
+        Some(if debug_log::any() {
+            LevelFilter::DEBUG
+        } else {
+            LevelFilter::INFO
+        })
     }
 
     fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {

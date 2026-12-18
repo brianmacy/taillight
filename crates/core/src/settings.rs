@@ -79,6 +79,9 @@ pub struct Settings {
     pub bypass: Vec<BypassEntry>,
     /// The DNS servers asked, through the exit node, while one is on and the tailnet names none.
     pub exit_node_resolvers: Vec<IpAddr>,
+    /// Log targets whose debug lines go to the system log too, such as
+    /// `ts_runtime::path_discoverer`: for finding a fault, not for every day.
+    pub debug_log: Vec<String>,
 }
 
 /// The file as written, before it is checked.
@@ -94,6 +97,7 @@ struct File {
     accept_dns: Option<bool>,
     bypass: Option<Vec<String>>,
     exit_node_resolvers: Option<Vec<String>>,
+    debug_log: Option<Vec<String>>,
 }
 
 /// Why a settings file can't be used.
@@ -203,6 +207,13 @@ impl Settings {
                 .or(defaults.accept_routes)
                 .unwrap_or(true),
             accept_dns: file.accept_dns.or(defaults.accept_dns).unwrap_or(true),
+            debug_log: file
+                .debug_log
+                .unwrap_or_default()
+                .into_iter()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect(),
             bypass: Vec::with_capacity(entries.len()),
             exit_node_resolvers: file
                 .exit_node_resolvers
@@ -287,6 +298,12 @@ impl Settings {
         );
         for resolver in &self.exit_node_resolvers {
             let _ = writeln!(out, "  - {}", quoted(&resolver.to_string()));
+        }
+        if !self.debug_log.is_empty() {
+            out.push_str("debug_log:  # log targets that also log debug lines\n");
+            for target in &self.debug_log {
+                let _ = writeln!(out, "  - {}", quoted(target));
+            }
         }
         out
     }
@@ -419,6 +436,7 @@ mod tests {
                 auto_switch: AutoSwitch::WhenIdle,
                 accept_routes: true,
                 accept_dns: true,
+                debug_log: vec![],
                 bypass: vec![
                     BypassEntry::Local,
                     net("17.0.0.0/8"),
@@ -465,6 +483,7 @@ mod tests {
         settings.auto_switch = AutoSwitch::Never;
         settings.bypass = vec![net("::1/128"), net("10.0.0.0/8")];
         settings.accept_dns = false;
+        settings.debug_log = vec!["ts_runtime::path_discoverer".into()];
         assert_eq!(
             Settings::from_yaml(&settings.to_yaml()).unwrap().0,
             settings
