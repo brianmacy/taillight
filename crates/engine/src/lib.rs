@@ -934,8 +934,11 @@ fn ping_due(
     if pinged_at.is_none_or(|at| now.duration_since(at) >= PING_EVERY) {
         return true;
     }
+    // The status before the failover, as everywhere both are held: the other order can wait forever
+    // on ping_candidates, which holds the status and waits for the failover.
+    let status = lock(&shared.status);
     let failover = lock(&shared.failover);
-    lock(&shared.status)
+    status
         .peers
         .iter()
         .any(|d| d.exit_node_option && d.online && failover.unpinged(&d.id))
