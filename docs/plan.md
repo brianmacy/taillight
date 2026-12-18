@@ -542,3 +542,85 @@ runner, which answers `LoggedOut::{Yes, Failed}`; a node that is not registered 
 
 **Done (build 74), checked by tests only:** `Phase::KeyExpired`, `Status::key_expiry`, `Response::Restart` and `core::renew`;
 the app restarts the tunnel (`run::restart`). The owner's checks on the MacBook are still to do.
+
+## Phase 9: Taildrop
+
+Facts from Go (`feature/taildrop`, `ipn/ipnlocal/peerapi.go`, BSD-3) and from the fork (`app-next`):
+- **The PeerAPI.** A node runs an HTTP server on its tailnet addresses and advertises the port as `Hostinfo.Services`
+  `peerapi4`/`peerapi6`. A file is `PUT /v0/put/<path-escaped name>` with the bytes as the body. Taillight won't resume
+  partial files (`GET /v0/put/`, `Range`): a failed send starts again.
+- **Who may send to this Mac.** Go's `canPutFile`: the peer is not `UnsignedPeerAPIOnly`, and it is either this user's own
+  untagged device or has the peer capability `file-sharing-send`, granted through the packet filter's `CapGrant`s.
+- **Who this Mac may send to.** Go's `FileTargets`: online peers with a PeerAPI port that are this user's own untagged
+  devices, or that grant `file-sharing-target`. This Mac must have the node capability `https://tailscale.com/cap/file-sharing`.
+- **Received files** go to `~/Downloads`, as in Go's macOS app. They are written as `<name>.partial` and renamed when done,
+  to `name (1).ext` if the name is taken. Names that are empty, start with `.`, hold `/`, `\` or control characters, or are
+  not valid UTF-8 are refused with `400` (Go's `validFilename`).
+- **The fork has:**
+  - `ts_control_serde::Service` with `PeerApi4`/`PeerApi6`;
+  - `ts_peercapability::{FILE_SHARING_SEND, FILE_SHARING_TARGET}`;
+  - `CapGrant` parsed in `ts_packetfilter_serde`, but unused;
+  - `Node::{user_id, tags, unsigned_peer_api_only}`.
+- **The fork lacks:**
+  - advertising services in `Hostinfo`;
+  - a peer's PeerAPI port on `ts_control::Node`;
+  - the capabilities a peer is granted toward this node.
+
+**Where Taillight runs it:** the menu bar app, not the tunnel. The app runs as the user, so files land in their Downloads
+with their ownership. Under the packet overlay, a socket bound to this Mac's tailnet address is reached through the tunnel
+like any other. The app tells the tunnel its port, and the tunnel advertises it. Without the app running, Taillight
+advertises no port, so nothing can send.
+
+### Task 9.1: fork `peerapi-taildrop`
+
+- `ts_control::Config::services: Vec<Service>`, sent in every map request's `Hostinfo`. `Device::set_services`
+  (a control runner message) changes them and sends a map update.
+- `ts_control::Node::peerapi: Option<u16>`, from the peer's `peerapi4` service (`peerapi6` if only that).
+- `ts_packetfilter`: `caps_granted(src: IpAddr, dst: IpAddr) -> BTreeSet<String>`, the `CapGrant` capabilities of every rule
+  whose source matches `src` and whose grant destinations hold `dst` (Go's `filter.CapsWithValues`).
+  `Device::peer_capabilities(src)` asks it against this node's own addresses.
+- CHANGELOG "Added (Rust API)".
+
+**Tests:**
+- `Hostinfo` JSON with `Services` in Go's form;
+- `Node::peerapi` from a map response with and without services;
+- `caps_granted` against a filter with two grants, one to another destination;
+- `set_services` reaching the test control in a map update.
+
+### Task 9.2: Taillight receives
+
+- `core::taildrop`:
+  - `valid_name(&str) -> Result<&str, String>` and `free_name(dir, name) -> PathBuf`;
+  - `allowed(sender: &Device, me: &Device) -> bool`, from the facts above;
+  - YAML settings: `taildrop: { receive: true, folder: ~/Downloads }`.
+- `ipc`:
+  - `Device` gains `peerapi: Option<u16>`, `can_send_to_me: bool` and `file_target: bool`, filled in by the engine;
+  - `Request::PeerApi { port: Option<u16> }`.
+- App:
+  - a `tokio` HTTP/1 server (hyper, already a fork dependency) on this Mac's tailnet addresses, on a port the OS picks, which
+    it tells the tunnel;
+  - it handles only `PUT /v0/put/<name>`, looks up the sender by source address in the latest status, and streams the body
+    to `.partial`;
+  - when a file is done, a menu line "Received <name> from <device>", which reveals it in Finder.
+
+**Tests:**
+- names, including `..`, `a/b`, `.x`, "" and a NUL;
+- `free_name` with two clashes;
+- `allowed` for own, other-user, tagged-with-grant and unsigned-only peers;
+- the server on `127.0.0.1` against a real `hyper` client: a file arrives whole; a refused sender gets `403`; a bad name
+  gets `400`; a sender that drops mid-file leaves no file.
+
+### Task 9.3: Taillight sends
+
+- `taillight file cp FILE... DEVICE`, as `tailscale file cp`, and `taillight file targets`.
+- Menu: *Send File…*, a submenu of targets, then an open panel (`mac-sys`: `NSOpenPanel`, multiple files).
+- The app `PUT`s each file to `http://<peer address>:<peerapi>/v0/put/<name>` over the OS, through the tunnel, with
+  `Content-Length`.
+
+**Tests:**
+- `file cp` parsing;
+- targets from a status;
+- send against the 9.2 server on `127.0.0.1`, both ends real.
+
+**Owner check:** a file each way between the MacBook and the iPhone, and one that is too big for the phone's storage to
+see it refused cleanly.
