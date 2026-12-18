@@ -12,7 +12,11 @@ fn main() -> ExitCode {
     if args.is_empty() {
         // For the notification that the internet is blocked.
         taillight_mac_sys::notification::ask_permission();
-        taillight_mac_sys::menu_bar::run(menu::AppMenu::default());
+        let menu = menu::AppMenu::default();
+        if let Err(message) = run::offer_login() {
+            menu.set_notice(Some(message));
+        }
+        taillight_mac_sys::menu_bar::run(menu);
     }
     match cli::parse(&args) {
         Ok(command) => taillight_mac_sys::off_main::run(move || run::run(command)),

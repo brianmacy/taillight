@@ -50,7 +50,7 @@ Each phase ends with a test that shows it works. Points marked **owner** need th
 | 3 | First light on the MacBook: sign in, reach a peer, on/off from menu and CLI | owner: Apple steps of ADR 0001, install, approvals, sign in; then `taillight status` shows peers and `ping` of a peer's tailnet address works | **owner** |
 | 4 | Exit nodes and the bypass list in tunnel, menu and CLI; exit node `auto` and fail-over (ADR 0007) | the exit node and bypass rows of ADR 0005's soak table | |
 | 5 | Fork `dns-config`, `exit-node-dns`; MagicDNS and split DNS in the engine | resolver tests on real sockets; names resolve on the MacBook | |
-| 6 | Menu complete, start at login, connect at boot, sleep/wake, network changes; Porthole asks through `taillight-client` (decided 2026-12-16, in place of Go-format `status --json`/`whois --json`); the traffic window | Porthole's viewer finds the mini through Taillight; restart test | |
+| 6 | Menu complete, start at login, connect at boot, sleep/wake, network changes; Porthole asks through `taillight-client` (decided 2026-12-16, in place of Go-format `status --json`/`whois --json`); the traffic window | Porthole's viewer finds the mini through Taillight; restart test | Done 2026-12-18 (builds 68–79) |
 | 7 | Fork `login-states`, `retry-after`: sign out, approval, key expiry | fork tests on the register state machine; sign out and in on the MacBook | |
 | 8 | Switch the MacBook, 7-day soak | ADR 0005's soak table | **owner** |
 | 9 | Fork `peerapi-taildrop`; Taildrop in app and CLI | send a file each way between the MacBook and a phone | |
@@ -453,7 +453,10 @@ out: the engine sees packets, not which peer carries them, so it would need coun
 **mac-sys:** `login_item::{is_on, set}` over `SMAppService.mainAppService`, as in Porthole. **App:** *Start at Login* at the
 end of the menu, checked while it is on; a click turns it over, and macOS's refusal (an app outside a folder of applications,
 or not signed) shows in the menu. **Tests:** the menu entries for on and off; the call itself is checked on the MacBook.
-**Done (build 63):** as above; nothing changes until the user turns it on.
+**Done (build 63):** as above; nothing changes until the user turns it on. **Changed (build 79):** after the restart test
+found the menu app not started at login, it turns *Start at Login* on once at its first start, as Porthole does (its ADR 0014),
+and keeps `login-offered.yaml` beside the settings once macOS took it; after that only the user changes it, in the menu or
+with `taillight login-item on|off`.
 
 ### Task 6.3: connect at boot, stay connected
 
@@ -489,7 +492,8 @@ SSH and direct paths kept working and Taillight stayed connected. To do: the sam
 through `taillight-client`), its live test signed with the team's Developer ID and run against build 68 on the MacBook: Taillight
 answered with the mini's Porthole host, online, and the other two Macs; Tailscale's own app answered that it was not connected.
 That branch merges once Taillight is published. **Restart test (owner):** connect, restart the MacBook, connected before or right
-after logging in; then disconnect, restart, still disconnected (task 6.3).
+after logging in; then disconnect, restart, still disconnected (task 6.3). **Done (build 77, 2026-12-18 ET):** the user logged
+in at 14:44:12, the tunnel served at 14:44:25 and the mini was direct at 14:44:29.
 
 ---
 

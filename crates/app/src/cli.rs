@@ -29,6 +29,7 @@ usage: taillight <command>
   bypass reload      apply the settings file after editing it by hand
   routes on|off      use other devices' subnet routes
   dns on|off         use the tailnet's DNS settings
+  login-item on|off  open the menu bar app at login
   version            this build's version";
 
 /// A command of the command line.
@@ -64,6 +65,8 @@ pub enum Command {
     Routes(bool),
     /// Use the tailnet's DNS settings, or not.
     Dns(bool),
+    /// Open the menu bar app at login, or not.
+    LoginItem(bool),
     /// Print the version.
     Version,
 }
@@ -121,6 +124,9 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             Ok(Command::Routes(on_off(word) == Some(true)))
         }
         ["dns", word] if on_off(word).is_some() => Ok(Command::Dns(on_off(word) == Some(true))),
+        ["login-item", word] if on_off(word).is_some() => {
+            Ok(Command::LoginItem(on_off(word) == Some(true)))
+        }
         ["version"] => Ok(Command::Version),
         _ => Err(USAGE.to_string()),
     }
@@ -354,6 +360,8 @@ mod tests {
             ("routes on", Command::Routes(true)),
             ("routes off", Command::Routes(false)),
             ("dns off", Command::Dns(false)),
+            ("login-item on", Command::LoginItem(true)),
+            ("login-item off", Command::LoginItem(false)),
             ("version", Command::Version),
         ];
         for (line, command) in cases {

@@ -25,7 +25,7 @@ pub struct AppMenu {
 }
 
 impl AppMenu {
-    fn set_notice(&self, notice: Option<String>) {
+    pub(crate) fn set_notice(&self, notice: Option<String>) {
         *self.notice.lock().unwrap_or_else(PoisonError::into_inner) = notice;
     }
 

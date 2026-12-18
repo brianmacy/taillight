@@ -10,10 +10,12 @@ use std::{
 use taillight_core::{
     Settings,
     ipc::{self, Request, Response, State, Status},
+    login_offer,
     settings::LoadError,
     traffic::Sample,
 };
 use taillight_mac_sys::{
+    login_item,
     system_extension::{self, Activation},
     vpn::{Manager, TUNNEL_ID, VpnStatus},
 };
@@ -100,6 +102,11 @@ fn execute(command: Command) -> Result<(), String> {
             println!("Tailnet DNS {}", if on { "on" } else { "off" });
             Ok(())
         }
+        Command::LoginItem(on) => {
+            login_item::set(on)?;
+            println!("Open at Login {}", if on { "on" } else { "off" });
+            Ok(())
+        }
         Command::Version => {
             println!("taillight {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -120,6 +127,23 @@ pub(crate) fn load_settings() -> Result<Settings, String> {
         Err(LoadError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::defaults()),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
+}
+
+/// Turns Open at Login on at the menu bar app's first start; after that only the user changes it.
+/// The offer is kept only once macOS took it, so an app not yet in Applications tries again.
+pub(crate) fn offer_login() -> Result<(), String> {
+    let path = settings_path()?.with_file_name(login_offer::FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) if login_offer::from_yaml(&text)? => return Ok(()),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    login_item::set(true)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::write(&path, login_offer::to_yaml()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn save_settings(settings: &Settings) -> Result<(), String> {
