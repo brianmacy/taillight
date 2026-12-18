@@ -5,8 +5,18 @@
 //! The question goes to the extension's Mach service over XPC, in the same messages the Taillight app uses.
 //! XPC checks both ends: the extension answers only the team's apps, and this crate talks only to the team's
 //! extension. Without Taillight, or with its extension stopped, the answer is [`Error::Unavailable`] at once.
+//!
+//! macOS loses that Mach service when an update replaces the extension without a restart: launchd keeps the
+//! name with the old extension's job, which is gone a moment later, and gives the new one none (ADR 0009).
+//! So when the service is missing, the client asks Taillight's command line, `status --json`, once
+//! `codesign` has checked that it is the team's.
 
-use std::{net::IpAddr, time::Duration};
+use std::{
+    net::IpAddr,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
 
 use taillight_core::ipc::{self, IpcError, Request, Response};
 pub use taillight_core::ipc::{Device, State, Status, User};
@@ -45,8 +55,16 @@ impl From<IpcError> for Error {
     }
 }
 
+/// Where Taillight's command line is when it is installed as usual.
+pub const DEFAULT_CLI: &str = "/Applications/Taillight.app/Contents/MacOS/Taillight";
+
 enum Target {
-    Service { name: String, requirement: String },
+    Service {
+        name: String,
+        requirement: String,
+        /// Taillight's command line, asked when the Mach service is missing.
+        cli: PathBuf,
+    },
     Endpoint(Endpoint),
 }
 
@@ -63,9 +81,18 @@ impl Client {
             target: Target::Service {
                 name: ipc::service_name(team_id),
                 requirement: xpc::same_team(team_id),
+                cli: PathBuf::from(DEFAULT_CLI),
             },
             timeout,
         }
+    }
+
+    /// Asks the command line at `cli` when the Mach service is missing, instead of [`DEFAULT_CLI`].
+    pub fn with_cli(mut self, path: impl Into<PathBuf>) -> Client {
+        if let Target::Service { cli, .. } = &mut self.target {
+            *cli = path.into();
+        }
+        self
     }
 
     /// Asks the service at `endpoint` in this process instead: for tests.
@@ -80,9 +107,14 @@ impl Client {
     pub fn status(&self) -> Result<Status, Error> {
         let request = ipc::encode(&Request::Status);
         let answer = match &self.target {
-            Target::Service { name, requirement } => {
-                xpc::ask(name, requirement, &request, self.timeout)
-            }
+            Target::Service {
+                name,
+                requirement,
+                cli,
+            } => match xpc::ask(name, requirement, &request, self.timeout) {
+                Err(XpcError::Unavailable) => return ask_cli(cli, requirement, self.timeout),
+                other => other,
+            },
             Target::Endpoint(endpoint) => endpoint.ask(&request, self.timeout),
         }?;
         match ipc::decode(&answer)? {
@@ -91,6 +123,68 @@ impl Client {
             other => Err(Error::Unreadable(format!("not a status: {other:?}"))),
         }
     }
+}
+
+/// The status from Taillight's command line at `cli`, if `codesign` finds it meets `requirement`.
+fn ask_cli(cli: &Path, requirement: &str, timeout: Duration) -> Result<Status, Error> {
+    if !cli.exists() {
+        return Err(Error::Unavailable);
+    }
+    let signed = run(
+        Command::new("/usr/bin/codesign")
+            .arg("--verify")
+            .arg("--strict")
+            .arg(format!("-R={requirement}"))
+            .arg(cli),
+        timeout,
+    )?;
+    if !signed.status.success() {
+        return Err(Error::Unavailable);
+    }
+    let answer = run(Command::new(cli).args(["status", "--json"]), timeout)?;
+    if !answer.status.success() {
+        let why = String::from_utf8_lossy(&answer.stderr).trim().to_owned();
+        return Err(Error::Refused(why));
+    }
+    serde_json::from_slice(&answer.stdout).map_err(|e| Error::Unreadable(e.to_string()))
+}
+
+/// Runs `command`, killing it after `timeout`. Its output is read as it comes, so a long one can't stall it.
+fn run(command: &mut Command, timeout: Duration) -> Result<std::process::Output, Error> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| Error::Unavailable)?;
+    let read = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut out);
+            }
+            out
+        })
+    };
+    let stdout = read(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = read(child.stderr.take().map(|p| Box::new(p) as _));
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|_| Error::Unavailable)? {
+            break status;
+        }
+        if started.elapsed() > timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Timeout);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
 }
 
 /// Whether Taillight is connected to the tailnet.
@@ -276,6 +370,71 @@ mod tests {
             "macbook"
         );
         assert!(whois(&status, "100.64.0.9".parse().unwrap()).is_none());
+    }
+
+    /// A command line that prints `status`, signed ad hoc as `identifier` (none if `None`).
+    fn fake_cli(dir: &Path, status: &Status, identifier: Option<&str>) -> PathBuf {
+        let path = dir.join("Taillight");
+        let json = serde_json::to_string(status).unwrap();
+        std::fs::write(&path, format!("#!/bin/sh\ncat <<'EOF'\n{json}\nEOF\n")).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        if let Some(identifier) = identifier {
+            let signed = Command::new("/usr/bin/codesign")
+                .args(["--sign", "-", "--identifier", identifier])
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(signed.success());
+        }
+        path
+    }
+
+    #[test]
+    fn the_command_line_answers_if_it_meets_the_requirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = fake_cli(dir.path(), &status(), Some("com.example.cli"));
+        let wanted = "identifier \"com.example.cli\"";
+        assert_eq!(ask_cli(&cli, wanted, PATIENCE), Ok(status()));
+        // Another signer's, or nobody's, is not asked.
+        assert_eq!(
+            ask_cli(&cli, "identifier \"com.example.other\"", PATIENCE),
+            Err(Error::Unavailable)
+        );
+        let unsigned = tempfile::tempdir().unwrap();
+        let cli = fake_cli(unsigned.path(), &status(), None);
+        assert_eq!(ask_cli(&cli, wanted, PATIENCE), Err(Error::Unavailable));
+        assert_eq!(
+            ask_cli(&dir.path().join("none"), wanted, PATIENCE),
+            Err(Error::Unavailable)
+        );
+    }
+
+    #[test]
+    fn a_slow_command_is_stopped_and_a_long_answer_read() {
+        let slow = run(
+            Command::new("/bin/sleep").arg("5"),
+            Duration::from_millis(200),
+        );
+        assert_eq!(slow.unwrap_err(), Error::Timeout);
+        let long = run(
+            Command::new("/bin/sh").args(["-c", "head -c 300000 /dev/zero"]),
+            PATIENCE,
+        )
+        .unwrap();
+        assert_eq!(long.stdout.len(), 300_000);
+    }
+
+    /// The command line of the Taillight installed in Applications, signed by the team in `TAILLIGHT_TEAM_ID`:
+    /// `TAILLIGHT_TEAM_ID=… cargo test -p taillight-client -- --ignored`.
+    #[test]
+    #[ignore = "needs Taillight installed in Applications and connected"]
+    fn the_installed_command_line_answers() {
+        let team = std::env::var("TAILLIGHT_TEAM_ID").expect("TAILLIGHT_TEAM_ID");
+        let status = ask_cli(Path::new(DEFAULT_CLI), &xpc::same_team(&team), PATIENCE).unwrap();
+        println!("{:?}: {} peers", status.state, status.peers.len());
+        assert!(is_connected(&status));
     }
 
     /// Needs Taillight installed and connected, signed by the team in `TAILLIGHT_TEAM_ID`, and this test

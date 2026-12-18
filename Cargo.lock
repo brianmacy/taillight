@@ -2468,8 +2468,10 @@ dependencies = [
 name = "taillight-client"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "taillight-core",
  "taillight-mac-sys",
+ "tempfile",
  "thiserror",
 ]
 

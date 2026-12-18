@@ -12,4 +12,8 @@ workspace = true
 [dependencies]
 taillight-core.workspace = true
 taillight-mac-sys.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
