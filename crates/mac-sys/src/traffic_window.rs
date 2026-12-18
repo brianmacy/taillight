@@ -17,11 +17,12 @@ use objc2::{
     rc::Retained, runtime::AnyObject, sel,
 };
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezierPath,
-    NSBitmapImageFileType, NSColor, NSEvent, NSFont, NSFontAttributeName, NSFontWeightRegular,
-    NSForegroundColorAttributeName, NSSegmentSwitchTracking, NSSegmentedControl, NSStringDrawing,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowStyleMask,
+    NSAccessibility, NSAccessibilityImageRole, NSAppearance, NSAppearanceCustomization,
+    NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSAutoresizingMaskOptions,
+    NSBackingStoreType, NSBezierPath, NSBitmapImageFileType, NSColor, NSEvent, NSFont,
+    NSFontAttributeName, NSFontWeightRegular, NSForegroundColorAttributeName,
+    NSSegmentSwitchTracking, NSSegmentedControl, NSStringDrawing, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSArray, NSAttributedStringKey, NSDictionary, NSObjectProtocol, NSPoint, NSRect, NSSize,
@@ -42,7 +43,7 @@ const REFRESH: Duration = Duration::from_secs(1);
 /// Room around the graph, in points: left for the axis's labels, top for the legend.
 const LEFT: f64 = 64.0;
 const RIGHT: f64 = 16.0;
-const TOP: f64 = 80.0;
+const TOP: f64 = 96.0;
 const BOTTOM: f64 = 28.0;
 
 /// Where the window gets its samples: those after `since`, in seconds since the epoch.
@@ -98,6 +99,8 @@ define_class!(
         fn choose_span(&self, sender: &NSSegmentedControl) {
             if let Some((span, _)) = usize::try_from(sender.selectedSegment()).ok().and_then(|i| SPANS.get(i)) {
                 self.ivars().borrow_mut().span = *span;
+                let summary = summary(&self.ivars().borrow());
+                self.setAccessibilityLabel(Some(&NSString::from_str(&summary)));
                 self.setNeedsDisplay(true);
             }
         }
@@ -130,6 +133,10 @@ impl GraphView {
             )
         };
         view.addTrackingArea(&area);
+        // VoiceOver cannot see a drawing: it reads the summary that `add` keeps up to date.
+        view.setAccessibilityElement(true);
+        // SAFETY: AppKit's constant.
+        view.setAccessibilityRole(Some(unsafe { NSAccessibilityImageRole }));
         view
     }
 
@@ -145,7 +152,9 @@ impl GraphView {
             }
             Err(problem) => graph.problem = Some(problem),
         }
+        let summary = summary(&graph);
         drop(graph);
+        self.setAccessibilityLabel(Some(&NSString::from_str(&summary)));
         self.setNeedsDisplay(true);
     }
 
@@ -181,6 +190,42 @@ pub fn render_png(
         }
     };
     view.setAppearance(NSAppearance::appearanceNamed(name).as_deref());
+    let bounds = view.bounds();
+    let bitmap = view.bitmapImageRepForCachingDisplayInRect(bounds)?;
+    view.cacheDisplayInRect_toBitmapImageRep(bounds, &bitmap);
+    // SAFETY: no properties, which PNG does not need.
+    let png = unsafe {
+        bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+    }?;
+    Some(png.to_vec())
+}
+
+/// The traffic window as it would look with `samples`, the pointer at `hover` points from the graph's
+/// left edge, in light or dark mode, drawn as a PNG from a window that is never shown. Call on the main
+/// thread.
+pub fn window_png(
+    main: MainThreadMarker,
+    samples: Vec<Sample>,
+    hover: Option<f64>,
+    dark: bool,
+) -> Option<Vec<u8>> {
+    let ui = build(main);
+    {
+        let mut graph = ui.graph.ivars().borrow_mut();
+        graph.samples = samples;
+        graph.hover = hover;
+    }
+    // SAFETY: AppKit's constants.
+    let name = unsafe {
+        if dark {
+            NSAppearanceNameDarkAqua
+        } else {
+            NSAppearanceNameAqua
+        }
+    };
+    ui.window
+        .setAppearance(NSAppearance::appearanceNamed(name).as_deref());
+    let view = ui.window.contentView()?;
     let bounds = view.bounds();
     let bitmap = view.bitmapImageRepForCachingDisplayInRect(bounds)?;
     view.cacheDisplayInRect_toBitmapImageRep(bounds, &bitmap);
@@ -345,8 +390,46 @@ fn text_width(string: &str, attributes: &NSDictionary<NSAttributedStringKey, Any
     }
 }
 
-/// Draws the graph into `bounds`: the legend with now, average and peak above, the axis's labels
-/// left, the lines, and the values under the pointer.
+/// Text that must be read, but less than the figures: the label colour, a little lighter, which keeps
+/// well above 4.5:1 against the window in light and dark mode.
+fn quiet() -> Retained<NSColor> {
+    NSColor::labelColor().colorWithAlphaComponent(0.72)
+}
+
+/// A line's name in the legend and the readout.
+fn title(line: Line) -> &'static str {
+    match line {
+        Line::Sent => "Sent",
+        Line::Received => "Received",
+        Line::Total => "Total",
+        Line::ExitNode => "Exit node",
+    }
+}
+
+/// What VoiceOver reads for the graph: the span, then each line's now, average and peak.
+fn summary(graph: &Graph) -> String {
+    let now = graph.samples.last().map_or(0, |s| s.at);
+    let shown = window(&graph.samples, now, graph.span);
+    let span = SPANS
+        .iter()
+        .find(|(s, _)| *s == graph.span)
+        .map_or("", |(_, l)| l);
+    let mut out = format!("Traffic over the last {span}, in Mbit/s.");
+    for line in Line::ALL {
+        let s = stats(shown, line);
+        out.push_str(&format!(
+            " {}: now {}, average {}, peak {}.",
+            title(line),
+            rate(s.current),
+            rate(s.average),
+            rate(s.peak)
+        ));
+    }
+    out
+}
+
+/// Draws the graph into `bounds`: the legend, a table of now, average and peak, above; the axis's
+/// labels left; the lines; and the values under the pointer in a box.
 fn draw(graph: &Graph, bounds: NSRect) {
     let plot = NSRect::new(
         NSPoint::new(LEFT, BOTTOM),
@@ -357,27 +440,33 @@ fn draw(graph: &Graph, bounds: NSRect) {
     );
     NSColor::windowBackgroundColor().setFill();
     NSBezierPath::fillRect(bounds);
-    let small = attributes(10.0, &NSColor::secondaryLabelColor());
+    let small = attributes(11.0, &quiet());
+    let body = attributes(12.0, &NSColor::labelColor());
     let now = graph.samples.last().map_or(0, |s| s.at);
     let shown = window(&graph.samples, now, graph.span);
     let top = axis_top(stats(shown, Line::Total).peak);
 
-    // Grid and its labels.
-    NSColor::separatorColor().setStroke();
+    // Grid and its labels: plain numbers, the unit once at the top.
     for i in 0..=4 {
         let y = plot.origin.y + plot.size.height * f64::from(i) / 4.0;
+        // Each time: drawing text sets the colour.
+        NSColor::separatorColor().setStroke();
         NSBezierPath::strokeLineFromPoint_toPoint(
             NSPoint::new(plot.origin.x, y),
             NSPoint::new(plot.origin.x + plot.size.width, y),
         );
-        let label = if i == 0 {
-            "0".to_owned()
-        } else {
-            format!("{} Mbit/s", rate(top * f64::from(i) / 4.0))
-        };
+        let label = tick(top * f64::from(i) / 4.0);
         let width = text_width(&label, &small);
-        text(&label, NSPoint::new(LEFT - width - 6.0, y - 6.0), &small);
+        text(&label, NSPoint::new(LEFT - width - 8.0, y - 7.0), &small);
     }
+    text(
+        "Mbit/s",
+        NSPoint::new(
+            LEFT - text_width("Mbit/s", &small) - 8.0,
+            plot.origin.y + plot.size.height + 8.0,
+        ),
+        &small,
+    );
     let span = SPANS
         .iter()
         .find(|(s, _)| *s == graph.span)
@@ -394,10 +483,15 @@ fn draw(graph: &Graph, bounds: NSRect) {
         &small,
     );
 
-    // The lines: total first, so the others are drawn over it.
+    // The lines: total first and dashed, so it reads apart from the others where they meet.
     for line in [Line::Total, Line::Received, Line::Sent, Line::ExitNode] {
         let path = NSBezierPath::bezierPath();
-        path.setLineWidth(if line == Line::Total { 1.0 } else { 1.5 });
+        path.setLineWidth(1.5);
+        if line == Line::Total {
+            let dash: [f64; 2] = [4.0, 3.0];
+            // SAFETY: the pattern holds the two values counted, and outlives the call.
+            unsafe { path.setLineDash_count_phase(dash.as_ptr(), 2, 0.0) };
+        }
         let size = (plot.size.width, plot.size.height);
         let mut previous: Option<u64> = None;
         for (sample, (x, y)) in shown
@@ -417,56 +511,74 @@ fn draw(graph: &Graph, bounds: NSRect) {
         path.stroke();
     }
 
-    // The legend: each line's colour, name, and now, average and peak.
+    // The legend: a table with a heading, each line's swatch and name, and the figures right-aligned.
+    let name_x = LEFT + 22.0;
+    let columns = [name_x + 150.0, name_x + 230.0, name_x + 310.0];
+    let right =
+        |label: &str, x: f64, y: f64, attrs: &NSDictionary<NSAttributedStringKey, AnyObject>| {
+            text(label, NSPoint::new(x - text_width(label, attrs), y), attrs);
+        };
     let mut y = bounds.size.height - 22.0;
+    for (heading, x) in ["now", "average", "peak"].into_iter().zip(columns) {
+        right(heading, x, y, &small);
+    }
+    text("Mbit/s", NSPoint::new(name_x, y), &small);
     for line in Line::ALL {
-        let s = stats(shown, line);
-        colour(line).setFill();
-        NSBezierPath::fillRect(NSRect::new(
-            NSPoint::new(LEFT, y + 3.0),
-            NSSize::new(14.0, 4.0),
-        ));
-        let label = format!(
-            "{:<9}  now {:>8}   average {:>8}   peak {:>8}  Mbit/s",
-            line.name(),
-            rate(s.current),
-            rate(s.average),
-            rate(s.peak)
-        );
-        text(
-            &label,
-            NSPoint::new(LEFT + 20.0, y - 2.0),
-            &attributes(11.0, &NSColor::labelColor()),
-        );
         y -= 16.0;
+        let s = stats(shown, line);
+        let swatch = NSBezierPath::bezierPath();
+        swatch.setLineWidth(2.5);
+        if line == Line::Total {
+            let dash: [f64; 2] = [4.0, 3.0];
+            // SAFETY: as for the line above.
+            unsafe { swatch.setLineDash_count_phase(dash.as_ptr(), 2, 0.0) };
+        }
+        swatch.moveToPoint(NSPoint::new(LEFT, y + 8.0));
+        swatch.lineToPoint(NSPoint::new(LEFT + 15.0, y + 8.0));
+        colour(line).setStroke();
+        swatch.stroke();
+        text(title(line), NSPoint::new(name_x, y), &body);
+        for (value, x) in [s.current, s.average, s.peak].into_iter().zip(columns) {
+            right(&rate(value), x, y, &body);
+        }
     }
 
-    // The values under the pointer.
+    // The values under the pointer, in a box at the top of the graph.
     if let Some(x) = graph.hover
         && let Some(sample) = sample_at(shown, now, graph.span, plot.size.width, x)
     {
-        NSColor::tertiaryLabelColor().setStroke();
+        NSColor::secondaryLabelColor().setStroke();
         let at = plot.origin.x + x;
         NSBezierPath::strokeLineFromPoint_toPoint(
             NSPoint::new(at, plot.origin.y),
             NSPoint::new(at, plot.origin.y + plot.size.height),
         );
         let label = format!(
-            "{} s ago: sent {}, received {}, total {}, exit node {} Mbit/s",
+            "{} s ago    Sent {}   Received {}   Total {}   Exit node {}  Mbit/s",
             now - sample.at,
             rate(sample.mbits(Line::Sent)),
             rate(sample.mbits(Line::Received)),
             rate(sample.mbits(Line::Total)),
             rate(sample.mbits(Line::ExitNode))
         );
-        let width = text_width(&label, &small);
-        let left = (at + 6.0)
+        let readout = attributes(11.0, &NSColor::labelColor());
+        let width = text_width(&label, &readout) + 12.0;
+        let left = (at + 8.0)
             .min(plot.origin.x + plot.size.width - width)
             .max(plot.origin.x);
+        let frame = NSRect::new(
+            NSPoint::new(left, plot.origin.y + plot.size.height - 26.0),
+            NSSize::new(width, 20.0),
+        );
+        let box_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(frame, 5.0, 5.0);
+        NSColor::controlBackgroundColor().setFill();
+        box_path.fill();
+        NSColor::separatorColor().setStroke();
+        box_path.stroke();
         text(
             &label,
-            NSPoint::new(left, plot.origin.y + plot.size.height - 14.0),
-            &small,
+            NSPoint::new(frame.origin.x + 6.0, frame.origin.y + 3.0),
+            &readout,
         );
     }
 
@@ -478,6 +590,12 @@ fn draw(graph: &Graph, bounds: NSRect) {
             &small,
         );
     }
+}
+
+/// A figure of the axis: no more decimals than it has, such as `5`, `2.5` or `0.25`.
+fn tick(mbits: f64) -> String {
+    let text = format!("{mbits:.2}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// A rate as the window shows it: two decimals under 10, one under 100, none above.
@@ -501,5 +619,13 @@ mod tests {
         assert_eq!(rate(3.456), "3.46");
         assert_eq!(rate(53.04), "53.0");
         assert_eq!(rate(111.3), "111");
+    }
+
+    #[test]
+    fn ticks_have_no_extra_decimals() {
+        assert_eq!(tick(0.0), "0");
+        assert_eq!(tick(5.0), "5");
+        assert_eq!(tick(2.5), "2.5");
+        assert_eq!(tick(0.25), "0.25");
     }
 }

@@ -2,6 +2,8 @@
 
 mod cli;
 mod edit;
+#[cfg(debug_assertions)]
+mod looks;
 mod menu;
 mod receive;
 mod run;
@@ -19,6 +21,12 @@ fn main() -> ExitCode {
         }
         receive::start();
         taillight_mac_sys::menu_bar::run(menu);
+    }
+    #[cfg(debug_assertions)]
+    if let [command, folder] = args.as_slice()
+        && command == "looks"
+    {
+        looks::run(folder.into());
     }
     match cli::parse(&args) {
         Ok(command) => taillight_mac_sys::off_main::run(move || run::run(command)),

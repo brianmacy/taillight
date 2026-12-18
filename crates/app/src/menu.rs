@@ -75,8 +75,8 @@ impl MenuHandler for AppMenu {
             notification::post(
                 "blocking",
                 "Internet blocked",
-                "No exit node is healthy, so Taillight blocks the internet. Choose Turn Exit Node Off \
-                 in the menu to go direct.",
+                "No exit node is healthy, so Taillight stopped internet traffic. To go online without \
+                 one, choose Turn Exit Node Off in the Taillight menu.",
             );
         }
         let mut state = menu_state(tunnel, notice.as_deref());
@@ -116,7 +116,7 @@ impl MenuHandler for AppMenu {
             MenuAction::SignIn => run::installed()
                 .and_then(|m| run::start_login(&m))
                 .map(|url| {
-                    self.set_notice(url.map(|_| "Finish signing in in the browser".into()));
+                    self.set_notice(url.map(|_| "Continue in your browser to sign in".into()));
                 }),
         };
         match result {
@@ -157,6 +157,11 @@ fn item(title: &str, action: MenuAction) -> MenuEntry {
 fn exit_node_menu(status: &Status) -> MenuEntry {
     let mut entries = Vec::new();
     if let Some(label) = &status.exit_node {
+        let label = if status.blocking {
+            "none is healthy, so the internet is blocked"
+        } else {
+            label.as_str()
+        };
         entries.push(MenuEntry::Item {
             title: format!("In use: {label}"),
             action: MenuAction::ExitNode(status.exit_nodes.clone()),
@@ -185,11 +190,7 @@ fn exit_node_menu(status: &Status) -> MenuEntry {
     }
     for device in offering {
         let title = match candidate(&device.id) {
-            Some(i) => format!(
-                "{} — {}",
-                device.name,
-                cli::score_text(&status.exit_candidates[i])
-            ),
+            Some(i) => format!("{}  {}", device.name, quality(&status.exit_candidates[i])),
             None => device.name.clone(),
         };
         entries.push(MenuEntry::Item {
@@ -205,12 +206,54 @@ fn exit_node_menu(status: &Status) -> MenuEntry {
     }
 }
 
+/// How an exit node is doing, for its menu item: the round trip, and whether it is relayed, loses
+/// packets or failed lately.
+fn quality(c: &taillight_core::ipc::ExitCandidate) -> String {
+    let Some(score) = c.score_ms else {
+        return "not measured yet".into();
+    };
+    let mut parts = vec![format!("{} ms", c.round_trip_ms.unwrap_or(score))];
+    if !c.direct {
+        parts.push("relayed".into());
+    }
+    if c.loss_percent > 0 {
+        parts.push(format!("{}% lost", c.loss_percent));
+    }
+    if c.failed_recently {
+        parts.push("failed recently".into());
+    }
+    parts.join(", ")
+}
+
+/// The first lines of the menu while the tunnel is up: the state in the menu's words, and why it
+/// stopped, if it says, on a line of its own.
+fn state_lines(status: &Status) -> Vec<String> {
+    let state = match status.state {
+        _ if status.blocking => "Internet blocked: no exit node is healthy",
+        State::NeedsLogin => "Signed out",
+        state => cli::state_text(state),
+    };
+    let mut lines = vec![state.to_string()];
+    if !status.problem.is_empty() {
+        lines.push(sentence(&status.problem));
+    }
+    lines
+}
+
+/// `text` with a capital first letter, as a line of the menu starts.
+fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
 /// The last entries before Quit: whether macOS opens Taillight at login; a click turns it over.
 pub fn login_entries(on: bool) -> [MenuEntry; 2] {
     [
         MenuEntry::Separator,
         MenuEntry::Item {
-            title: "Start at Login".into(),
+            title: "Open at Login".into(),
             action: MenuAction::StartAtLogin(!on),
             checked: on,
             enabled: true,
@@ -246,18 +289,19 @@ pub fn menu_state(tunnel: Tunnel, notice: Option<&str>) -> MenuState {
             "",
         ),
         Tunnel::Up(status) => {
-            let mut lines = vec![cli::state_line(&status)];
+            let mut lines = state_lines(&status);
             lines.extend(account(&status).map(str::to_string));
             if let Some(me) = &status.this_device {
                 lines.push(format!("{}  {}", me.name, me.ipv4));
             }
-            if let Some(exit) = &status.exit_node {
+            if let Some(exit) = &status.exit_node
+                && !status.blocking
+            {
                 lines.push(format!("Exit node: {exit}"));
             }
             lines.extend(cli::key_expiry_line(&status, cli::now()));
             let mut entries = Vec::new();
             if status.blocking {
-                lines.insert(1, cli::BLOCKED.to_string());
                 entries.push(item("Turn Exit Node Off", MenuAction::ExitNode(Vec::new())));
                 entries.push(MenuEntry::Separator);
             }
@@ -267,16 +311,25 @@ pub fn menu_state(tunnel: Tunnel, notice: Option<&str>) -> MenuState {
             if status.state == State::Running {
                 entries.extend(device_menus(&status));
                 entries.push(exit_node_menu(&status));
-                entries.push(item("Traffic…", MenuAction::Traffic));
-                entries.push(item("Sign Out", MenuAction::SignOut));
+                entries.push(MenuEntry::Separator);
+                entries.push(item("Show Traffic", MenuAction::Traffic));
+                entries.push(MenuEntry::Separator);
             }
             entries.push(item("Disconnect", MenuAction::Disconnect));
+            if status.state == State::Running {
+                entries.push(item("Sign Out", MenuAction::SignOut));
+            }
             let badge = if status.blocking { "Blocked" } else { "" };
-            (lines, entries, status.state == State::Running, badge)
+            (
+                lines,
+                entries,
+                status.state == State::Running && !status.blocking,
+                badge,
+            )
         }
     };
     if let Some(notice) = notice {
-        lines.push(notice.to_string());
+        lines.push(sentence(notice));
     }
     MenuState {
         lines,
@@ -315,8 +368,7 @@ fn device_menus(status: &Status) -> Vec<MenuEntry> {
     };
     let entry = |d: &Device| MenuEntry::Item {
         title: format!(
-            "{} {}  {}{}",
-            if d.online { "●" } else { "○" },
+            "{}  {}{}",
             d.name,
             d.ipv4,
             if d.online { "" } else { "  offline" }
@@ -348,10 +400,10 @@ fn device_menus(status: &Status) -> Vec<MenuEntry> {
     if status.taildrop {
         let targets = taildrop::targets(status);
         menus.push(MenuEntry::Submenu {
-            title: "Send File…".into(),
+            title: "Send File To".into(),
             entries: if targets.is_empty() {
                 vec![MenuEntry::Item {
-                    title: "No device can take files now".into(),
+                    title: "No device can receive files now".into(),
                     action: MenuAction::Copy(String::new()),
                     checked: false,
                     enabled: false,
@@ -360,7 +412,7 @@ fn device_menus(status: &Status) -> Vec<MenuEntry> {
                 targets
                     .into_iter()
                     .map(|d| MenuEntry::Item {
-                        title: d.name.clone(),
+                        title: format!("{}…", d.name),
                         action: MenuAction::ChooseFiles(d.name.clone()),
                         checked: false,
                         enabled: true,
@@ -438,7 +490,7 @@ mod tests {
         };
         let state = menu_state(
             Tunnel::Up(Box::new(status)),
-            Some("Finish signing in in the browser"),
+            Some("Continue in your browser to sign in"),
         );
         assert!(state.connected);
         assert_eq!(
@@ -447,15 +499,17 @@ mod tests {
                 "Connected",
                 "macbook  100.64.0.1",
                 "Exit node: mini",
-                "Finish signing in in the browser"
+                "Continue in your browser to sign in"
             ]
         );
         assert_eq!(
             state.entries[2..],
             [
-                item("Traffic…", MenuAction::Traffic),
-                item("Sign Out", MenuAction::SignOut),
-                item("Disconnect", MenuAction::Disconnect)
+                MenuEntry::Separator,
+                item("Show Traffic", MenuAction::Traffic),
+                MenuEntry::Separator,
+                item("Disconnect", MenuAction::Disconnect),
+                item("Sign Out", MenuAction::SignOut)
             ]
         );
     }
@@ -505,13 +559,13 @@ mod tests {
                 MenuEntry::Submenu {
                     title: "My Devices".into(),
                     entries: vec![
-                        copy("● mini  100.64.0.1", "100.64.0.1"),
-                        copy("○ nas  100.64.0.3  offline", "100.64.0.3"),
+                        copy("mini  100.64.0.1", "100.64.0.1"),
+                        copy("nas  100.64.0.3  offline", "100.64.0.3"),
                     ],
                 },
                 MenuEntry::Submenu {
                     title: "Network Devices".into(),
-                    entries: vec![copy("● printer  100.64.0.1", "100.64.0.1")],
+                    entries: vec![copy("printer  100.64.0.1", "100.64.0.1")],
                 },
             ]
         );
@@ -539,15 +593,15 @@ mod tests {
         };
         let send = |status: &Status| {
             device_menus(status).into_iter().find(
-                |entry| matches!(entry, MenuEntry::Submenu { title, .. } if title == "Send File…"),
+                |entry| matches!(entry, MenuEntry::Submenu { title, .. } if title == "Send File To"),
             )
         };
         assert_eq!(
             send(&status),
             Some(MenuEntry::Submenu {
-                title: "Send File…".into(),
+                title: "Send File To".into(),
                 entries: vec![MenuEntry::Item {
-                    title: "phone".into(),
+                    title: "phone…".into(),
                     action: MenuAction::ChooseFiles("phone".into()),
                     checked: false,
                     enabled: true,
@@ -583,7 +637,14 @@ mod tests {
         };
         let state = menu_state(Tunnel::Up(Box::new(status)), None);
         assert_eq!(state.badge, "Blocked");
-        assert_eq!(state.lines[1], cli::BLOCKED);
+        assert!(!state.connected, "the icon shows the internet as cut off");
+        assert_eq!(
+            state.lines,
+            [
+                "Internet blocked: no exit node is healthy",
+                "macbook  100.64.0.1"
+            ]
+        );
         assert_eq!(
             state.entries[0],
             item("Turn Exit Node Off", MenuAction::ExitNode(Vec::new()))
@@ -609,20 +670,20 @@ mod tests {
         let state = menu_state(Tunnel::Up(Box::new(expired)), None);
         assert_eq!(
             state.lines,
-            ["Needs sign-in: run `taillight login`: this Mac's key has expired: sign in again"]
+            ["Signed out", "This Mac's key has expired: sign in again"]
         );
         assert_eq!(state.entries[0], item("Sign In…", MenuAction::SignIn));
     }
 
     #[test]
-    fn start_at_login_shows_its_state_and_turns_it_over() {
+    fn open_at_login_shows_its_state_and_turns_it_over() {
         for on in [false, true] {
             let [separator, login] = login_entries(on);
             assert_eq!(separator, MenuEntry::Separator);
             assert_eq!(
                 login,
                 MenuEntry::Item {
-                    title: "Start at Login".into(),
+                    title: "Open at Login".into(),
                     action: MenuAction::StartAtLogin(!on),
                     checked: on,
                     enabled: true,
@@ -719,8 +780,8 @@ mod tests {
         assert_eq!(
             entries[5..],
             [
-                check("pi — score 21 ms (21 ms)", &["pi"], true, true),
-                check("mini — not measured", &["mini"], false, true),
+                check("pi  21 ms", &["pi"], true, true),
+                check("mini  not measured yet", &["mini"], false, true),
             ]
         );
     }

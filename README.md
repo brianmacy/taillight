@@ -48,7 +48,7 @@ stapled: drag Taillight to Applications, open it, and choose *Install* in its me
 
 ## Using it
 
-With no arguments `Taillight` is the menu bar app; it turns *Start at Login* on at its first start, so macOS opens it when you log in; after that only you change it, in the menu or with `taillight login-item on|off`. The menu shows the state, the account, this Mac's name and address and the exit node; *My Devices* and *Network Devices* list the other devices, online or not, and a click copies a device's address. While no exit node is healthy and Taillight blocks the internet, the icon says *Blocked*, Notification Center says so once, and *Turn Exit Node Off* comes first in the menu. The menu says when this Mac's key expires within two weeks; *Sign In…* signs in again with a new key once it has, and *Sign Out* signs out. With a command it is the command line, for example
+With no arguments `Taillight` is the menu bar app; it turns *Open at Login* on at its first start, so macOS opens it when you log in; after that only you change it, in the menu or with `taillight login-item on|off`. The menu shows the state, the account, this Mac's name and address and the exit node; *My Devices* and *Network Devices* list the other devices, online or not, and a click copies a device's address. While no exit node is healthy and Taillight blocks the internet, the icon says *Blocked*, Notification Center says so once, and *Turn Exit Node Off* comes first in the menu. The menu says when this Mac's key expires within two weeks; *Sign In…* signs in again with a new key once it has, and *Sign Out* signs out. With a command it is the command line, for example
 `/Applications/Taillight.app/Contents/MacOS/Taillight status`:
 
 ```text
@@ -56,7 +56,7 @@ install            install the tunnel and its VPN configuration (asks for approv
 up                 connect, and stay connected (at boot, after a drop) until down
 down               disconnect, and stay so
 status [--json]    this Mac, the other devices and the exit node
-traffic [--json]   the last minute's traffic in Mbit/s, all and through the exit node: now, average and peak; the menu's Traffic… draws it
+traffic [--json]   the last minute's traffic in Mbit/s, all and through the exit node: now, average and peak; the menu's Show Traffic draws it
 login              sign in: opens the sign-in page in the browser (also after this Mac's key expired)
 logout             sign out: control expires this Mac's key, and Taillight disconnects
 exit-node NAME...  send everything through the first healthy one of NAME... (names, MagicDNS
@@ -80,7 +80,7 @@ Settings live in `~/Library/Application Support/Taillight/settings.yaml`; see [c
 
 **Taildrop.** While the menu bar app runs and Taillight is connected, your own devices can send files to this Mac: they land
 in `taildrop_folder` (`~/Downloads` unless set; `""` takes none) under their own name, or `name (1).ext` if it is taken, and
-Notification Center says who sent what. *Send File…* in the menu, or `taillight file cp`, sends to them. Only devices of
+Notification Center says who sent what. *Send File To* in the menu, or `taillight file cp`, sends to them. Only devices of
 the same user that have no tags count, both ways; the tailnet must allow Taildrop. A send that fails starts again from the
 beginning.
 

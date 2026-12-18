@@ -1,0 +1,43 @@
+# Design review
+
+Every change to Taillight's UI goes through a design critique, an accessibility review (WCAG 2.1 AA as it
+applies to a Mac app) and a copy review before it ships. Look at it with `taillight looks FOLDER` (debug
+builds only). It writes each sample state's menu as text (`<state>.txt`) and draws the traffic window in
+light and dark mode (`traffic-light.png`, `traffic-dark.png`). Nothing is shown on the screen: the menu is
+written out from the state it is built from, and the window is drawn from one that is never ordered in. The
+devices in it are made up.
+
+## 2026-12-18: the menu, the traffic window, Taildrop
+
+### Menu
+
+| Finding | Change |
+|---|---|
+| Blocked said *Connected* and then a long line saying the opposite, and the exit node line said the same thing a third time | The first line says *Internet blocked: no exit node is healthy*. The exit node line is left out while blocked. The icon shows the network crossed out, next to *Blocked* |
+| Signed out told the user to run `taillight login`, above a *Sign In…* item | *Signed out*. Why, if known, goes on its own line |
+| Exit nodes showed *score 12 ms (8 ms)* and *DERP* | The round trip: *home-nas  8 ms*, *relayed* |
+| ● and ○ before each device: VoiceOver reads them as "black circle" and "white circle", and *offline* already says it | Removed |
+| *Send File…* is a submenu, so it takes no ellipsis; the items open a panel, so they do | *Send File To* ▸ *phone…* |
+| *Traffic…* opens a window and asks nothing | *Show Traffic* |
+| *Start at Login* is not macOS's name for it | *Open at Login*, as in System Settings and `taillight login-item` |
+| *Sign Out* sat between *Traffic…* and *Disconnect* | Grouped: devices and exit node; *Show Traffic*; *Disconnect*, *Sign Out* |
+| Errors started in lower case, as they come from the system | A capital first letter |
+| VoiceOver read only "Taillight" for the icon, whatever the state | "Taillight, connected", "Taillight, not connected", "Taillight, blocked" |
+| *Finish signing in in the browser* | *Continue in your browser to sign in* |
+
+### Traffic window
+
+| Finding | Change |
+|---|---|
+| The legend repeated *now*, *average*, *peak* and *Mbit/s* on every line | A table: one heading row, figures right-aligned |
+| Axis labels repeated *Mbit/s* and mixed *5.00* with *20.0* | Plain figures (*5*, *2.5*), the unit once above the axis |
+| The readout under the pointer ran over the top grid line and the lines | A box at the top of the graph |
+| Small text in the secondary label colour is under 4.5:1 | The label colour, a little lighter; well above 4.5:1 in both modes |
+| *Total* and *exit node* overlap, told apart only by colour | *Total* is dashed, in the graph and the legend |
+| VoiceOver saw nothing in the graph | It reads the span and each line's now, average and peak |
+| Grid lines took the colour of the last label drawn | Drawn in the separator colour each time |
+
+### Not changed
+
+- The status lines at the top of the menu stay disabled items, as in other menu bar apps. VoiceOver reads them.
+- The *Send* panel and the received-file notification read well: *Send files to phone*, *Received NAME*, *From DEVICE, in FOLDER*.

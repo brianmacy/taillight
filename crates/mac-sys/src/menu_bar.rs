@@ -205,9 +205,17 @@ fn show(main: MainThreadMarker, state: &MenuState) {
             } else {
                 ns_string!("network.slash")
             };
+            // VoiceOver reads this for the icon, so it says the state, not just the name.
+            let description = if !state.badge.is_empty() {
+                format!("Taillight, {}", state.badge.to_lowercase())
+            } else if state.connected {
+                "Taillight, connected".to_string()
+            } else {
+                "Taillight, not connected".to_string()
+            };
             let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
                 symbol,
-                Some(ns_string!("Taillight")),
+                Some(&NSString::from_str(&description)),
             );
             if let Some(image) = &image {
                 image.setTemplate(true);
@@ -326,5 +334,130 @@ fn add_entries(
                 menu.addItem(&item);
             }
         }
+    }
+}
+
+/// The menu that [`show`] builds for `state`, as text: the icon, then one line per item, indented per
+/// submenu, with `[off]` for an item that cannot be clicked and `✓` for a checked one. For reviewing the
+/// design and the copy without opening the menu on the screen.
+pub fn outline(state: &MenuState) -> String {
+    fn entries(out: &mut String, list: &[MenuEntry], depth: usize) {
+        let pad = "    ".repeat(depth);
+        for entry in list {
+            match entry {
+                MenuEntry::Separator => out.push_str(&format!("{pad}----\n")),
+                MenuEntry::Submenu {
+                    title,
+                    entries: inner,
+                } => {
+                    out.push_str(&format!("{pad}{title} ▸\n"));
+                    entries(out, inner, depth + 1);
+                }
+                MenuEntry::Item {
+                    title,
+                    checked,
+                    enabled,
+                    ..
+                } => {
+                    let check = if *checked { "✓ " } else { "" };
+                    let off = if *enabled { "" } else { "  [off]" };
+                    out.push_str(&format!("{pad}{check}{title}{off}\n"));
+                }
+            }
+        }
+    }
+    let icon = if state.connected {
+        "network"
+    } else {
+        "network.slash"
+    };
+    let mut out = format!("icon: {icon}, badge: {:?}\n", state.badge);
+    for line in &state.lines {
+        out.push_str(&format!("{line}  [off]\n"));
+    }
+    if !state.lines.is_empty() {
+        out.push_str("----\n");
+    }
+    entries(&mut out, &state.entries, 0);
+    out.push_str("----\nQuit Taillight  ⌘Q\n");
+    out
+}
+
+/// Writes, for reviewing the design, each of `states`' menus as text into `folder` as `<name>.txt` (see
+/// [`outline`]), and the traffic window with `source`'s samples as `traffic-light.png` and
+/// `traffic-dark.png`, then exits. Nothing is shown on the screen: no status item, no window. Call from
+/// `main`, on the main thread.
+pub fn looks(
+    source: impl TrafficSource,
+    states: Vec<(String, MenuState)>,
+    folder: std::path::PathBuf,
+) -> ! {
+    let main = MainThreadMarker::new().expect("on the main thread");
+    NSApplication::sharedApplication(main)
+        .setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    let write = |name: &str, bytes: &[u8]| {
+        let path = folder.join(name);
+        if let Err(e) = std::fs::write(&path, bytes) {
+            eprintln!("{}: {e}", path.display());
+            std::process::exit(1);
+        }
+    };
+    for (name, state) in &states {
+        write(&format!("{name}.txt"), outline(state).as_bytes());
+    }
+    let samples = match source.samples(0) {
+        Ok(samples) => samples,
+        Err(e) => {
+            eprintln!("samples: {e}");
+            std::process::exit(1);
+        }
+    };
+    for dark in [false, true] {
+        let Some(png) = traffic_window::window_png(main, samples.clone(), Some(450.0), dark) else {
+            eprintln!("the traffic window could not be drawn");
+            std::process::exit(1);
+        };
+        write(
+            &format!("traffic-{}.png", if dark { "dark" } else { "light" }),
+            &png,
+        );
+    }
+    std::process::exit(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_outline_follows_the_menu() {
+        let state = MenuState {
+            lines: vec!["Connected".into()],
+            entries: vec![
+                MenuEntry::Submenu {
+                    title: "Exit Node".into(),
+                    entries: vec![MenuEntry::Item {
+                        title: "home-nas".into(),
+                        action: MenuAction::Connect,
+                        checked: true,
+                        enabled: true,
+                    }],
+                },
+                MenuEntry::Separator,
+                MenuEntry::Item {
+                    title: "Disconnect".into(),
+                    action: MenuAction::Disconnect,
+                    checked: false,
+                    enabled: false,
+                },
+            ],
+            connected: true,
+            badge: String::new(),
+        };
+        assert_eq!(
+            outline(&state),
+            "icon: network, badge: \"\"\nConnected  [off]\n----\nExit Node ▸\n    ✓ home-nas\n\
+             ----\nDisconnect  [off]\n----\nQuit Taillight  ⌘Q\n"
+        );
     }
 }
