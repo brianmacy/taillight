@@ -490,3 +490,45 @@ through `taillight-client`), its live test signed with the team's Developer ID a
 answered with the mini's Porthole host, online, and the other two Macs; Tailscale's own app answered that it was not connected.
 That branch merges once Taillight is published. **Restart test (owner):** connect, restart the MacBook, connected before or right
 after logging in; then disconnect, restart, still disconnected (task 6.3).
+
+---
+
+## Phase 7: sign out, approval, key expiry
+
+Go's client (`controlclient/direct.go`, `auto.go`) is the model; nothing upstream yet (checked 2026-12-18). Approval is already
+the fork's `login-approval` (Go's `NeedsMachineAuth`: keep asking, say "needs approval"). Each fork change set is a branch on
+the latest release (`.18`), checked without features and with `--all-features`, with a CHANGELOG entry and a handover note for
+gap-design's release.
+
+### Task 7.1: fork `retry-after`
+
+Capability versions 137 and 147, which the fork already claims: a `429`, or a `503` with `Retry-After`, from `/machine/register`,
+`/machine/map` or a map update is not a failure but a wait. `ts_control`: `Error::RateLimited { retry_after, message }`;
+`retry_after` reads seconds or an HTTP date, and anything missing, not positive or over an hour is 5–10 s at random (Go's
+`parseRateLimitError`). `ts_runtime::control_runner`: waits that long, at most 5 min (`maxRetryWindow`), before the same request
+again, and logs it once at warn. **Tests:** the header's forms; the status codes that count (a `503` without the header does
+not); the runner against the fork's test control: a `429` with `Retry-After: 2` on register, then success after 2 s of paused time.
+
+### Task 7.2: fork `login-states`
+
+- **Sign out** (`TryLogout`): `Device::logout()` sends the register request for the current node key with `Expiry` far in the
+  past (Go's `time.Unix(123, 0)`); control expires the node. Without a connection to control it fails, and the app says so.
+- **A new node key** (Go's `regen`, after expiry or for an interactive login): `tailscale::Config::old_node_key` goes into the
+  register request as `OldNodeKey`; control answers with a sign-in URL and moves the node to the new key once signed in.
+  `PersistState::renew_node_key() -> NodePublicKey` makes a new node key and returns the old public one, keeping the machine and
+  network-lock keys (Go keeps the machine key); `tailscale::save_key_file` writes the state with the same care as loading it.
+- **Tests:** the register request carries `old_node_key` and the past expiry (JSON, against Go's field names); the key file
+  round-trips with a renewed node key and the same machine key; `logout` against the test control.
+
+### Task 7.3: Taillight
+
+- **Sign out:** *Sign Out* in the menu and `taillight logout`: the engine calls `Device::logout()`, renews the node key on
+  disk, and answers; the app then disconnects as `down` does (VPN on demand off). The next `up` asks for a sign-in.
+- **Key expiry:** the engine sees its own key expire (`self_node().expired`, or `NodeKeyExpired` on register) and goes to
+  `NeedsLogin` with the reason "key expired". `taillight login` (or *Sign In…*) then renews the node key on disk, keeps the old
+  public key beside it (`renew.yaml`), and the app restarts the tunnel; the engine registers with `old_node_key`, and the sign-in
+  URL opens. Once signed in, `renew.yaml` goes.
+- **Expiry ahead:** the menu says "Key expires in N days" from 14 days before, as Tailscale's app does.
+- **Tests:** engine phases for an expired self node and for `NodeKeyExpired`; the renew file round trip; menu entries for each
+  state; the CLI's text. **Owner, on the MacBook:** sign out and in again; approval with "Device approval" on in a test tailnet if
+  there is one; key expiry by setting this Mac's key to expire from the admin console (*Temporary: expire key*).
