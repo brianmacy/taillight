@@ -73,6 +73,8 @@ pub enum Response {
         /// Oldest first.
         samples: Vec<crate::traffic::Sample>,
     },
+    /// The tunnel has a new node key for a sign-in and must start again to use it; then ask again.
+    Restart,
     /// Sign in at this URL in a browser.
     NeedsLogin {
         /// The URL to open.
@@ -130,6 +132,10 @@ pub struct Status {
     pub magic_dns_suffix: String,
     /// Why the tunnel stopped, when it stopped on its own; empty otherwise.
     pub problem: String,
+    /// When this device's node key expires, in seconds since the epoch; `None` if it does not or is
+    /// not known. Past means expired: sign in again.
+    #[serde(default)]
+    pub key_expiry: Option<u64>,
 }
 
 /// An exit node as `auto` sees it (ADR 0007).
@@ -321,6 +327,7 @@ mod tests {
             Response::NeedsLogin {
                 url: "https://login.example/a".into(),
             },
+            Response::Restart,
             Response::Error {
                 message: "no".into(),
             },
@@ -357,6 +364,7 @@ mod tests {
                 }],
                 magic_dns_suffix: "example.ts.net".into(),
                 problem: String::new(),
+                key_expiry: None,
             })),
         ] {
             assert_eq!(decode::<Response>(&encode(&response)).unwrap(), response);

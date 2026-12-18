@@ -15,8 +15,9 @@ usage: taillight <command>
   up                 connect, and stay connected (at boot, after a drop) until down
   down               disconnect, and stay so
   status [--json]    this Mac, the other devices and the exit node
-  traffic [--json]   the last minute's traffic in Mbit/s: now, average and peak
-  login              sign in: opens the sign-in page in the browser
+  traffic [--json]   the last minute's traffic in Mbit/s, all and through the exit node: now, average and peak
+  login              sign in: opens the sign-in page in the browser (also after this Mac's key expired)
+  logout             sign out: control expires this Mac's key, and Taillight disconnects
   exit-node NAME...  send everything through the first healthy one of NAME... (names, MagicDNS names,
                      addresses, or auto for any other); see docs/adr/0007-exit-node-failover.md
   exit-node auto     any healthy exit node
@@ -51,6 +52,8 @@ pub enum Command {
     },
     /// Sign in.
     Login,
+    /// Sign out.
+    Logout,
     /// Choose the exit node, or none.
     ExitNode(Vec<String>),
     /// List the exit nodes.
@@ -98,6 +101,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         ["traffic"] => Ok(Command::Traffic { json: false }),
         ["traffic", "--json"] => Ok(Command::Traffic { json: true }),
         ["login"] => Ok(Command::Login),
+        ["logout"] => Ok(Command::Logout),
         ["exit-node", "off"] => Ok(Command::ExitNode(Vec::new())),
         ["exit-node", "list"] => Ok(Command::ExitNodeList),
         ["exit-node", names @ ..]
@@ -143,6 +147,27 @@ pub fn state_line(status: &Status) -> String {
     }
 }
 
+/// How soon this Mac's key expires, from 14 days before, as Tailscale's app says it; `now` in
+/// seconds since the epoch. `None` further ahead, without an expiry, or once expired (the state
+/// says that).
+pub fn key_expiry_line(status: &Status, now: u64) -> Option<String> {
+    const DAY: u64 = 24 * 60 * 60;
+    let left = status.key_expiry?.checked_sub(now).filter(|&s| s > 0)?;
+    match left.div_ceil(DAY) {
+        days if days > 14 => None,
+        1 if left <= 60 * 60 => Some("Key expires within the hour".into()),
+        1 => Some(format!("Key expires in {} hours", left.div_ceil(60 * 60))),
+        days => Some(format!("Key expires in {days} days")),
+    }
+}
+
+/// Seconds since the epoch.
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// The status as text: the state, then one line per device, this Mac first.
 pub fn format_status(status: &Status) -> String {
     let mut out = state_line(status);
@@ -150,6 +175,10 @@ pub fn format_status(status: &Status) -> String {
         let _ = write!(out, ", exit node {exit}");
     }
     out.push('\n');
+    if let Some(line) = key_expiry_line(status, now()) {
+        out.push_str(&line);
+        out.push('\n');
+    }
     let rows: Vec<(&Device, bool)> = status
         .this_device
         .iter()
@@ -291,6 +320,7 @@ mod tests {
             ("traffic", Command::Traffic { json: false }),
             ("traffic --json", Command::Traffic { json: true }),
             ("login", Command::Login),
+            ("logout", Command::Logout),
             ("exit-node mini", Command::ExitNode(vec!["mini".into()])),
             (
                 "exit-node 100.64.0.2",
@@ -450,6 +480,7 @@ mod tests {
         let status = Status {
             state: State::Stopped,
             problem: "control says the node key has expired".into(),
+            key_expiry: None,
             ..Status::default()
         };
         assert_eq!(
@@ -479,6 +510,42 @@ mod tests {
             format_status(&status),
             "Needs sign-in: run `taillight login`\n"
         );
+    }
+
+    #[test]
+    fn key_expiry_from_two_weeks_before() {
+        const DAY: u64 = 24 * 60 * 60;
+        let now = 1_800_000_000;
+        let expiring = |at: Option<u64>| {
+            key_expiry_line(
+                &Status {
+                    key_expiry: at,
+                    ..Status::default()
+                },
+                now,
+            )
+        };
+        assert_eq!(expiring(None), None);
+        assert_eq!(expiring(Some(now + 15 * DAY)), None);
+        assert_eq!(
+            expiring(Some(now + 14 * DAY)).as_deref(),
+            Some("Key expires in 14 days")
+        );
+        assert_eq!(
+            expiring(Some(now + DAY + 1)).as_deref(),
+            Some("Key expires in 2 days")
+        );
+        assert_eq!(
+            expiring(Some(now + 5 * 60 * 60)).as_deref(),
+            Some("Key expires in 5 hours")
+        );
+        assert_eq!(
+            expiring(Some(now + 60)).as_deref(),
+            Some("Key expires within the hour")
+        );
+        // Expired: the state says so.
+        assert_eq!(expiring(Some(now)), None);
+        assert_eq!(expiring(Some(now - DAY)), None);
     }
 
     #[test]

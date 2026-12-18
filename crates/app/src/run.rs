@@ -57,6 +57,11 @@ fn execute(command: Command) -> Result<(), String> {
         Command::Status { json } => status(json),
         Command::Traffic { json } => traffic(json),
         Command::Login => login(),
+        Command::Logout => {
+            sign_out(&installed()?)?;
+            println!("Signed out; `taillight up` and `taillight login` to sign in again");
+            Ok(())
+        }
         Command::ExitNode(names) => {
             let mut settings = load_settings()?;
             settings.exit_nodes = names.clone();
@@ -253,12 +258,48 @@ fn status(json: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Stops the tunnel and starts it again, as after a new node key.
+fn restart(manager: &Manager) -> Result<(), String> {
+    manager.stop()?;
+    // VPN on demand may bring it back up by itself; either way it must go down first.
+    wait_until(CONNECT_WAIT, || manager.status() != VpnStatus::Connected);
+    if manager.status() != VpnStatus::Connected {
+        manager.start()?;
+    }
+    if !wait_until(CONNECT_WAIT, || manager.status() == VpnStatus::Connected) {
+        return Err(format!(
+            "not connected again after {} s: {:?}",
+            CONNECT_WAIT.as_secs(),
+            manager.status()
+        ));
+    }
+    Ok(())
+}
+
+/// Signs out: control expires this Mac's key, then the tunnel disconnects and stays so, as `down`.
+pub(crate) fn sign_out(manager: &Manager) -> Result<(), String> {
+    if manager.status() != VpnStatus::Connected {
+        return Err("signing out needs control: connect first, with `taillight up`".into());
+    }
+    match ask(manager, &Request::Logout)? {
+        Response::Ok => down(manager),
+        Response::Error { message } => Err(message),
+        other => Err(format!("unexpected answer: {other:?}")),
+    }
+}
+
 /// Asks the tunnel for a sign-in and opens the page in the browser. `None` if already signed in.
 pub(crate) fn start_login(manager: &Manager) -> Result<Option<String>, String> {
     if manager.status() != VpnStatus::Connected {
         return Err("connect first: `taillight up`".into());
     }
-    let url = match ask(manager, &Request::Login)? {
+    let mut answer = ask(manager, &Request::Login)?;
+    if answer == Response::Restart {
+        // A new node key, after the old one expired: the tunnel starts again to use it.
+        restart(manager)?;
+        answer = ask(manager, &Request::Login)?;
+    }
+    let url = match answer {
         Response::Ok => return Ok(None),
         Response::NeedsLogin { url } => url,
         Response::Error { message } => return Err(message),

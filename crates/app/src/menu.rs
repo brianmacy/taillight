@@ -78,6 +78,7 @@ impl MenuHandler for AppMenu {
             MenuAction::Install => run::install(),
             MenuAction::Connect => run::up(),
             MenuAction::Disconnect => run::installed().and_then(|m| run::down(&m)),
+            MenuAction::SignOut => run::installed().and_then(|m| run::sign_out(&m)),
             MenuAction::ExitNode(name) => run::load_settings().and_then(|settings| {
                 run::apply(&taillight_core::Settings {
                     exit_nodes: name,
@@ -223,6 +224,7 @@ pub fn menu_state(tunnel: Tunnel, notice: Option<&str>) -> MenuState {
             if let Some(exit) = &status.exit_node {
                 lines.push(format!("Exit node: {exit}"));
             }
+            lines.extend(cli::key_expiry_line(&status, cli::now()));
             let mut entries = Vec::new();
             if status.state == State::NeedsLogin {
                 entries.push(item("Sign In…", MenuAction::SignIn));
@@ -230,6 +232,7 @@ pub fn menu_state(tunnel: Tunnel, notice: Option<&str>) -> MenuState {
             if status.state == State::Running {
                 entries.push(exit_node_menu(&status));
                 entries.push(item("Traffic…", MenuAction::Traffic));
+                entries.push(item("Sign Out", MenuAction::SignOut));
             }
             entries.push(item("Disconnect", MenuAction::Disconnect));
             (lines, entries, status.state == State::Running)
@@ -326,9 +329,34 @@ mod tests {
             state.entries[1..],
             [
                 item("Traffic…", MenuAction::Traffic),
+                item("Sign Out", MenuAction::SignOut),
                 item("Disconnect", MenuAction::Disconnect)
             ]
         );
+    }
+
+    #[test]
+    fn a_key_that_expires_soon_shows_and_an_expired_one_asks_to_sign_in() {
+        let soon = Status {
+            state: State::Running,
+            key_expiry: Some(cli::now() + 3 * 24 * 60 * 60),
+            ..Status::default()
+        };
+        let lines = menu_state(Tunnel::Up(Box::new(soon)), None).lines;
+        assert_eq!(lines, ["Connected", "Key expires in 3 days"]);
+
+        let expired = Status {
+            state: State::NeedsLogin,
+            problem: "this Mac's key has expired: sign in again".into(),
+            key_expiry: Some(cli::now() - 60),
+            ..Status::default()
+        };
+        let state = menu_state(Tunnel::Up(Box::new(expired)), None);
+        assert_eq!(
+            state.lines,
+            ["Needs sign-in: run `taillight login`: this Mac's key has expired: sign in again"]
+        );
+        assert_eq!(state.entries[0], item("Sign In…", MenuAction::SignIn));
     }
 
     #[test]

@@ -46,7 +46,7 @@ run its extension. A Developer ID build is notarized and stapled when `signing.y
 
 ## Using it
 
-With no arguments `Taillight` is the menu bar app; its *Start at Login* has macOS open it when you log in. With a command it is the command line, for example
+With no arguments `Taillight` is the menu bar app; its *Start at Login* has macOS open it when you log in. The menu says when this Mac's key expires within two weeks; *Sign In…* signs in again with a new key once it has, and *Sign Out* signs out. With a command it is the command line, for example
 `/Applications/Taillight.app/Contents/MacOS/Taillight status`:
 
 ```text
@@ -55,7 +55,8 @@ up                 connect, and stay connected (at boot, after a drop) until dow
 down               disconnect, and stay so
 status [--json]    this Mac, the other devices and the exit node
 traffic [--json]   the last minute's traffic in Mbit/s, all and through the exit node: now, average and peak; the menu's Traffic… draws it
-login              sign in: opens the sign-in page in the browser
+login              sign in: opens the sign-in page in the browser (also after this Mac's key expired)
+logout             sign out: control expires this Mac's key, and Taillight disconnects
 exit-node NAME...  send everything through the first healthy one of NAME... (names, MagicDNS
                    names, addresses, or auto for any other); fails over and back by itself
 exit-node auto     any healthy exit node

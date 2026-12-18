@@ -65,6 +65,8 @@ pub enum MenuAction {
     Disconnect,
     /// Sign in in the browser.
     SignIn,
+    /// Sign out: control expires this Mac's key, and the tunnel disconnects.
+    SignOut,
     /// Want these exit nodes, in order: names and `auto`; empty for none.
     ExitNode(Vec<String>),
     /// Open the traffic window.

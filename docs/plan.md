@@ -509,6 +509,10 @@ Capability versions 137 and 147, which the fork already claims: a `429`, or a `5
 again, and logs it once at warn. **Tests:** the header's forms; the status codes that count (a `503` without the header does
 not); the runner against the fork's test control: a `429` with `Retry-After: 2` on register, then success after 2 s of paused time.
 
+**Done (2026-12-18):** fork branch `retry-after` (c0d4233) on `.18`, merged into `app-next`, where `login-approval`'s
+`next_step` gains `Next::Wait`. The test uses real time, since the test control is real sockets: register again after 2 s, the
+stream after 4.
+
 ### Task 7.2: fork `login-states`
 
 - **Sign out** (`TryLogout`): `Device::logout()` sends the register request for the current node key with `Expiry` far in the
@@ -519,6 +523,9 @@ not); the runner against the fork's test control: a `429` with `Retry-After: 2` 
   network-lock keys (Go keeps the machine key); `tailscale::save_key_file` writes the state with the same care as loading it.
 - **Tests:** the register request carries `old_node_key` and the past expiry (JSON, against Go's field names); the key file
   round-trips with a renewed node key and the same machine key; `logout` against the test control.
+
+**Done (2026-12-18):** fork branch `login-states` (af88324) on `.18`, merged into `app-next`. `Device::logout` asks the control
+runner, which answers `LoggedOut::{Yes, Failed}`; a node that is not registered has nothing to expire.
 
 ### Task 7.3: Taillight
 
@@ -532,3 +539,6 @@ not); the runner against the fork's test control: a `429` with `Retry-After: 2` 
 - **Tests:** engine phases for an expired self node and for `NodeKeyExpired`; the renew file round trip; menu entries for each
   state; the CLI's text. **Owner, on the MacBook:** sign out and in again; approval with "Device approval" on in a test tailnet if
   there is one; key expiry by setting this Mac's key to expire from the admin console (*Temporary: expire key*).
+
+**Done (build 74), checked by tests only:** `Phase::KeyExpired`, `Status::key_expiry`, `Response::Restart` and `core::renew`;
+the app restarts the tunnel (`run::restart`). The owner's checks on the MacBook are still to do.

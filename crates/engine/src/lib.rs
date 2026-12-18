@@ -41,6 +41,8 @@ use crate::plan::Peer;
 const CLIENT_NAME: &str = "Taillight";
 /// The node's keys, in the state folder.
 const KEY_FILE: &str = "keys.json";
+/// Why a device whose node key has expired is not connected.
+const KEY_EXPIRED: &str = "this Mac's key has expired: sign in again";
 /// How often the peers are read again; the fork has no netmap watch yet.
 const REFRESH: Duration = Duration::from_secs(5);
 /// How long a login request waits for the engine to reach control.
@@ -97,6 +99,8 @@ enum Phase {
     NeedsLogin(String),
     /// Signed in; an admin of the tailnet has yet to approve the device.
     NeedsApproval,
+    /// This device's node key has expired: a sign-in with a new key is needed (plan, task 7.3).
+    KeyExpired,
     Running,
     Failed(String),
 }
@@ -113,6 +117,8 @@ struct Applied {
 struct Shared {
     os: Arc<dyn Os>,
     device: Device,
+    /// Where the node's keys are, and `renew.yaml` while it moves to a new key.
+    state_dir: std::path::PathBuf,
     settings: Mutex<Settings>,
     phase: watch::Sender<Phase>,
     sender: Mutex<Option<PacketSender>>,
@@ -223,17 +229,20 @@ impl Engine {
             .map_err(|e| format!("can't start the engine's threads: {e}"))?;
         let key_file = state_dir.join(KEY_FILE);
         let host_name = os.host_name();
+        let old_node_key = old_node_key(state_dir);
         let device = runtime
             .block_on(async {
                 let mut config = Config::default_with_key_file(&key_file).await?;
                 config.client_name = Some(CLIENT_NAME.into());
                 config.requested_hostname = host_name;
+                config.old_node_key = old_node_key;
                 Device::new(&config, None).await
             })
             .map_err(|e| format!("the engine did not start: {e}"))?;
         let shared = Arc::new(Shared {
             os,
             device,
+            state_dir: state_dir.to_owned(),
             settings: Mutex::new(settings),
             phase: watch::Sender::new(Phase::Starting),
             sender: Mutex::new(None),
@@ -287,9 +296,19 @@ impl Engine {
             Request::Traffic { since } => Response::Traffic {
                 samples: lock(&self.shared.history).since(since),
             },
+            Request::Login if *self.shared.phase.borrow() == Phase::KeyExpired => {
+                match self
+                    .runtime
+                    .block_on(renew_node_key(&self.shared.state_dir, true))
+                {
+                    Ok(()) => Response::Restart,
+                    Err(message) => Response::Error { message },
+                }
+            }
             Request::Login => login_answer(&self.runtime, &self.shared.phase, LOGIN_WAIT),
-            Request::Logout => Response::Error {
-                message: "signing out comes with a later version".into(),
+            Request::Logout => match self.runtime.block_on(self.logout()) {
+                Ok(()) => Response::Ok,
+                Err(message) => Response::Error { message },
             },
             Request::Apply { settings_yaml } => match Settings::from_yaml(&settings_yaml) {
                 Ok((settings, _)) => {
@@ -311,6 +330,10 @@ impl Engine {
             Phase::Starting => State::Starting,
             Phase::NeedsLogin(_) => State::NeedsLogin,
             Phase::NeedsApproval => State::NeedsMachineAuth,
+            Phase::KeyExpired => {
+                status.problem = KEY_EXPIRED.into();
+                State::NeedsLogin
+            }
             Phase::Running => State::Running,
             Phase::Failed(problem) => {
                 status.problem.clone_from(problem);
@@ -412,10 +435,79 @@ fn login_answer(runtime: &Runtime, phase: &watch::Sender<Phase>, wait: Duration)
             message: "signed in; an admin of the tailnet has to approve this Mac".into(),
         },
         Phase::Running => Response::Ok,
+        // Answered by Engine::message before this; here only if the key expired meanwhile.
+        Phase::KeyExpired => Response::Error {
+            message: KEY_EXPIRED.into(),
+        },
         Phase::Failed(message) => Response::Error { message },
         Phase::Starting => Response::Error {
             message: "control has not answered yet; try again".into(),
         },
+    }
+}
+
+impl Engine {
+    /// Signs out: control expires the node key, and a new one is saved for the next sign-in. The
+    /// app then disconnects.
+    async fn logout(&self) -> Result<(), String> {
+        self.shared
+            .device
+            .logout()
+            .await
+            .map_err(|e| e.to_string())?;
+        renew_node_key(&self.shared.state_dir, false).await?;
+        self.shared
+            .phase
+            .send_replace(Phase::NeedsLogin(String::new()));
+        Ok(())
+    }
+}
+
+/// Saves a new node key in the state folder, keeping the machine key (Go's `regen`). With `keep_old`,
+/// the old public key goes into `renew.yaml`, for the next registration to name; without, any
+/// `renew.yaml` goes, as after signing out the node starts afresh.
+async fn renew_node_key(state_dir: &std::path::Path, keep_old: bool) -> Result<(), String> {
+    let key_file = state_dir.join(KEY_FILE);
+    let mut keys = tailscale::config::load_key_file(&key_file, Default::default())
+        .await
+        .map_err(|e| format!("the keys can't be read: {e}"))?;
+    let old = keys.renew_node_key();
+    let renew = state_dir.join(taillight_core::renew::FILE);
+    if keep_old {
+        std::fs::write(&renew, taillight_core::renew::to_yaml(&old.to_string()))
+            .map_err(|e| format!("can't write {}: {e}", renew.display()))?;
+    } else {
+        forget_old_node_key(state_dir);
+    }
+    tailscale::config::save_key_file(&key_file, &keys)
+        .await
+        .map_err(|e| format!("the new key can't be saved: {e}"))?;
+    tracing::info!(%old, keep_old, "saved a new node key; it is used from the next start");
+    Ok(())
+}
+
+/// The node key this node is moving away from, from `renew.yaml`, if there is one.
+fn old_node_key(state_dir: &std::path::Path) -> Option<tailscale::keys::NodePublicKey> {
+    let path = state_dir.join(taillight_core::renew::FILE);
+    let text = std::fs::read_to_string(&path).ok()?;
+    let parsed = taillight_core::renew::from_yaml(&text)
+        .and_then(|key| key.parse().map_err(|_| format!("{key} is not a node key")));
+    match parsed {
+        Ok(key) => Some(key),
+        Err(message) => {
+            tracing::warn!(%message, "the old node key is left out");
+            None
+        }
+    }
+}
+
+/// Removes `renew.yaml`: the node has moved to its new key, or starts afresh.
+fn forget_old_node_key(state_dir: &std::path::Path) {
+    let path = state_dir.join(taillight_core::renew::FILE);
+    match std::fs::remove_file(&path) {
+        Ok(()) => tracing::info!("signed in with the new node key"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!(error = %e, "can't remove {}", path.display()),
     }
 }
 
@@ -427,13 +519,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 async fn bring_up(shared: Arc<Shared>) {
     if let Err(message) = connect(&shared).await {
         tracing::error!(%message, "the engine stopped");
-        shared.phase.send_replace(Phase::Failed(message));
+        if *shared.phase.borrow() != Phase::KeyExpired {
+            shared.phase.send_replace(Phase::Failed(message));
+        }
     }
 }
 
 async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
     let text = |e: tailscale::Error| e.to_string();
     sign_in(shared).await?;
+    // Signed in with the new key: control has moved the node to it.
+    forget_old_node_key(&shared.state_dir);
     let PacketTunnel {
         sender,
         mut receiver,
@@ -536,6 +632,11 @@ async fn sign_in(shared: &Arc<Shared>) -> Result<(), String> {
         };
         match result {
             Ok(()) => return Ok(()),
+            Err(tailscale::Error::NodeKeyExpired) => {
+                tracing::warn!("this Mac's node key has expired: sign in again");
+                shared.phase.send_replace(Phase::KeyExpired);
+                return Err(KEY_EXPIRED.into());
+            }
             Err(e) if is_final(&e) => return Err(e.to_string()),
             Err(e) => {
                 tracing::warn!(error = %e, "signing in failed; trying again");
@@ -766,6 +867,20 @@ async fn ping_candidates(shared: Arc<Shared>) {
 async fn refresh(shared: &Shared) -> Result<(), String> {
     let text = |e: tailscale::Error| e.to_string();
     let me = shared.device.self_node().await.map_err(text)?;
+    if me.expired
+        && shared.phase.send_if_modified(|phase| {
+            let running = *phase == Phase::Running;
+            if running {
+                *phase = Phase::KeyExpired;
+            }
+            running
+        })
+    {
+        tracing::warn!("this Mac's node key has expired: sign in again");
+    }
+    let key_expiry = me
+        .node_key_expiry
+        .and_then(|at| u64::try_from(at.as_second()).ok());
     let peers: Vec<Peer> = shared
         .device
         .peers()
@@ -889,6 +1004,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         exit_candidates,
         exit_nodes: settings.exit_nodes.clone(),
         magic_dns_suffix: magic_dns_suffix.unwrap_or_default(),
+        key_expiry,
         ..plan::status(
             State::Running,
             Some(me.device),
@@ -1075,6 +1191,38 @@ mod tests {
             Response::NeedsLogin {
                 url: "https://login.example/a".into()
             }
+        );
+    }
+
+    /// A new node key keeps the machine key; the old public key waits in `renew.yaml` until the
+    /// sign-in with the new one, and signing out leaves none.
+    #[tokio::test]
+    async fn a_new_node_key_and_the_old_one_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join(KEY_FILE);
+        let load = || tailscale::config::load_key_file(&key_file, Default::default());
+        let before = load().await.unwrap();
+        assert!(old_node_key(dir.path()).is_none());
+
+        renew_node_key(dir.path(), true).await.unwrap();
+        let after = load().await.unwrap();
+        assert_ne!(after.node_key.as_bytes(), before.node_key.as_bytes());
+        assert_eq!(after.machine_key.as_bytes(), before.machine_key.as_bytes());
+        assert_eq!(
+            old_node_key(dir.path()),
+            Some(before.node_key.import().public)
+        );
+
+        forget_old_node_key(dir.path());
+        assert!(old_node_key(dir.path()).is_none());
+
+        renew_node_key(dir.path(), true).await.unwrap();
+        renew_node_key(dir.path(), false).await.unwrap();
+        assert!(old_node_key(dir.path()).is_none());
+        let signed_out = load().await.unwrap();
+        assert_eq!(
+            signed_out.machine_key.as_bytes(),
+            before.machine_key.as_bytes()
         );
     }
 

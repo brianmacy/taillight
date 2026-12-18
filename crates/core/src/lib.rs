@@ -6,6 +6,7 @@ pub mod dns;
 pub mod icmp;
 pub mod ipc;
 pub mod magic_dns;
+pub mod renew;
 pub mod routes;
 pub mod settings;
 pub mod traffic;
