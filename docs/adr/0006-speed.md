@@ -54,9 +54,9 @@ longest batch, batches of up to 125 packets (one TCP window).
 The first download right after `up` was slow both times (26.7 Mbit/s): the peer was reached directly only 12 s after the start,
 so the download went through DERP. Fixed below.
 
-Build 47, on the fork's `.14`: downloads from homenas at 97.5 and 93.7 Mbit/s, 16–18% CPU, 35 MB; the first download after `up`
+Build 47, on the fork's `.14`: downloads from a NAS on the tailnet at 97.5 and 93.7 Mbit/s, 16–18% CPU, 35 MB; the first download after `up`
 is no longer slow. After an idle spell, 3 of 6 trials stayed on DERP for 5 s (0 of 3 on build 36 with `path-sooner`): open in
-the fork, see ADR 0004. Build 51, on `.15` (2026-12-16): all peers direct within 20 s. Against homenas, 3 runs:
+the fork, see ADR 0004. Build 51, on `.15` (2026-12-16): all peers direct within 20 s. Against the NAS, 3 runs:
 
 | Run | Warm round trip | Download | CPU, memory |
 |---|---|---|---|

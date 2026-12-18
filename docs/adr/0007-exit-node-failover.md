@@ -121,7 +121,7 @@ stays in use. It has no preference list and no direct fallback. Its blackhole wi
 
 ### Live, 2026-12-16
 
-With minimac-jetkvm (1.106.6) as the only exit node: its kernel has no netfilter, so it forwards nothing (Tailscale's health:
+With a JetKVM (Tailscale 1.106.6) as the only exit node: its kernel has no netfilter, so it forwards nothing (Tailscale's health:
 "create table ... protocol not supported"). A curl to an outside site every 5 s with a 3 s timeout:
 
 | Build | Chosen to failed | What else |
@@ -174,10 +174,10 @@ logs at error after 120 s without a word from control, and the home region chang
 passing a flow it already has state for, so the next run kills those states after loading (`pfctl -k`) and is checked by that
 log line. Exit-node behaviour without control or DERP is also still to do.
 
-Build 74, 2026-12-18 12:36–12:39 ET, the same cut-off with states killed and exit node homenas (direct) under `block`: the exit
+Build 74, 2026-12-18 12:36–12:39 ET, the same cut-off with states killed and exit node the NAS (direct) under `block`: the exit
 node held and the NAS, JetKVM and iPhone stayed reachable, but the mini fell back to DERP at 12:36:13 and could not be reached
 until 12:39:57, after the unload. Its last pong came about 5 s into the cut-off, and the log kept no debug lines. Build 77
-reran it at 14:00–14:04 (exit node homenas) and 14:06–14:10 (none) with `debug_log` on for path discovery: everything held both
+reran it at 14:00–14:04 (exit node the NAS) and 14:06–14:10 (none) with `debug_log` on for path discovery: everything held both
 times. One sample at 14:00:19 lost the mini, JetKVM and iPhone together when they went inactive and their path search restarted,
 and direct paths came back without DERP 9–12 s later. A fork test (`direct-without-derp`) also keeps a direct path for 40 s
 after the relay is cut. **Not reproduced; watch for it.** If it recurs, keep `debug_log` on (`ts_runtime::path_discoverer`,
