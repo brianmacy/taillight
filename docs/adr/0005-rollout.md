@@ -27,6 +27,10 @@
 
 Any failure goes back to Tailscale's app on the MacBook, a fix, and the soak starts again.
 
+**Started 2026-12-18 14:44 ET** on build 79, after the restart test. Tailscale's app was removed from the MacBook that day
+(its extension uninstalled at that restart), so Taillight is its only client; going back now means reinstalling Tailscale's
+app. The soak ends 2026-12-25 14:44 ET at the earliest.
+
 ## The mini's safety net
 
 - **Porthole's host on the mini has its own Tailscale node** (`rdd`, [Porthole ADR 0003](https://github.com/brianmacy/porthole/blob/main/docs/adr/0003-tailscale-node-in-the-host.md)).

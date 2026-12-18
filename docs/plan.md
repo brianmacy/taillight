@@ -52,7 +52,7 @@ Each phase ends with a test that shows it works. Points marked **owner** need th
 | 5 | Fork `dns-config`, `exit-node-dns`; MagicDNS and split DNS in the engine | resolver tests on real sockets; names resolve on the MacBook | |
 | 6 | Menu complete, start at login, connect at boot, sleep/wake, network changes; Porthole asks through `taillight-client` (decided 2026-12-16, in place of Go-format `status --json`/`whois --json`); the traffic window | Porthole's viewer finds the mini through Taillight; restart test | Done 2026-12-18 (builds 68–79) |
 | 7 | Fork `login-states`, `retry-after`: sign out, approval, key expiry | fork tests on the register state machine; sign out and in on the MacBook | |
-| 8 | Switch the MacBook, 7-day soak | ADR 0005's soak table | **owner** |
+| 8 | Switch the MacBook, 7-day soak | ADR 0005's soak table | **owner**; soak started 2026-12-18 14:44 ET (build 79) |
 | 9 | Fork `peerapi-taildrop`; Taildrop in app and CLI | send a file each way between the MacBook and a phone | |
 | 10 | Notarized disk image, updates; the mini | ADR 0005's safety net tried on the MacBook; then the mini | **owner** |
 
