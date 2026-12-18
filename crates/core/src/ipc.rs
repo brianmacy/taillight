@@ -40,6 +40,11 @@ pub enum Request {
         /// Seconds since the epoch; 0 for all that are kept.
         since: u64,
     },
+    /// Advertise the menu bar app's PeerAPI on this port, or none (Taildrop).
+    PeerApi {
+        /// The port on this device's tailnet addresses.
+        port: Option<u16>,
+    },
 }
 
 impl Request {
@@ -56,6 +61,7 @@ impl Request {
             Request::Logout => "logout",
             Request::Apply { .. } => "apply",
             Request::Traffic { .. } => "traffic",
+            Request::PeerApi { .. } => "peerapi",
         }
     }
 }
@@ -140,6 +146,12 @@ pub struct Status {
     /// until one is, or the exit node is turned off.
     #[serde(default)]
     pub blocking: bool,
+    /// Whether the tailnet lets this device send and take files (Taildrop).
+    #[serde(default)]
+    pub taildrop: bool,
+    /// The PeerAPI port this device advertises, as the menu bar app told the tunnel.
+    #[serde(default)]
+    pub peerapi_port: Option<u16>,
 }
 
 /// An exit node as `auto` sees it (ADR 0007).
@@ -208,6 +220,41 @@ pub struct Device {
     /// without it can't connect.
     #[serde(default)]
     pub post_quantum: bool,
+    /// Whether it has tags, so it acts as them and not as its user.
+    #[serde(default)]
+    pub tagged: bool,
+    /// The port of its PeerAPI, through which it takes files (Taildrop), if it runs one.
+    #[serde(default)]
+    pub peerapi_port: Option<u16>,
+    /// Whether it may only reach this device's PeerAPI unsigned, as a device shared in from another
+    /// tailnet does: it may not send files.
+    #[serde(default)]
+    pub unsigned_peer_api_only: bool,
+}
+
+impl Default for Device {
+    fn default() -> Self {
+        Device {
+            id: String::new(),
+            name: String::new(),
+            dns_name: String::new(),
+            ipv4: Ipv4Addr::UNSPECIFIED,
+            ipv6: Ipv6Addr::UNSPECIFIED,
+            online: false,
+            exit_node_option: false,
+            subnet_routes: Vec::new(),
+            key: String::new(),
+            os: String::new(),
+            app: String::new(),
+            user_id: 0,
+            cur_addr: String::new(),
+            relay: String::new(),
+            post_quantum: false,
+            tagged: false,
+            peerapi_port: None,
+            unsigned_peer_api_only: false,
+        }
+    }
 }
 
 /// A message as sent: the version, then the body.
@@ -285,6 +332,9 @@ mod tests {
             cur_addr: String::new(),
             relay: String::new(),
             post_quantum: true,
+            tagged: false,
+            peerapi_port: Some(41000),
+            unsigned_peer_api_only: false,
         }
     }
 
@@ -294,6 +344,8 @@ mod tests {
             Request::Status,
             Request::Login,
             Request::Logout,
+            Request::PeerApi { port: Some(41000) },
+            Request::PeerApi { port: None },
             Request::Apply {
                 settings_yaml: "exit_node: \"\"\n".into(),
             },
@@ -370,6 +422,8 @@ mod tests {
                 problem: String::new(),
                 key_expiry: None,
                 blocking: true,
+                taildrop: true,
+                peerapi_port: Some(41000),
             })),
         ] {
             assert_eq!(decode::<Response>(&encode(&response)).unwrap(), response);

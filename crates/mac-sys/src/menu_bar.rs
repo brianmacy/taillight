@@ -9,8 +9,8 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSControlStateValueOn, NSImage, NSMenu,
-    NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSStatusBar, NSStatusItem,
-    NSVariableStatusItemLength,
+    NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSStatusBar,
+    NSStatusItem, NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, ns_string};
 
@@ -78,6 +78,16 @@ pub enum MenuAction {
     Copy(String),
     /// Have macOS open Taillight at login, or not.
     StartAtLogin(bool),
+    /// Choose files in an Open panel to send to this device: the menu bar asks, then hands on
+    /// [`MenuAction::SendFiles`].
+    ChooseFiles(String),
+    /// Send these files to this device (Taildrop).
+    SendFiles {
+        /// The device's name.
+        target: String,
+        /// The files.
+        files: Vec<std::path::PathBuf>,
+    },
 }
 
 /// The app's side of the menu, and where the traffic window gets its samples. All are called on
@@ -124,6 +134,16 @@ define_class!(
                 copy(text);
                 return;
             }
+            let action = match action {
+                MenuAction::ChooseFiles(target) => {
+                    let files = choose_files(self.mtm(), &target);
+                    if files.is_empty() {
+                        return;
+                    }
+                    MenuAction::SendFiles { target, files }
+                }
+                other => other,
+            };
             thread::spawn(move || handler.act(action));
         }
     }
@@ -226,6 +246,28 @@ fn show(main: MainThreadMarker, state: &MenuState) {
         menu.addItem(&quit);
         ui.item.setMenu(Some(&menu));
     });
+}
+
+/// The files the user chooses in an Open panel to send to `target`; none if they cancel.
+fn choose_files(main: MainThreadMarker, target: &str) -> Vec<std::path::PathBuf> {
+    NSApplication::sharedApplication(main).activate();
+    let panel = NSOpenPanel::openPanel(main);
+    panel.setCanChooseFiles(true);
+    panel.setCanChooseDirectories(false);
+    panel.setAllowsMultipleSelection(true);
+    panel.setPrompt(Some(&NSString::from_str("Send")));
+    panel.setMessage(Some(&NSString::from_str(&format!(
+        "Send files to {target}"
+    ))));
+    if panel.runModal() != NSModalResponseOK {
+        return Vec::new();
+    }
+    panel
+        .URLs()
+        .iter()
+        .filter_map(|url| url.path())
+        .map(|path| std::path::PathBuf::from(path.to_string()))
+        .collect()
 }
 
 /// Puts `text` on the general pasteboard, as Copy does.

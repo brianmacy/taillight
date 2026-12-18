@@ -142,6 +142,8 @@ struct Shared {
     from_beyond: AtomicU64,
     /// Whether the Mac sleeps, and whether its networks are settled.
     rest: Mutex<Rest>,
+    /// The menu bar app's PeerAPI port, as advertised (Taildrop).
+    peerapi_port: Mutex<Option<u16>>,
 }
 
 /// The Mac's sleep, as macOS tells the tunnel, and its own networks, as last seen.
@@ -258,6 +260,7 @@ impl Engine {
             busy_at: Mutex::new(tokio::time::Instant::now()),
             subnet_routes: Mutex::new(Vec::new()),
             from_beyond: AtomicU64::new(0),
+            peerapi_port: Mutex::new(None),
             rest: Mutex::new(Rest::default()),
             history: Mutex::default(),
         });
@@ -312,6 +315,20 @@ impl Engine {
                 Ok(()) => Response::Ok,
                 Err(message) => Response::Error { message },
             },
+            Request::PeerApi { port } => {
+                match self
+                    .runtime
+                    .block_on(self.shared.device.set_peerapi_port(port))
+                {
+                    Ok(()) => {
+                        *lock(&self.shared.peerapi_port) = port;
+                        Response::Ok
+                    }
+                    Err(e) => Response::Error {
+                        message: format!("the PeerAPI can't be advertised: {e}"),
+                    },
+                }
+            }
             Request::Apply { settings_yaml } => match Settings::from_yaml(&settings_yaml) {
                 Ok((settings, _)) => {
                     debug_log::set(&settings.debug_log);
@@ -866,6 +883,10 @@ async fn ping_candidates(shared: Arc<Shared>) {
     shared.refresh.notify_one();
 }
 
+/// The node capability with which the tailnet lets a device send and take files (Go's
+/// `tailcfg.CapabilityFileSharing`).
+const FILE_SHARING: &str = "https://tailscale.com/cap/file-sharing";
+
 /// Reads the peers again, applies what changed, and updates the status.
 async fn refresh(shared: &Shared) -> Result<(), String> {
     let text = |e: tailscale::Error| e.to_string();
@@ -881,6 +902,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
     {
         tracing::warn!("this Mac's node key has expired: sign in again");
     }
+    let taildrop = me.node_capabilities.contains_key(FILE_SHARING);
     let key_expiry = me
         .node_key_expiry
         .and_then(|at| u64::try_from(at.as_second()).ok());
@@ -1009,6 +1031,8 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         magic_dns_suffix: magic_dns_suffix.unwrap_or_default(),
         key_expiry,
         blocking: plan.blocking,
+        taildrop,
+        peerapi_port: *lock(&shared.peerapi_port),
         ..plan::status(
             State::Running,
             Some(me.device),
@@ -1107,6 +1131,9 @@ fn peer(node: &NodeInfo) -> Peer {
             cur_addr: String::new(),
             relay: String::new(),
             post_quantum: node.uses_hybrid_handshakes(),
+            tagged: !node.tags.is_empty(),
+            peerapi_port: node.peerapi_port,
+            unsigned_peer_api_only: node.unsigned_peer_api_only,
         },
         subnet_routes,
     }

@@ -22,6 +22,7 @@ taillight-core = { version = "0.1.0", path = "crates/core" }
 taillight-mac-sys = { version = "0.1.0", path = "crates/mac-sys" }
 taillight-engine = { version = "0.1.0", path = "crates/engine" }
 taillight-client = { version = "0.1.0", path = "crates/client" }
+taillight-taildrop = { version = "0.1.0", path = "crates/taildrop" }
 # The fork, branch app-next, beside this repository until pushing it is approved; then a git tag.
 # Post-quantum only, the fork's default since `.14`: the classical WireGuard handshake is not in the program
 # (ADR 0004). No crate may turn on the fork's `classical-fallback`; the engine's test `post_quantum` fails to
@@ -33,6 +34,11 @@ ts_keys = { path = "../tsr-app-fork/crates/utils/ts_keys" }
 ts_packet = { path = "../tsr-app-fork/crates/utils/ts_packet" }
 
 block2 = "0.6.2"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 dispatch2 = "0.3.1"
 ipnet = { version = "2.11", features = ["serde"] }
 libc = "0.2"

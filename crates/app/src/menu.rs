@@ -5,6 +5,7 @@ use std::sync::{Mutex, PoisonError};
 use taillight_core::{
     ipc::{Device, State, Status},
     settings::AUTO,
+    taildrop,
 };
 use taillight_mac_sys::{
     login_item,
@@ -102,7 +103,15 @@ impl MenuHandler for AppMenu {
                 })
             }),
             // The menu bar opens the window and copies itself, on the main thread.
-            MenuAction::Traffic | MenuAction::Copy(_) => Ok(()),
+            MenuAction::Traffic | MenuAction::Copy(_) | MenuAction::ChooseFiles(_) => Ok(()),
+            MenuAction::SendFiles { target, files } => {
+                self.set_notice(Some(format!("Sending to {target}…")));
+                run::installed()
+                    .and_then(|m| run::ask_status(&m))
+                    .and_then(|status| run::send_files(&status, &target, &files))
+                    .and_then(|results| sent_line(&target, &results))
+                    .map(|line| notification::post("taildrop-sent", &line, ""))
+            }
             MenuAction::StartAtLogin(on) => login_item::set(on),
             MenuAction::SignIn => run::installed()
                 .and_then(|m| run::start_login(&m))
@@ -286,6 +295,17 @@ fn account(status: &Status) -> Option<&str> {
 
 /// *My Devices*, this user's other devices, then *Network Devices*, everyone else's, if any. Each
 /// says whether it is online; a click copies its address.
+/// What sending said: how many files went, or the first failure.
+fn sent_line(target: &str, results: &[Result<u64, String>]) -> Result<String, String> {
+    if let Some(Err(message)) = results.iter().find(|result| result.is_err()) {
+        return Err(message.clone());
+    }
+    Ok(match results.len() {
+        1 => format!("Sent a file to {target}"),
+        n => format!("Sent {n} files to {target}"),
+    })
+}
+
 fn device_menus(status: &Status) -> Vec<MenuEntry> {
     let mine = |d: &&Device| {
         status
@@ -325,6 +345,30 @@ fn device_menus(status: &Status) -> Vec<MenuEntry> {
             entries: others.into_iter().map(entry).collect(),
         });
     }
+    if status.taildrop {
+        let targets = taildrop::targets(status);
+        menus.push(MenuEntry::Submenu {
+            title: "Send File…".into(),
+            entries: if targets.is_empty() {
+                vec![MenuEntry::Item {
+                    title: "No device can take files now".into(),
+                    action: MenuAction::Copy(String::new()),
+                    checked: false,
+                    enabled: false,
+                }]
+            } else {
+                targets
+                    .into_iter()
+                    .map(|d| MenuEntry::Item {
+                        title: d.name.clone(),
+                        action: MenuAction::ChooseFiles(d.name.clone()),
+                        checked: false,
+                        enabled: true,
+                    })
+                    .collect()
+            },
+        });
+    }
     menus
 }
 
@@ -353,6 +397,7 @@ mod tests {
             cur_addr: String::new(),
             relay: String::new(),
             post_quantum: true,
+            ..Default::default()
         }
     }
 
@@ -469,6 +514,60 @@ mod tests {
                     entries: vec![copy("● printer  100.64.0.1", "100.64.0.1")],
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn send_file_lists_own_devices_that_take_files() {
+        let status = Status {
+            state: State::Running,
+            this_device: Some(Device { user_id: 7, ..me() }),
+            peers: vec![
+                Device {
+                    user_id: 7,
+                    peerapi_port: Some(41000),
+                    ..peer("phone", true, false)
+                },
+                Device {
+                    user_id: 8,
+                    peerapi_port: Some(41000),
+                    ..peer("theirs", true, false)
+                },
+            ],
+            taildrop: true,
+            ..Status::default()
+        };
+        let send = |status: &Status| {
+            device_menus(status).into_iter().find(
+                |entry| matches!(entry, MenuEntry::Submenu { title, .. } if title == "Send File…"),
+            )
+        };
+        assert_eq!(
+            send(&status),
+            Some(MenuEntry::Submenu {
+                title: "Send File…".into(),
+                entries: vec![MenuEntry::Item {
+                    title: "phone".into(),
+                    action: MenuAction::ChooseFiles("phone".into()),
+                    checked: false,
+                    enabled: true,
+                }],
+            })
+        );
+        assert_eq!(
+            send(&Status {
+                taildrop: false,
+                ..status
+            }),
+            None
+        );
+        assert_eq!(
+            sent_line("phone", &[Ok(1), Ok(2)]),
+            Ok("Sent 2 files to phone".to_string())
+        );
+        assert_eq!(
+            sent_line("phone", &[Ok(1), Err("no".into())]),
+            Err("no".into())
         );
     }
 

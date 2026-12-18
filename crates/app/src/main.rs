@@ -3,6 +3,7 @@
 mod cli;
 mod edit;
 mod menu;
+mod receive;
 mod run;
 
 use std::process::ExitCode;
@@ -16,6 +17,7 @@ fn main() -> ExitCode {
         if let Err(message) = run::offer_login() {
             menu.set_notice(Some(message));
         }
+        receive::start();
         taillight_mac_sys::menu_bar::run(menu);
     }
     match cli::parse(&args) {

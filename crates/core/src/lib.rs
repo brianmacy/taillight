@@ -10,6 +10,7 @@ pub mod magic_dns;
 pub mod renew;
 pub mod routes;
 pub mod settings;
+pub mod taildrop;
 pub mod traffic;
 pub mod tunnel_settings;
 pub mod udp;

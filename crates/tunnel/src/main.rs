@@ -190,6 +190,7 @@ mod tests {
             Request::Apply {
                 settings_yaml: String::new(),
             },
+            Request::PeerApi { port: Some(1) },
         ] {
             let Response::Error { message } = answer(&handler, &request) else {
                 panic!("{} answered", request.name())

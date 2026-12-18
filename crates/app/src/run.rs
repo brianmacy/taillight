@@ -12,6 +12,7 @@ use taillight_core::{
     ipc::{self, Request, Response, State, Status},
     login_offer,
     settings::LoadError,
+    taildrop,
     traffic::Sample,
 };
 use taillight_mac_sys::{
@@ -107,6 +108,28 @@ fn execute(command: Command) -> Result<(), String> {
             println!("Open at Login {}", if on { "on" } else { "off" });
             Ok(())
         }
+        Command::FileTargets => {
+            let status = ask_status(&installed()?)?;
+            let targets = taildrop::targets(&status);
+            if !status.taildrop {
+                println!("The tailnet does not allow Taildrop for this Mac");
+            } else if targets.is_empty() {
+                println!("No device can take files now");
+            }
+            for device in targets {
+                println!("{}\t{}", device.name, device.ipv4);
+            }
+            Ok(())
+        }
+        Command::FileCp { files, target } => {
+            let status = ask_status(&installed()?)?;
+            let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+            for (file, result) in files.iter().zip(send_files(&status, &target, &files)?) {
+                let bytes = result?;
+                println!("{}: {bytes} bytes sent to {target}", file.display());
+            }
+            Ok(())
+        }
         Command::Version => {
             println!("taillight {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -127,6 +150,27 @@ pub(crate) fn load_settings() -> Result<Settings, String> {
         Err(LoadError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::defaults()),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
+}
+
+/// Sends `files` one after another to the device `target` names, through the tunnel, and returns
+/// each one's size or why it failed.
+pub(crate) fn send_files(
+    status: &Status,
+    target: &str,
+    files: &[PathBuf],
+) -> Result<Vec<Result<u64, String>>, String> {
+    let device = taildrop::find_target(status, target)
+        .ok_or_else(|| format!("{target} can't take files now: see `taillight file targets`"))?;
+    let port = device.peerapi_port.ok_or("no PeerAPI")?;
+    let address = std::net::SocketAddr::from((device.ipv4, port));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(files
+        .iter()
+        .map(|file| runtime.block_on(taillight_taildrop::send(address, file)))
+        .collect())
 }
 
 /// Turns Open at Login on at the menu bar app's first start; after that only the user changes it.
@@ -161,7 +205,7 @@ pub(crate) fn installed() -> Result<Manager, String> {
         .ok_or_else(|| "Taillight is not installed: run `taillight install`".to_string())
 }
 
-fn ask(manager: &Manager, request: &Request) -> Result<Response, String> {
+pub(crate) fn ask(manager: &Manager, request: &Request) -> Result<Response, String> {
     let answer = manager.send(&ipc::encode(request))?;
     ipc::decode(&answer).map_err(|e| e.to_string())
 }

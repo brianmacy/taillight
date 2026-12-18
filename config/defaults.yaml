@@ -4,6 +4,7 @@ when_no_exit_node: block # block or direct, while exit nodes are wanted and none
 auto_switch: when_idle   # when_idle or never: auto moves to a clearly better node only while traffic is quiet
 accept_routes: true      # use other devices' subnet routes
 accept_dns: true         # use the tailnet's DNS settings and MagicDNS
+taildrop_folder: ~/Downloads  # where files sent to this Mac go; "" takes none
 bypass:                  # goes directly while an exit node is on
   - local                # the networks this Mac is on, as "Allow local network access"
   - 17.0.0.0/8           # Apple (APPLE-WWNET, whois 2026-12-16)

@@ -585,6 +585,13 @@ advertises no port, so nothing can send.
   `Device::peer_capabilities(src)` asks it against this node's own addresses.
 - CHANGELOG "Added (Rust API)".
 
+**As built (2026-12-18):** narrowed to what Taildrop between the user's own devices needs, which is all the owner's
+tailnet uses: `Device::set_peerapi_port(Option<u16>)` (a retained bus message, so a restarted control runner keeps it)
+advertises `peerapi4` and `peerapi6`; `Node::peerapi_port` and `Node::unsigned_peer_api_only`. `caps_granted` and
+`peer_capabilities` (other users' and tagged devices, through `CapGrant`) are left for a later change set: the fork drops
+application rules when it converts the packet filter, so it needs them kept beside the filter first. Until then Taillight
+sends to and takes files from only this user's own untagged devices.
+
 **Tests:**
 - `Hostinfo` JSON with `Services` in Go's form;
 - `Node::peerapi` from a map response with and without services;
@@ -625,6 +632,20 @@ advertises no port, so nothing can send.
 - `file cp` parsing;
 - targets from a status;
 - send against the 9.2 server on `127.0.0.1`, both ends real.
+
+**As built (2026-12-18), tasks 9.2 and 9.3:**
+- New crate `taillight-taildrop`: `serve` (hyper HTTP/1; `PUT /v0/put/<name>` into a hidden temporary file in the folder,
+  renamed to a free name once whole, so a sender that drops leaves nothing; `GET` on the same path answers `[]`, nothing to
+  resume; `403` for a refused sender, `400` for a bad name) and `send` (streams the file with `Content-Length`).
+- `core::taildrop`: `valid_name`, `free_name`, `folder`, `may_send`, `targets`, `find_target`. One setting,
+  `taildrop_folder` (`~/Downloads`; empty takes nothing), in place of the planned `taildrop: {receive, folder}`.
+- IPC: `Device::{tagged, peerapi_port, unsigned_peer_api_only}`, `Status::{taildrop, peerapi_port}` (the tailnet's
+  `https://tailscale.com/cap/file-sharing` on this node, and the port advertised), `Request::PeerApi { port }`.
+- App: `receive.rs` reads the status every 5 s and serves on this Mac's tailnet IPv4 while connected, moving with the
+  address and the setting, and tells the tunnel the port again whenever its status lacks it (a restarted tunnel has
+  forgotten it). Received files are announced in Notification Center, not in a menu line. *Send File…* is a submenu of the
+  targets; a click opens an Open panel (`mac-sys`, `NSOpenPanel`) and sends the chosen files one after another.
+- CLI: `file cp FILE... DEVICE`, `file targets`.
 
 **Owner check:** a file each way between the MacBook and the iPhone, and one that is too big for the phone's storage to
 see it refused cleanly.

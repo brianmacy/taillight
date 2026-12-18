@@ -130,6 +130,7 @@ pub(crate) mod tests {
                 cur_addr: String::new(),
                 relay: String::new(),
                 post_quantum: true,
+                ..Default::default()
             },
             subnet_routes: routes.iter().map(|r| r.parse().unwrap()).collect(),
         }

@@ -30,6 +30,8 @@ usage: taillight <command>
   routes on|off      use other devices' subnet routes
   dns on|off         use the tailnet's DNS settings
   login-item on|off  open the menu bar app at login
+  file cp FILE... DEVICE  send files to one of your devices (Taildrop)
+  file targets       the devices files can be sent to
   version            this build's version";
 
 /// A command of the command line.
@@ -67,6 +69,15 @@ pub enum Command {
     Dns(bool),
     /// Open the menu bar app at login, or not.
     LoginItem(bool),
+    /// Send files to a device.
+    FileCp {
+        /// The files.
+        files: Vec<String>,
+        /// The device: a name or an address.
+        target: String,
+    },
+    /// List the devices files can be sent to.
+    FileTargets,
     /// Print the version.
     Version,
 }
@@ -127,6 +138,11 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         ["login-item", word] if on_off(word).is_some() => {
             Ok(Command::LoginItem(on_off(word) == Some(true)))
         }
+        ["file", "targets"] => Ok(Command::FileTargets),
+        ["file", "cp", files @ .., target] if !files.is_empty() => Ok(Command::FileCp {
+            files: files.iter().map(ToString::to_string).collect(),
+            target: target.to_string(),
+        }),
         ["version"] => Ok(Command::Version),
         _ => Err(USAGE.to_string()),
     }
@@ -362,6 +378,14 @@ mod tests {
             ("dns off", Command::Dns(false)),
             ("login-item on", Command::LoginItem(true)),
             ("login-item off", Command::LoginItem(false)),
+            ("file targets", Command::FileTargets),
+            (
+                "file cp a.jpg b.pdf phone",
+                Command::FileCp {
+                    files: vec!["a.jpg".into(), "b.pdf".into()],
+                    target: "phone".into(),
+                },
+            ),
             ("version", Command::Version),
         ];
         for (line, command) in cases {
@@ -371,7 +395,15 @@ mod tests {
 
     #[test]
     fn wrong_command_lines_get_the_usage() {
-        for line in ["", "help", "status --yaml", "exit-node", "up now"] {
+        for line in [
+            "",
+            "help",
+            "status --yaml",
+            "exit-node",
+            "up now",
+            "file cp phone",
+            "file",
+        ] {
             assert_eq!(parse(&args(line)), Err(USAGE.to_string()), "{line:?}");
         }
         assert!(parse(&["exit-node".into(), "  ".into()]).is_err());
@@ -395,6 +427,7 @@ mod tests {
             cur_addr: String::new(),
             relay: String::new(),
             post_quantum: true,
+            ..Default::default()
         }
     }
 

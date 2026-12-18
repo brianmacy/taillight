@@ -82,6 +82,8 @@ pub struct Settings {
     /// Log targets whose debug lines go to the system log too, such as
     /// `ts_runtime::path_discoverer`: for finding a fault, not for every day.
     pub debug_log: Vec<String>,
+    /// Where files sent to this Mac go (Taildrop), with `~` for the home folder; empty takes none.
+    pub taildrop_folder: String,
 }
 
 /// The file as written, before it is checked.
@@ -98,6 +100,7 @@ struct File {
     bypass: Option<Vec<String>>,
     exit_node_resolvers: Option<Vec<String>>,
     debug_log: Option<Vec<String>>,
+    taildrop_folder: Option<String>,
 }
 
 /// Why a settings file can't be used.
@@ -207,6 +210,12 @@ impl Settings {
                 .or(defaults.accept_routes)
                 .unwrap_or(true),
             accept_dns: file.accept_dns.or(defaults.accept_dns).unwrap_or(true),
+            taildrop_folder: file
+                .taildrop_folder
+                .or(defaults.taildrop_folder)
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
             debug_log: file
                 .debug_log
                 .unwrap_or_default()
@@ -284,6 +293,11 @@ impl Settings {
             out,
             "accept_dns: {}  # use the tailnet's DNS settings and MagicDNS",
             self.accept_dns
+        );
+        let _ = writeln!(
+            out,
+            "taildrop_folder: {}  # where files sent to this Mac go; \"\" takes none",
+            quoted(&self.taildrop_folder)
         );
         if self.bypass.is_empty() {
             out.push_str("bypass: []  # goes directly while an exit node is on\n");
@@ -437,6 +451,7 @@ mod tests {
                 accept_routes: true,
                 accept_dns: true,
                 debug_log: vec![],
+                taildrop_folder: "~/Downloads".into(),
                 bypass: vec![
                     BypassEntry::Local,
                     net("17.0.0.0/8"),

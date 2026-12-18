@@ -17,3 +17,5 @@ workspace = true
 serde_json.workspace = true
 taillight-core.workspace = true
 taillight-mac-sys.workspace = true
+taillight-taildrop.workspace = true
+tokio = { workspace = true, features = ["rt"] }

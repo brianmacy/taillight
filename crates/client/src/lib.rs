@@ -185,6 +185,7 @@ mod tests {
             cur_addr: String::new(),
             relay: String::new(),
             post_quantum: true,
+            ..Default::default()
         }
     }
 

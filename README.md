@@ -69,10 +69,18 @@ bypass reload      apply the settings file after editing it by hand
 routes on|off      use other devices' subnet routes
 dns on|off         use the tailnet's DNS settings and MagicDNS
 login-item on|off  open the menu bar app at login
+file cp FILE... DEVICE  send files to one of your devices (Taildrop)
+file targets       the devices files can be sent to now
 version            this build's version
 ```
 
 Settings live in `~/Library/Application Support/Taillight/settings.yaml`; see [config/defaults.yaml](config/defaults.yaml).
+
+**Taildrop.** While the menu bar app runs and Taillight is connected, your own devices can send files to this Mac: they land
+in `taildrop_folder` (`~/Downloads` unless set; `""` takes none) under their own name, or `name (1).ext` if it is taken, and
+Notification Center says who sent what. *Send File…* in the menu, or `taillight file cp`, sends to them. Only devices of
+the same user that have no tags count, both ways; the tailnet must allow Taildrop. A send that fails starts again from the
+beginning.
 
 **DNS.** With `dns on`, macOS asks `100.100.100.100` for the tailnet's names, its split-DNS domains and its reverse zones; other
 names stay with the Mac's own resolvers. While an exit node is on, or when the tailnet overrides local DNS, every name is asked
