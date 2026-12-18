@@ -482,3 +482,11 @@ reads this Mac's real interfaces. Switching Wi-Fi, hotspot and Ethernet is check
 **Without control and DERP** (ADR 0007, build 68, 2026-12-17): with new connections to both blocked for 4 minutes, peers,
 SSH and direct paths kept working and Taillight stayed connected. To do: the same with connections already open cut too
 (the pf states killed), and with an exit node set.
+
+### Phase 6 result (2026-12-18)
+
+**Porthole's viewer finds the mini through Taillight:** Porthole's branch `viewer-tailnets` (the `taillight` feature, asking
+through `taillight-client`), its live test signed with the team's Developer ID and run against build 68 on the MacBook: Taillight
+answered with the mini's Porthole host, online, and the other two Macs; Tailscale's own app answered that it was not connected.
+That branch merges once Taillight is published. **Restart test (owner):** connect, restart the MacBook, connected before or right
+after logging in; then disconnect, restart, still disconnected (task 6.3).
