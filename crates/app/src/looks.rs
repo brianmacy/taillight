@@ -9,7 +9,7 @@ use taillight_core::{
     traffic::Sample,
 };
 use taillight_mac_sys::{
-    menu_bar::{self, MenuState},
+    menu_bar::{self, MenuAction, MenuHandler, MenuState},
     traffic_window::TrafficSource,
 };
 
@@ -118,8 +118,17 @@ impl TrafficSource for SampleTraffic {
     }
 }
 
-/// Writes the menus and the traffic window into `folder`; does not return.
-pub fn run(folder: PathBuf) -> ! {
+impl MenuHandler for SampleTraffic {
+    fn state(&self) -> MenuState {
+        MenuState::default()
+    }
+
+    fn act(&self, _: MenuAction) {}
+}
+
+/// Writes the menus and the traffic window into `folder`, off-screen, or with `on_screen` opens each
+/// once on the screen and captures it; only the states named in `only`, if any. Does not return.
+pub fn run(folder: PathBuf, on_screen: bool, only: &[String]) -> ! {
     let blocked = Status {
         exit_node: Some("none of home-nas, auto is healthy".into()),
         exit_node_id: None,
@@ -159,5 +168,12 @@ pub fn run(folder: PathBuf) -> ! {
             ),
         ),
     ];
+    let states = states
+        .into_iter()
+        .filter(|(name, _)| only.is_empty() || only.contains(name))
+        .collect();
+    if on_screen {
+        menu_bar::looks_on_screen(SampleTraffic, states, only.is_empty(), folder)
+    }
     menu_bar::looks(SampleTraffic, states, folder)
 }

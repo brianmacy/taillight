@@ -23,10 +23,11 @@ fn main() -> ExitCode {
         taillight_mac_sys::menu_bar::run(menu);
     }
     #[cfg(debug_assertions)]
-    if let [command, folder] = args.as_slice()
+    if let [command, folder, rest @ ..] = args.as_slice()
         && command == "looks"
     {
-        looks::run(folder.into());
+        let on_screen = rest.first().is_some_and(|a| a == "--on-screen");
+        looks::run(folder.into(), on_screen, &rest[usize::from(on_screen)..]);
     }
     match cli::parse(&args) {
         Ok(command) => taillight_mac_sys::off_main::run(move || run::run(command)),

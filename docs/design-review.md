@@ -4,7 +4,9 @@ Every change to Taillight's UI goes through a design critique, an accessibility 
 applies to a Mac app) and a copy review before it ships. Look at it with `taillight looks FOLDER` (debug
 builds only). It writes each sample state's menu as text (`<state>.txt`) and draws the traffic window in
 light and dark mode (`traffic-light.png`, `traffic-dark.png`). Nothing is shown on the screen: the menu is
-written out from the state it is built from, and the window is drawn from one that is never ordered in. The
+written out from the state it is built from, and the window is drawn from one that is never ordered in.
+`taillight looks FOLDER --on-screen [STATE...]` opens the real traffic window, then the real menu for each
+state, once each, and captures only Taillight's own windows by number, never the screen behind them. The
 devices in it are made up.
 
 ## 2026-12-18: the menu, the traffic window, Taildrop

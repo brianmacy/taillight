@@ -425,6 +425,127 @@ pub fn looks(
     std::process::exit(0)
 }
 
+/// For reviewing the design on the screen, once: if `traffic`, opens the real traffic window with `handler`'s samples
+/// and saves it as `traffic.png`, closes it, then opens the real menu for each of `states` in turn and
+/// saves each as `<name>.png`, the menu's own window alone, and exits. Only Taillight's own windows
+/// are captured; nothing else is opened. Call from `main`, on the main thread.
+pub fn looks_on_screen(
+    handler: impl MenuHandler,
+    states: Vec<(String, MenuState)>,
+    traffic: bool,
+    folder: std::path::PathBuf,
+) -> ! {
+    let main = MainThreadMarker::new().expect("on the main thread");
+    let app = NSApplication::sharedApplication(main);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let handler: Arc<dyn MenuHandler> = Arc::new(handler);
+    let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+    let target = Target::new(main, handler.clone());
+    UI.with(|ui| *ui.borrow_mut() = Some(Ui { item, target }));
+    thread::spawn(move || {
+        let on_main = |f: Box<dyn FnOnce(MainThreadMarker) + Send>| {
+            let (done, wait) = std::sync::mpsc::channel();
+            DispatchQueue::main().exec_async(move || {
+                f(MainThreadMarker::new().expect("main queue"));
+                let _ = done.send(());
+            });
+            let _ = wait.recv();
+        };
+        if traffic {
+            let traffic = handler.clone();
+            on_main(Box::new(move |main| traffic_window::open(main, traffic)));
+            thread::sleep(Duration::from_secs(2));
+            let shot = folder.clone();
+            on_main(Box::new(move |main| {
+                let app = NSApplication::sharedApplication(main);
+                for window in app.windows().iter() {
+                    if window.isVisible() && window.level() == 0 {
+                        capture(
+                            &shot.join("traffic.png"),
+                            &["-l", &window.windowNumber().to_string()],
+                        );
+                        window.close();
+                    }
+                }
+            }));
+        }
+        for (name, state) in states {
+            on_main(Box::new(move |main| {
+                show(main, &state);
+                // From a timer, not this block: the menu's tracking runs the main queue, which this
+                // block holds.
+                let block =
+                    block2::RcBlock::new(|_: std::ptr::NonNull<objc2_foundation::NSTimer>| {
+                        UI.with(|ui| {
+                            let ui = ui.borrow();
+                            let main = MainThreadMarker::new().expect("main thread");
+                            if let Some(button) = ui.as_ref().and_then(|ui| ui.item.button(main)) {
+                                // SAFETY: a click without a sender, as the user's own.
+                                unsafe { button.performClick(None) };
+                            }
+                        });
+                    });
+                // SAFETY: the block lives as long as the timer, which fires once.
+                let timer = unsafe {
+                    objc2_foundation::NSTimer::timerWithTimeInterval_repeats_block(
+                        0.05, false, &block,
+                    )
+                };
+                // SAFETY: the main run loop, on the main thread, in the common modes.
+                unsafe {
+                    objc2_foundation::NSRunLoop::mainRunLoop()
+                        .addTimer_forMode(&timer, objc2_foundation::NSRunLoopCommonModes);
+                }
+            }));
+            thread::sleep(Duration::from_millis(600));
+            let shot = folder.join(format!("{name}.png"));
+            on_main(Box::new(move |main| {
+                if let Some(number) = menu_window(main) {
+                    capture(&shot, &["-l", &number.to_string()]);
+                } else {
+                    eprintln!("{}: the menu did not open", shot.display());
+                }
+                UI.with(|ui| {
+                    if let Some(menu) = ui.borrow().as_ref().and_then(|ui| ui.item.menu(main)) {
+                        menu.cancelTracking();
+                    }
+                });
+            }));
+            // Long enough for the menu to fade out before the next one opens.
+            thread::sleep(Duration::from_millis(800));
+        }
+        std::process::exit(0);
+    });
+    app.run();
+    std::process::exit(0)
+}
+
+/// The open menu's window number: this app's largest visible window above the normal level. Captured
+/// by number, it shows the menu alone, nothing of what lies behind it.
+fn menu_window(main: MainThreadMarker) -> Option<isize> {
+    let app = NSApplication::sharedApplication(main);
+    app.windows()
+        .iter()
+        .filter(|w| w.isVisible() && w.level() > 0)
+        .max_by(|a, b| {
+            let (a, b) = (a.frame().size, b.frame().size);
+            (a.width * a.height).total_cmp(&(b.width * b.height))
+        })
+        .map(|w| w.windowNumber())
+}
+
+/// Runs `screencapture` without its sound or the window's shadow into `path`.
+fn capture(path: &std::path::Path, how: &[&str]) {
+    let status = std::process::Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-o"])
+        .args(how)
+        .arg(path)
+        .status();
+    if !matches!(status, Ok(s) if s.success()) {
+        eprintln!("{}: screencapture failed: {status:?}", path.display());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
