@@ -21,6 +21,10 @@ pub struct Sample {
     pub sent_packets: u64,
     /// Packets the tunnel gave this Mac.
     pub received_packets: u64,
+    /// Of the bytes either way, those to or from beyond the tailnet and its subnet routes: through the
+    /// exit node. Absent from an older extension's answer.
+    #[serde(default)]
+    pub exit_node_bytes: u64,
 }
 
 /// The last [`KEPT`] samples, oldest first.
@@ -54,11 +58,13 @@ pub enum Line {
     Received,
     /// Both.
     Total,
+    /// Both, through the exit node.
+    ExitNode,
 }
 
 impl Line {
-    /// All three, in the legend's order.
-    pub const ALL: [Line; 3] = [Line::Sent, Line::Received, Line::Total];
+    /// All of them, in the legend's order.
+    pub const ALL: [Line; 4] = [Line::Sent, Line::Received, Line::Total, Line::ExitNode];
 
     /// Its name in the legend.
     pub fn name(self) -> &'static str {
@@ -66,6 +72,7 @@ impl Line {
             Line::Sent => "sent",
             Line::Received => "received",
             Line::Total => "total",
+            Line::ExitNode => "exit node",
         }
     }
 }
@@ -77,6 +84,7 @@ impl Sample {
             Line::Sent => self.sent_bytes,
             Line::Received => self.received_bytes,
             Line::Total => self.sent_bytes.saturating_add(self.received_bytes),
+            Line::ExitNode => self.exit_node_bytes,
         };
         bytes as f64 * 8.0 / 1e6
     }
@@ -212,6 +220,17 @@ mod tests {
             }
         );
         assert_eq!(stats(&[], Line::Received), Stats::default());
+        let through = Sample {
+            exit_node_bytes: 1_000_000,
+            ..mbit(103, 2.0, 30.0)
+        };
+        assert_eq!(through.mbits(Line::ExitNode), 8.0);
+        // An older extension's sample has no exit-node count.
+        let old: Sample = serde_json::from_str(
+            r#"{"at":1,"sent_bytes":2,"received_bytes":3,"sent_packets":1,"received_packets":1}"#,
+        )
+        .unwrap();
+        assert_eq!(old.exit_node_bytes, 0);
         // The last two seconds up to 102: 101 and 102.
         assert_eq!(window(&series, 102, 2), &series[1..]);
         assert_eq!(window(&series, 102, 60).len(), 3);

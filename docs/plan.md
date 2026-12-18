@@ -444,7 +444,9 @@ statistics from a fixed series (the drawing itself is checked by eye).
 `mac-sys/src/traffic_window.rs`: *Traffic…* in the menu while connected. The legend gives now, average and peak; 1 min, 5 min,
 15 min and 1 h to choose from; the values under the pointer; a gap where the tunnel was down; system colours, so light and dark
 mode both work. The example `traffic_window` draws a fixed series into PNGs, which is how the drawing was checked, in both modes.
-Not yet: by peer, and tailnet vs. exit node.
+Tailnet vs. exit node (build 71): a fourth line, *exit node*, counts the bytes either way whose far end is beyond the
+tailnet and its subnet routes (`routes::{from_beyond, to_beyond}`); the tailnet's share is the total less it. By peer is left
+out: the engine sees packets, not which peer carries them, so it would need counts from the fork.
 
 ### Task 6.2: start at login
 

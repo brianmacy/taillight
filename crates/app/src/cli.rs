@@ -483,19 +483,21 @@ mod tests {
 
     #[test]
     fn traffic_table() {
-        let mbit = |at: u64, sent: u64, received: u64| Sample {
+        let mbit = |at: u64, sent: u64, received: u64, exit_node: u64| Sample {
             at,
             sent_bytes: sent * 125_000,
             received_bytes: received * 125_000,
+            exit_node_bytes: exit_node * 125_000,
             ..Sample::default()
         };
-        let samples = [mbit(1, 1, 10), mbit(2, 3, 50), mbit(3, 2, 30)];
+        let samples = [mbit(1, 1, 10, 0), mbit(2, 3, 50, 40), mbit(3, 2, 30, 20)];
         assert_eq!(
             format_traffic(&samples),
             "The last 3 s, in Mbit/s\n                       now   average      peak\n\
              sent                  2.00      2.00      3.00\n\
              received             30.00     30.00     50.00\n\
-             total                32.00     32.00     53.00\n"
+             total                32.00     32.00     53.00\n\
+             exit node            20.00     20.00     40.00\n"
         );
         assert_eq!(format_traffic(&[]), "No traffic counted yet\n");
     }

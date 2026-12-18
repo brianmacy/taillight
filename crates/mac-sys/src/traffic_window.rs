@@ -42,7 +42,7 @@ const REFRESH: Duration = Duration::from_secs(1);
 /// Room around the graph, in points: left for the axis's labels, top for the legend.
 const LEFT: f64 = 64.0;
 const RIGHT: f64 = 16.0;
-const TOP: f64 = 64.0;
+const TOP: f64 = 80.0;
 const BOTTOM: f64 = 28.0;
 
 /// Where the window gets its samples: those after `since`, in seconds since the epoch.
@@ -313,6 +313,7 @@ fn colour(line: Line) -> Retained<NSColor> {
         Line::Sent => NSColor::systemBlueColor(),
         Line::Received => NSColor::systemGreenColor(),
         Line::Total => NSColor::systemOrangeColor(),
+        Line::ExitNode => NSColor::systemPurpleColor(),
     }
 }
 
@@ -394,7 +395,7 @@ fn draw(graph: &Graph, bounds: NSRect) {
     );
 
     // The lines: total first, so the others are drawn over it.
-    for line in [Line::Total, Line::Received, Line::Sent] {
+    for line in [Line::Total, Line::Received, Line::Sent, Line::ExitNode] {
         let path = NSBezierPath::bezierPath();
         path.setLineWidth(if line == Line::Total { 1.0 } else { 1.5 });
         let size = (plot.size.width, plot.size.height);
@@ -426,7 +427,7 @@ fn draw(graph: &Graph, bounds: NSRect) {
             NSSize::new(14.0, 4.0),
         ));
         let label = format!(
-            "{:<8}  now {:>8}   average {:>8}   peak {:>8}  Mbit/s",
+            "{:<9}  now {:>8}   average {:>8}   peak {:>8}  Mbit/s",
             line.name(),
             rate(s.current),
             rate(s.average),
@@ -451,11 +452,12 @@ fn draw(graph: &Graph, bounds: NSRect) {
             NSPoint::new(at, plot.origin.y + plot.size.height),
         );
         let label = format!(
-            "{} s ago: sent {}, received {}, total {} Mbit/s",
+            "{} s ago: sent {}, received {}, total {}, exit node {} Mbit/s",
             now - sample.at,
             rate(sample.mbits(Line::Sent)),
             rate(sample.mbits(Line::Received)),
-            rate(sample.mbits(Line::Total))
+            rate(sample.mbits(Line::Total)),
+            rate(sample.mbits(Line::ExitNode))
         );
         let width = text_width(&label, &small);
         let left = (at + 6.0)

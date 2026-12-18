@@ -306,6 +306,7 @@ mod tests {
             received_bytes: u64::MAX,
             sent_packets: u64::MAX,
             received_packets: u64::MAX,
+            exit_node_bytes: u64::MAX,
         };
         let answer = Response::Traffic {
             samples: vec![big; crate::traffic::KEPT],
@@ -330,6 +331,7 @@ mod tests {
                     received_bytes: 90_000,
                     sent_packets: 3,
                     received_packets: 60,
+                    exit_node_bytes: 20_000,
                 }],
             },
             Response::Status(Box::new(Status {

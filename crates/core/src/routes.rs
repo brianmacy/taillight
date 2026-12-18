@@ -20,20 +20,34 @@ pub const TAILNET_V6: Ipv6Net =
 /// Whether an IP packet came from beyond the tailnet and its subnet routes: while an exit node is
 /// in use, only the exit node can have sent it, so it shows the node forwards (ADR 0007).
 pub fn from_beyond(packet: &[u8], subnet_routes: &[IpNet]) -> bool {
-    let source: IpAddr = match packet.first().map(|b| b >> 4) {
+    address(packet, 12, 8).is_some_and(|source| beyond(source, subnet_routes))
+}
+
+/// Whether an IP packet goes beyond the tailnet and its subnet routes: through the exit node.
+pub fn to_beyond(packet: &[u8], subnet_routes: &[IpNet]) -> bool {
+    address(packet, 16, 24).is_some_and(|destination| beyond(destination, subnet_routes))
+}
+
+/// The address at `v4` in an IPv4 header or at `v6` in an IPv6 one; `None` for anything else.
+fn address(packet: &[u8], v4: usize, v6: usize) -> Option<IpAddr> {
+    match packet.first().map(|b| b >> 4) {
         Some(4) if packet.len() >= 20 => {
-            Ipv4Addr::from(<[u8; 4]>::try_from(&packet[12..16]).unwrap_or_default()).into()
+            Some(Ipv4Addr::from(<[u8; 4]>::try_from(&packet[v4..v4 + 4]).ok()?).into())
         }
         Some(6) if packet.len() >= 40 => {
-            Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).unwrap_or_default()).into()
+            Some(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[v6..v6 + 16]).ok()?).into())
         }
-        _ => return false,
-    };
-    let tailnet = match source {
+        _ => None,
+    }
+}
+
+/// Neither in the tailnet nor in one of its subnet routes.
+fn beyond(address: IpAddr, subnet_routes: &[IpNet]) -> bool {
+    let tailnet = match address {
         IpAddr::V4(v4) => TAILNET_V4.contains(&v4),
         IpAddr::V6(v6) => TAILNET_V6.contains(&v6),
     };
-    !tailnet && !subnet_routes.iter().any(|net| net.contains(&source))
+    !tailnet && !subnet_routes.iter().any(|net| net.contains(&address))
 }
 
 /// Whether two networks share any address.
@@ -177,6 +191,33 @@ mod tests {
         ));
         assert!(!from_beyond(&[0x45, 0, 0], &subnets));
         assert!(!from_beyond(&[], &subnets));
+    }
+
+    #[test]
+    fn packets_to_beyond_the_tailnet_and_its_subnets() {
+        // From the tailnet in both: only the destination counts.
+        let v4 = |dst: [u8; 4]| {
+            let mut packet = vec![0x45; 20];
+            packet[12..16].copy_from_slice(&[100, 64, 0, 1]);
+            packet[16..20].copy_from_slice(&dst);
+            packet
+        };
+        let v6 = |dst: Ipv6Addr| {
+            let mut packet = vec![0x60; 40];
+            packet[8..24].copy_from_slice(&TAILNET_V6.network().octets());
+            packet[24..40].copy_from_slice(&dst.octets());
+            packet
+        };
+        let subnets = [net("192.168.50.0/24")];
+        assert!(to_beyond(&v4([9, 9, 9, 9]), &subnets));
+        assert!(!to_beyond(&v4([100, 101, 2, 3]), &subnets));
+        assert!(!to_beyond(&v4([192, 168, 50, 7]), &subnets));
+        assert!(to_beyond(&v6("2620:fe::fe".parse().unwrap()), &subnets));
+        assert!(!to_beyond(
+            &v6("fd7a:115c:a1e0::1".parse().unwrap()),
+            &subnets
+        ));
+        assert!(!to_beyond(&[0x60, 0, 0], &subnets));
     }
 
     use super::*;

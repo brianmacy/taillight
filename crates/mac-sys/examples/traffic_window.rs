@@ -21,6 +21,8 @@ fn main() {
                 received_bytes: (received * 125_000.0) as u64,
                 sent_packets: 0,
                 received_packets: 0,
+                // About two thirds through the exit node.
+                exit_node_bytes: ((sent + received) * 125_000.0 * 0.66) as u64,
             }
         })
         .collect();

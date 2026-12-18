@@ -13,6 +13,8 @@ pub struct Direction {
     batches: AtomicU64,
     packets: AtomicU64,
     bytes: AtomicU64,
+    /// Of those bytes, to or from beyond the tailnet and its subnet routes: through the exit node.
+    exit_node_bytes: AtomicU64,
     largest: AtomicU64,
     /// Time spent handing the batches on, in microseconds.
     busy_us: AtomicU64,
@@ -29,6 +31,7 @@ pub struct Counts {
     pub batches: u64,
     pub packets: u64,
     pub bytes: u64,
+    pub exit_node_bytes: u64,
     pub largest: u64,
     pub busy_us: u64,
     pub longest_us: u64,
@@ -36,13 +39,23 @@ pub struct Counts {
 }
 
 impl Direction {
-    /// A batch of `packets` packets and `bytes` bytes, handed on in `took`; `refused` if it was not taken.
-    pub fn record(&self, packets: usize, bytes: usize, took: Duration, refused: bool) {
+    /// A batch of `packets` packets and `bytes` bytes, `exit_node_bytes` of them through the exit node, handed
+    /// on in `took`; `refused` if it was not taken.
+    pub fn record(
+        &self,
+        packets: usize,
+        bytes: usize,
+        exit_node_bytes: usize,
+        took: Duration,
+        refused: bool,
+    ) {
         let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
         self.batches.fetch_add(1, Relaxed);
         self.packets.fetch_add(packets as u64, Relaxed);
         self.total.fetch_add(packets as u64, Relaxed);
         self.bytes.fetch_add(bytes as u64, Relaxed);
+        self.exit_node_bytes
+            .fetch_add(exit_node_bytes as u64, Relaxed);
         self.largest.fetch_max(packets as u64, Relaxed);
         self.busy_us.fetch_add(us, Relaxed);
         self.longest_us.fetch_max(us, Relaxed);
@@ -62,6 +75,7 @@ impl Direction {
             batches: self.batches.swap(0, Relaxed),
             packets: self.packets.swap(0, Relaxed),
             bytes: self.bytes.swap(0, Relaxed),
+            exit_node_bytes: self.exit_node_bytes.swap(0, Relaxed),
             largest: self.largest.swap(0, Relaxed),
             busy_us: self.busy_us.swap(0, Relaxed),
             longest_us: self.longest_us.swap(0, Relaxed),
@@ -103,9 +117,9 @@ mod tests {
     #[test]
     fn counts_add_up_and_start_again() {
         let direction = Direction::default();
-        direction.record(3, 4200, Duration::from_micros(300), false);
-        direction.record(8, 11000, Duration::from_micros(1200), false);
-        direction.record(2, 100, Duration::from_micros(50), true);
+        direction.record(3, 4200, 0, Duration::from_micros(300), false);
+        direction.record(8, 11000, 9000, Duration::from_micros(1200), false);
+        direction.record(2, 100, 40, Duration::from_micros(50), true);
         let counts = direction.take();
         assert_eq!(
             counts,
@@ -113,6 +127,7 @@ mod tests {
                 batches: 3,
                 packets: 13,
                 bytes: 15300,
+                exit_node_bytes: 9040,
                 largest: 8,
                 busy_us: 1550,
                 longest_us: 1200,

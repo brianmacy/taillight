@@ -348,13 +348,21 @@ impl Engine {
         }
         if !for_tailnet.is_empty() {
             let (count, bytes) = (for_tailnet.len(), for_tailnet.iter().map(Vec::len).sum());
+            let exit_node_bytes = {
+                let subnets = lock(&self.shared.subnet_routes);
+                for_tailnet
+                    .iter()
+                    .filter(|p| taillight_core::routes::to_beyond(p, &subnets))
+                    .map(Vec::len)
+                    .sum()
+            };
             let started = std::time::Instant::now();
             let sent = self.runtime.block_on(self.shared.send(for_tailnet));
             let took = started.elapsed();
             self.shared
                 .traffic
                 .from_mac
-                .record(count, bytes, took, sent.is_err());
+                .record(count, bytes, exit_node_bytes, took, sent.is_err());
             if let Err(message) = sent {
                 tracing::debug!(%message, "packets from macOS were not taken");
             }
@@ -440,12 +448,12 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
             if packets.is_empty() {
                 continue;
             }
-            let beyond = {
+            let (beyond, exit_node_bytes) = {
                 let subnets = lock(&for_os.subnet_routes);
                 packets
                     .iter()
                     .filter(|p| taillight_core::routes::from_beyond(p, &subnets))
-                    .count()
+                    .fold((0, 0), |(n, bytes), p| (n + 1, bytes + p.len()))
             };
             for_os
                 .from_beyond
@@ -454,10 +462,13 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
             let started = std::time::Instant::now();
             let written = for_os.os.write_packets(&packets);
             let took = started.elapsed();
-            for_os
-                .traffic
-                .to_mac
-                .record(packets.len(), bytes, took, written.is_err());
+            for_os.traffic.to_mac.record(
+                packets.len(),
+                bytes,
+                exit_node_bytes,
+                took,
+                written.is_err(),
+            );
             if let Err(message) = written {
                 tracing::warn!(%message, "packets for macOS were not taken");
             }
@@ -488,6 +499,7 @@ async fn log_traffic(shared: Arc<Shared>) {
             received_bytes: to_mac.bytes,
             sent_packets: from_mac.packets,
             received_packets: to_mac.packets,
+            exit_node_bytes: from_mac.exit_node_bytes + to_mac.exit_node_bytes,
         });
         if to_mac.packets + from_mac.packets > 0 {
             tracing::info!(target: "taillight_engine::traffic", "to the Mac: {to_mac}; from the Mac: {from_mac}");
