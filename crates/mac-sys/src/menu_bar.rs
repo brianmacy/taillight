@@ -378,7 +378,12 @@ pub(crate) fn show(main: MainThreadMarker, state: &MenuState) {
             button.setImage(Some(&firefly::icon(state.icon, description)));
             button.setTitle(&NSString::from_str(title));
         }
-        ui.header.show(&state.header);
+        // An open menu measures a view again only when its item comes back, which also ends the highlight.
+        if ui.header.show(&state.header) && ui.target.ivars().open.get() {
+            ui.header_item.setHidden(true);
+            ui.header_item.setHidden(false);
+            ui.header.highlight(false);
+        }
         ui.header_item.setEnabled(state.header.switch.is_some());
         let mut shown = ui.entries.borrow_mut();
         // An open menu keeps its items while it has the same ones to offer: new ones would close the
@@ -427,6 +432,8 @@ fn fill(main: MainThreadMarker, ui: &Ui, entries: &[MenuEntry]) {
         )
     };
     ui.menu.addItem(&quit);
+    // An open menu keeps the height of the items taken out until it is asked for its size.
+    ui.menu.size();
 }
 
 /// The files the user chooses in an Open panel to send to `target`; none if they cancel.

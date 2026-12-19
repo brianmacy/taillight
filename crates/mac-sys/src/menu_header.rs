@@ -16,7 +16,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSArray, NSNumber, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 
-use crate::views::{DETAIL, TEXT, Weight, detail, label, triangle};
+use crate::views::{TEXT, Weight, detail, label, triangle};
 
 /// The header's width before the menu widens it, and the room around what is in it.
 const WIDTH: f64 = 300.0;
@@ -26,6 +26,8 @@ const BOTTOM: f64 = 7.0;
 /// The first line's height, and between it and the sentence below it.
 const LINE: f64 = 20.0;
 const GAP: f64 = 2.0;
+/// The height of one line of the sentence.
+const DETAIL_LINE: f64 = 14.0;
 
 /// The highlight's distance from the menu's edge, and its corners, as the menu's own.
 const HIGHLIGHT_INSET: f64 = 5.0;
@@ -188,9 +190,9 @@ fn draw_switch(frame: NSRect, on: bool, highlighted: bool) {
     let (track, edge, knob) = match (on, highlighted) {
         (true, false) => (accent.clone(), accent, white),
         (false, false) => (
-            NSColor::tertiarySystemFillColor(),
-            NSColor::secondaryLabelColor(),
-            NSColor::secondaryLabelColor(),
+            NSColor::systemGrayColor(),
+            NSColor::systemGrayColor(),
+            white,
         ),
         // On the highlight, which has the accent's colour.
         (true, true) => (white.clone(), white, accent),
@@ -249,12 +251,12 @@ impl HeaderView {
         view
     }
 
-    /// Shows `header`.
-    pub(crate) fn show(&self, header: &Header) {
+    /// Shows `header`, and says whether that changed the height.
+    pub(crate) fn show(&self, header: &Header) -> bool {
         let parts = self.ivars();
         let before = parts.shown.replace(header.clone());
         if before == *header {
-            return;
+            return false;
         }
         parts
             .title
@@ -269,10 +271,8 @@ impl HeaderView {
             .detail
             .setStringValue(&NSString::from_str(&lines.join("\n")));
         self.name_for_voice_over(header);
-        self.setFrameSize(NSSize::new(
-            self.frame().size.width.max(WIDTH),
-            self.height(),
-        ));
+        let (size, height) = (self.frame().size, self.height());
+        self.setFrameSize(NSSize::new(size.width.max(WIDTH), height));
         self.place();
         if before.switch != header.switch {
             // SAFETY: this view is an accessibility element, and the notification is AppKit's constant.
@@ -280,6 +280,7 @@ impl HeaderView {
                 NSAccessibilityPostNotification(self, NSAccessibilityValueChangedNotification);
             }
         }
+        size.height != height
     }
 
     /// The header is one element: a switch with the state's sentence as its help, or plain text.
@@ -340,21 +341,16 @@ impl HeaderView {
         on.is_some()
     }
 
-    /// The height of the sentence and the notes at the header's least width.
+    /// The height of the sentence and the notes at the header's least width. Without either it is a line's,
+    /// so that the header keeps its height while the switch is turned over.
     fn detail_height(&self) -> f64 {
         let detail = &self.ivars().detail;
-        if detail.stringValue().is_empty() {
-            return 0.0;
-        }
-        detail
-            .sizeThatFits(NSSize::new(WIDTH - 2.0 * SIDE, f64::MAX))
-            .height
+        let fits = detail.sizeThatFits(NSSize::new(WIDTH - 2.0 * SIDE, f64::MAX));
+        fits.height.max(DETAIL_LINE)
     }
 
     fn height(&self) -> f64 {
-        let detail = self.detail_height();
-        let below = if detail > 0.0 { GAP + detail } else { 0.0 };
-        TOP + LINE + below + BOTTOM
+        TOP + LINE + GAP + self.detail_height() + BOTTOM
     }
 
     fn switch_frame(&self) -> NSRect {
@@ -379,7 +375,7 @@ impl HeaderView {
         put(&parts.triangle, title_x + title.width + 4.0, triangle);
         parts.detail.setFrame(NSRect::new(
             NSPoint::new(SIDE, TOP + LINE + GAP),
-            NSSize::new(width - 2.0 * SIDE, self.detail_height().max(DETAIL)),
+            NSSize::new(width - 2.0 * SIDE, self.detail_height()),
         ));
     }
 }

@@ -438,7 +438,7 @@ pub fn menu_state(tunnel: Tunnel, notice: Option<&str>) -> MenuState {
         Tunnel::Down => (
             header(
                 "Not connected",
-                "This Mac and your other devices can’t reach each other",
+                "Your other devices can’t be reached",
                 Some(false),
             ),
             Vec::new(),

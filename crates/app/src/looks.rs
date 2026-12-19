@@ -313,6 +313,11 @@ pub fn run(folder: PathBuf, args: &[String]) -> ExitCode {
                 "turned-back-by-space",
                 Shot::Menu(connected(), keys(1, &[RETURN, SPACE])),
             ),
+            // The header loses a line while the menu is open.
+            (
+                "turned-from-blocked",
+                Shot::Menu(blocked.clone(), keys(1, &[RETURN])),
+            ),
             ("this-device", Shot::Menu(connected(), keys(2, &[RIGHT]))),
             (
                 "exit-nodes",
