@@ -48,7 +48,11 @@ stapled: drag Taillight to Applications, open it, and choose *Install* in its me
 
 ## Using it
 
-With no arguments `Taillight` is the menu bar app; it turns *Open at Login* on at its first start, so macOS opens it when you log in; after that only you change it, in the menu or with `taillight login-item on|off`. The menu shows the state, the account, this Mac's name and address and the exit node; *My Devices* and *Network Devices* list the other devices, online or not, and a click copies a device's address. While no exit node is healthy and Taillight blocks the internet, the icon says *Blocked*, Notification Center says so once, and *Turn Exit Node Off* comes first in the menu. The menu says when this Mac's key expires within two weeks; *Sign In…* signs in again with a new key once it has, and *Sign Out* signs out. With a command it is the command line, for example
+With no arguments `Taillight` is the menu bar app; it turns *Open at Login* on at its first start, so macOS opens it when you log in; after that only you change it, in Settings or with `taillight login-item on|off`. The menu bar icon is a firefly: it glows while connected, is crossed out while not, and is a red sign beside *Blocked* while Taillight blocks the internet.
+
+The menu starts with the state and a switch that connects and disconnects; a click, Return or Space turns it. *This Device* copies this Mac's addresses and names. *Exit Node* offers *Off*, *Automatic* and each device that can be one, with how it is doing. *Devices* lists the others in groups, each with the same things to copy and *Send File…* if it takes files. *Show Traffic* opens the graph. *Settings…* has Open at Login, the network's DNS, subnet routes, the bypass list (*Skip the Exit Node*), the account and *Sign Out…*. While no exit node works and Taillight blocks the internet, Notification Center says so once, and *Turn Off Exit Node* comes first in the menu. The menu says when this Mac's sign-in expires within two weeks; *Sign In…* signs in again once it has. When something fails, the menu says what to do, and the system log says why (category `menu`).
+
+With a command it is the command line, for example
 `/Applications/Taillight.app/Contents/MacOS/Taillight status`:
 
 ```text

@@ -169,7 +169,7 @@ pub fn state_line(status: &Status) -> String {
     }
 }
 
-/// How soon this Mac's key expires, from 14 days before, as Tailscale's app says it; `now` in
+/// How soon this Mac's sign-in (its node key) expires, from 14 days before; `now` in
 /// seconds since the epoch. `None` further ahead, without an expiry, or once expired (the state
 /// says that).
 pub fn key_expiry_line(status: &Status, now: u64) -> Option<String> {
@@ -177,9 +177,12 @@ pub fn key_expiry_line(status: &Status, now: u64) -> Option<String> {
     let left = status.key_expiry?.checked_sub(now).filter(|&s| s > 0)?;
     match left.div_ceil(DAY) {
         days if days > 14 => None,
-        1 if left <= 60 * 60 => Some("Key expires within the hour".into()),
-        1 => Some(format!("Key expires in {} hours", left.div_ceil(60 * 60))),
-        days => Some(format!("Key expires in {days} days")),
+        1 if left <= 60 * 60 => Some("This Mac’s sign-in expires within the hour".into()),
+        1 => Some(format!(
+            "This Mac’s sign-in expires in {} hours",
+            left.div_ceil(60 * 60)
+        )),
+        days => Some(format!("This Mac’s sign-in expires in {days} days")),
     }
 }
 
@@ -578,19 +581,19 @@ mod tests {
         assert_eq!(expiring(Some(now + 15 * DAY)), None);
         assert_eq!(
             expiring(Some(now + 14 * DAY)).as_deref(),
-            Some("Key expires in 14 days")
+            Some("This Mac’s sign-in expires in 14 days")
         );
         assert_eq!(
             expiring(Some(now + DAY + 1)).as_deref(),
-            Some("Key expires in 2 days")
+            Some("This Mac’s sign-in expires in 2 days")
         );
         assert_eq!(
             expiring(Some(now + 5 * 60 * 60)).as_deref(),
-            Some("Key expires in 5 hours")
+            Some("This Mac’s sign-in expires in 5 hours")
         );
         assert_eq!(
             expiring(Some(now + 60)).as_deref(),
-            Some("Key expires within the hour")
+            Some("This Mac’s sign-in expires within the hour")
         );
         // Expired: the state says so.
         assert_eq!(expiring(Some(now)), None);

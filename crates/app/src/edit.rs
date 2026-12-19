@@ -13,7 +13,7 @@ pub fn checked(settings: &Settings) -> Result<Settings, String> {
 pub fn bypass_add(settings: &Settings, entry: &str) -> Result<(Settings, Option<String>), String> {
     let (entry, notice) = parse_entry(entry).map_err(|e| e.to_string())?;
     if settings.bypass.contains(&entry) {
-        return Err(format!("{entry} is already in the bypass list"));
+        return Err(format!("{entry} is already in the list"));
     }
     let mut new = settings.clone();
     new.bypass.push(entry);
@@ -24,11 +24,30 @@ pub fn bypass_add(settings: &Settings, entry: &str) -> Result<(Settings, Option<
 pub fn bypass_remove(settings: &Settings, entry: &str) -> Result<Settings, String> {
     let (entry, _) = parse_entry(entry).map_err(|e| e.to_string())?;
     if !settings.bypass.contains(&entry) {
-        return Err(format!("{entry} is not in the bypass list"));
+        return Err(format!("{entry} is not in the list"));
     }
     let mut new = settings.clone();
     new.bypass.retain(|e| *e != entry);
     checked(&new)
+}
+
+/// Puts `new` where `old` is on the bypass list. Returns the notice to show, as [`bypass_add`].
+pub fn bypass_replace(
+    settings: &Settings,
+    old: &str,
+    new: &str,
+) -> Result<(Settings, Option<String>), String> {
+    let (old, _) = parse_entry(old).map_err(|e| e.to_string())?;
+    let (entry, notice) = parse_entry(new).map_err(|e| e.to_string())?;
+    let Some(place) = settings.bypass.iter().position(|e| *e == old) else {
+        return Err(format!("{old} is not in the list"));
+    };
+    if entry != old && settings.bypass.contains(&entry) {
+        return Err(format!("{entry} is already in the list"));
+    }
+    let mut new = settings.clone();
+    new.bypass[place] = entry;
+    Ok((checked(&new)?, notice.map(|n| n.to_string())))
 }
 
 #[cfg(test)]
@@ -52,6 +71,25 @@ mod tests {
         assert_eq!(notice, None);
         let removed = bypass_remove(&added, "17.0.0.0/8").unwrap();
         assert_eq!(removed, start);
+    }
+
+    #[test]
+    fn replace_keeps_the_place() {
+        let start = Settings {
+            bypass: vec![BypassEntry::Local],
+            ..Settings::defaults()
+        };
+        let (start, _) = bypass_add(&start, "17.0.0.0/8").unwrap();
+        let (new, notice) = bypass_replace(&start, "local", "192.0.2.7/24").unwrap();
+        assert_eq!(entries(&new), ["192.0.2.0/24", "17.0.0.0/8"]);
+        assert!(notice.is_some());
+        for (old, new) in [
+            ("local", "17.0.0.0/8"),
+            ("local", "apple.com"),
+            ("10.0.0.0/8", "local"),
+        ] {
+            assert!(bypass_replace(&start, old, new).is_err(), "{old} {new}");
+        }
     }
 
     #[test]

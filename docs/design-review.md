@@ -2,12 +2,26 @@
 
 Every change to Taillight's UI goes through a design critique, an accessibility review (WCAG 2.1 AA as it
 applies to a Mac app) and a copy review before it ships. Look at it with `taillight looks FOLDER` (debug
-builds only). It writes each sample state's menu as text (`<state>.txt`) and draws the traffic window in
-light and dark mode (`traffic-light.png`, `traffic-dark.png`). Nothing is shown on the screen: the menu is
-written out from the state it is built from, and the window is drawn from one that is never ordered in.
-`taillight looks FOLDER --on-screen [STATE...]` opens the real traffic window, then the real menu for each
-state, once each, and captures only Taillight's own windows by number, never the screen behind them. The
-devices in it are made up.
+builds only), which writes the menu of each sample state as text (`<state>.txt`) and shows nothing on the
+screen. `taillight looks FOLDER --light|--dark [NAME...]` opens the real menus and windows in turn and
+captures only Taillight's own windows, by number; what may be behind them is never in the pictures.
+`--contrast` draws as with Increase Contrast, `-AppleAccentColor -1` with the graphite accent colour. A click
+in another app closes a menu, so do it while nobody uses the Mac. `traffic-empty` has to be taken by itself.
+The devices are made up.
+
+## 2026-12-19: Taillight 1.1
+
+Built from the design system's frozen Taillight 1.1.
+
+- The lamp is gone, from the menu, the traffic window and the menu bar. The app icon and the menu bar icon
+  are a firefly. The menu bar icon is drawn in `firefly.rs` from the design's shapes, because macOS blurs the
+  cut-outs of the SVG files; with Increase Contrast or Differentiate Without Color it is a template image.
+- One switch at the top of the menu in place of *Connect* and *Disconnect*. *Sign Out* moved to Settings.
+- *This Device* in place of *Copy This Mac's Address*, with the same rows as every other device.
+- One check mark in *Exit Node*: the choice, or the device in use if that was chosen by name.
+- Notes are sentences that say what to do. Errors go to the system log in full.
+- In Settings, what is wrong with an address is said under the list, not at the foot of the window.
+- The text at the right of a submenu's row ends a little before the arrow: AppKit keeps the room for keys.
 
 ## 2026-12-18: the menu, the traffic window, Taildrop
 

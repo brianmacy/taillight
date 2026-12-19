@@ -1,20 +1,44 @@
 //! The menu bar item: an icon with a menu that shows the state and offers what can be done next.
 
-use std::{cell::RefCell, sync::Arc, thread, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc,
+        mpsc::{Receiver, Sender, channel},
+    },
+    thread,
+    time::Duration,
+};
 
-use dispatch2::DispatchQueue;
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
-    runtime::AnyObject, sel,
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    rc::Retained,
+    runtime::{AnyObject, ProtocolObject},
+    sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSControlStateValueOn, NSImage, NSMenu,
-    NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSStatusBar,
-    NSStatusItem, NSVariableStatusItemLength,
+    NSAccessibility, NSApplication, NSApplicationActivationPolicy,
+    NSAttributedStringNSStringDrawing, NSColor, NSControlStateValueOn, NSFont, NSFontAttributeName,
+    NSForegroundColorAttributeName, NSMenu, NSMenuDelegate, NSMenuItem, NSModalResponseOK,
+    NSMutableParagraphStyle, NSOpenPanel, NSParagraphStyleAttributeName, NSPasteboard,
+    NSPasteboardTypeString, NSStatusBar, NSStatusItem, NSTextAlignment, NSTextTab,
+    NSVariableStatusItemLength,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol, NSString, ns_string};
+use objc2_foundation::{
+    NSArray, NSDictionary, NSMutableAttributedString, NSObject, NSObjectProtocol, NSRange,
+    NSString, ns_string,
+};
 
-use crate::traffic_window::{self, TrafficSource};
+use crate::{
+    firefly,
+    menu_header::HeaderView,
+    settings_window::{self, SettingsSource},
+    traffic_window::{self, TrafficSource},
+    views::on_main,
+};
+pub use crate::{firefly::Icon, menu_header::Header};
 
 /// How often the menu asks for the state.
 const REFRESH: Duration = Duration::from_secs(2);
@@ -22,39 +46,49 @@ const REFRESH: Duration = Duration::from_secs(2);
 /// What the menu shows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MenuState {
-    /// Lines of information at the top, not clickable.
-    pub lines: Vec<String>,
-    /// The entries below them, in order. Quit always comes last.
+    /// The first item: the state and the switch.
+    pub header: Header,
+    /// The entries below it, in order. Quit always comes last.
     pub entries: Vec<MenuEntry>,
-    /// Whether the icon shows the tunnel as up.
-    pub connected: bool,
-    /// A word beside the icon, for a state that needs the user, such as `Blocked`; empty for none.
-    pub badge: String,
+    /// What the menu bar icon shows.
+    pub icon: Icon,
 }
 
 /// An entry of the menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuEntry {
     /// A clickable item.
-    Item {
-        /// What it says.
-        title: String,
-        /// What a click does.
-        action: MenuAction,
-        /// Whether it has a check mark.
-        checked: bool,
-        /// Whether it can be clicked.
-        enabled: bool,
-    },
+    Item(MenuItem),
     /// A submenu.
     Submenu {
         /// What it says.
         title: String,
+        /// Quieter, at the right, such as what is chosen in it; empty for nothing.
+        detail: String,
         /// Its entries.
         entries: Vec<MenuEntry>,
     },
+    /// The name of the group below it.
+    Heading(String),
     /// A line between groups.
     Separator,
+}
+
+/// A clickable item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuItem {
+    /// What it says.
+    pub title: String,
+    /// Quieter, at the right, such as an address; empty for nothing.
+    pub detail: String,
+    /// What a click does.
+    pub action: MenuAction,
+    /// The key that chooses it with Command held; empty for none.
+    pub key: &'static str,
+    /// Whether it has a check mark.
+    pub checked: bool,
+    /// Whether it can be clicked.
+    pub enabled: bool,
 }
 
 /// What the user can choose.
@@ -68,16 +102,14 @@ pub enum MenuAction {
     Disconnect,
     /// Sign in in the browser.
     SignIn,
-    /// Sign out: control expires this Mac's key, and the tunnel disconnects.
-    SignOut,
     /// Want these exit nodes, in order: names and `auto`; empty for none.
     ExitNode(Vec<String>),
     /// Open the traffic window.
     Traffic,
+    /// Open the Settings window.
+    Settings,
     /// Put this text on the clipboard, such as a device's address.
     Copy(String),
-    /// Have macOS open Taillight at login, or not.
-    StartAtLogin(bool),
     /// Choose files in an Open panel to send to this device: the menu bar asks, then hands on
     /// [`MenuAction::SendFiles`].
     ChooseFiles(String),
@@ -86,23 +118,28 @@ pub enum MenuAction {
         /// The device's name.
         target: String,
         /// The files.
-        files: Vec<std::path::PathBuf>,
+        files: Vec<PathBuf>,
     },
 }
 
-/// The app's side of the menu, and where the traffic window gets its samples. All are called on
-/// threads other than the main thread.
-pub trait MenuHandler: TrafficSource {
+/// The app's side of the menu and the windows. All are called on threads other than the main thread.
+pub trait MenuHandler: TrafficSource + SettingsSource {
     /// What the menu shows now; may block for a moment.
     fn state(&self) -> MenuState;
-    /// Does what the user chose.
-    fn act(&self, action: MenuAction);
+    /// Does what the user chose, calling `changed` whenever [`MenuHandler::state`] has something new to
+    /// say before it is done.
+    fn act(&self, action: MenuAction, changed: &dyn Fn());
 }
 
 /// What the main thread keeps of the menu.
 struct Ui {
     item: Retained<NSStatusItem>,
+    menu: Retained<NSMenu>,
+    header_item: Retained<NSMenuItem>,
+    header: Retained<HeaderView>,
     target: Retained<Target>,
+    /// The entries in the menu now; `None` before the first.
+    entries: RefCell<Option<Vec<MenuEntry>>>,
 }
 
 thread_local! {
@@ -110,7 +147,7 @@ thread_local! {
 }
 
 define_class!(
-    /// Receives the menu's clicks.
+    /// Receives the menu's clicks, and hears of it opening, closing and moving its highlight.
     // SAFETY: NSObject may be subclassed, and Target does not implement Drop.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
@@ -121,51 +158,113 @@ define_class!(
         // SAFETY: an action method, as NSMenuItem calls it.
         #[unsafe(method(act:))]
         fn act(&self, item: &NSMenuItem) {
-            let actions = self.ivars().actions.borrow();
-            let Some(action) = usize::try_from(item.tag()).ok().and_then(|i| actions.get(i).cloned()) else {
-                return;
-            };
-            let handler = self.ivars().handler.clone();
-            if action == MenuAction::Traffic {
-                traffic_window::open(self.mtm(), handler);
-                return;
+            if let Some(action) = self.ivars().actions.borrow().action(item.tag()) {
+                self.perform(action);
             }
-            if let MenuAction::Copy(text) = &action {
-                copy(text);
-                return;
-            }
-            let action = match action {
-                MenuAction::ChooseFiles(target) => {
-                    let files = choose_files(self.mtm(), &target);
-                    if files.is_empty() {
-                        return;
-                    }
-                    MenuAction::SendFiles { target, files }
-                }
-                other => other,
-            };
-            thread::spawn(move || handler.act(action));
         }
     }
 
     // SAFETY: NSObjectProtocol has no safety requirements.
     unsafe impl NSObjectProtocol for Target {}
+
+    // SAFETY: the methods have the types NSMenuDelegate declares.
+    unsafe impl NSMenuDelegate for Target {
+        #[unsafe(method(menuWillOpen:))]
+        fn menu_will_open(&self, _menu: &NSMenu) {
+            self.ivars().open.set(true);
+        }
+
+        #[unsafe(method(menuDidClose:))]
+        fn menu_did_close(&self, _menu: &NSMenu) {
+            self.ivars().open.set(false);
+            // Nothing says so otherwise, and it would open highlighted the next time.
+            self.ivars().header.highlight(false);
+        }
+
+        #[unsafe(method(menu:willHighlightItem:))]
+        fn menu_will_highlight_item(&self, _menu: &NSMenu, item: Option<&NSMenuItem>) {
+            self.ivars().header.highlight(item.is_some_and(|item| item.tag() == HEADER_TAG));
+        }
+    }
 );
 
-/// The handler, and the actions of the menu shown now: an item's tag is its action's index.
+/// The header's tag. It has no action of its own: see [`HeaderView`].
+const HEADER_TAG: isize = -1;
+
+/// The actions of the menu's items, by their tags.
+#[derive(Default)]
+struct Actions {
+    /// Those of the menu now, and of the one before: macOS sends a click after the menu closed, when the
+    /// entries may already be new ones.
+    now: HashMap<isize, MenuAction>,
+    before: HashMap<isize, MenuAction>,
+    next: isize,
+}
+
+impl Actions {
+    fn start_over(&mut self) {
+        self.before = std::mem::take(&mut self.now);
+    }
+
+    /// Keeps `action` and returns its tag, which no other action has had.
+    fn add(&mut self, action: MenuAction) -> isize {
+        self.next += 1;
+        self.now.insert(self.next, action);
+        self.next
+    }
+
+    fn action(&self, tag: isize) -> Option<MenuAction> {
+        self.now
+            .get(&tag)
+            .or_else(|| self.before.get(&tag))
+            .cloned()
+    }
+}
+
 struct Clicks {
     handler: Arc<dyn MenuHandler>,
-    actions: RefCell<Vec<MenuAction>>,
+    /// Asks for the state at once.
+    changed: Sender<()>,
+    actions: RefCell<Actions>,
+    header: Retained<HeaderView>,
+    open: Cell<bool>,
+    /// Where Copy puts its text.
+    pasteboard: Retained<NSPasteboard>,
 }
 
 impl Target {
-    fn new(main: MainThreadMarker, handler: Arc<dyn MenuHandler>) -> Retained<Self> {
-        let this = Self::alloc(main).set_ivars(Clicks {
-            handler,
-            actions: RefCell::default(),
-        });
+    fn new(main: MainThreadMarker, clicks: Clicks) -> Retained<Self> {
+        let this = Self::alloc(main).set_ivars(clicks);
         // SAFETY: NSObject's init, on a fresh object.
         unsafe { msg_send![super(this), init] }
+    }
+
+    fn perform(&self, action: MenuAction) {
+        let handler = self.ivars().handler.clone();
+        let action = match action {
+            MenuAction::Traffic => return traffic_window::open(self.mtm(), handler),
+            MenuAction::Settings => {
+                return settings_window::open(self.mtm(), handler, self.ivars().changed.clone());
+            }
+            MenuAction::Copy(text) => return copy(&self.ivars().pasteboard, &text),
+            MenuAction::ChooseFiles(target) => {
+                let files = choose_files(self.mtm(), &target);
+                if files.is_empty() {
+                    return;
+                }
+                MenuAction::SendFiles { target, files }
+            }
+            other => other,
+        };
+        let changed = self.ivars().changed.clone();
+        thread::spawn(move || {
+            // Without a receiver the app is quitting.
+            let changed = || {
+                let _ = changed.send(());
+            };
+            handler.act(action, &changed);
+            changed();
+        });
     }
 }
 
@@ -173,91 +272,165 @@ impl Target {
 pub fn run(handler: impl MenuHandler) -> ! {
     let main = MainThreadMarker::new().expect("the menu bar runs on the main thread");
     let app = NSApplication::sharedApplication(main);
-    // No Dock icon.
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let handler: Arc<dyn MenuHandler> = Arc::new(handler);
-    let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
-    let target = Target::new(main, handler.clone());
-    UI.with(|ui| *ui.borrow_mut() = Some(Ui { item, target }));
-    show(main, &MenuState::default());
+    let changes = start(main, handler.clone(), NSPasteboard::generalPasteboard());
     thread::spawn(move || {
         loop {
             let state = handler.state();
-            DispatchQueue::main().exec_async(move || {
-                let main = MainThreadMarker::new().expect("the main queue runs on the main thread");
-                show(main, &state);
-            });
-            thread::sleep(REFRESH);
+            on_main(move |main| show(main, &state));
+            // Sooner when something changed; several changes at once are one.
+            let _ = changes.recv_timeout(REFRESH);
+            while changes.try_recv().is_ok() {}
         }
     });
     app.run();
     std::process::exit(0)
 }
 
-/// Puts `state` into the icon and the menu.
-fn show(main: MainThreadMarker, state: &MenuState) {
+/// Puts the item into the menu bar, with an empty menu that copies to `pasteboard`. What is received says that the state changed.
+pub(crate) fn start(
+    main: MainThreadMarker,
+    handler: Arc<dyn MenuHandler>,
+    pasteboard: Retained<NSPasteboard>,
+) -> Receiver<()> {
+    // No Dock icon.
+    NSApplication::sharedApplication(main)
+        .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let (changed, changes) = channel();
+    let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+    let header = HeaderView::new(main, |on| {
+        with_ui(|ui| {
+            ui.target.perform(if on {
+                MenuAction::Connect
+            } else {
+                MenuAction::Disconnect
+            });
+        });
+    });
+    let target = Target::new(
+        main,
+        Clicks {
+            handler,
+            changed,
+            actions: RefCell::default(),
+            header: header.clone(),
+            open: Cell::new(false),
+            pasteboard,
+        },
+    );
+    let menu = NSMenu::new(main);
+    menu.setAutoenablesItems(false);
+    menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
+    let header_item = NSMenuItem::new(main);
+    header_item.setTag(HEADER_TAG);
+    header_item.setView(Some(&header));
+    // SAFETY: the arrow keys reach an item only if it has an action; `act:` ignores this one's tag, and
+    // the target lives as long as the app.
+    unsafe {
+        header_item.setTarget(Some(&target as &AnyObject));
+        header_item.setAction(Some(sel!(act:)));
+    }
+    menu.addItem(&header_item);
+    item.setMenu(Some(&menu));
     UI.with(|ui| {
-        let ui = ui.borrow();
-        let Some(ui) = ui.as_ref() else { return };
-        if let Some(button) = ui.item.button(main) {
-            let symbol = if state.connected {
-                ns_string!("network")
-            } else {
-                ns_string!("network.slash")
-            };
-            // VoiceOver reads this for the icon, so it says the state, not just the name.
-            let description = if !state.badge.is_empty() {
-                format!("Taillight, {}", state.badge.to_lowercase())
-            } else if state.connected {
-                "Taillight, connected".to_string()
-            } else {
-                "Taillight, not connected".to_string()
-            };
-            let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                symbol,
-                Some(&NSString::from_str(&description)),
-            );
-            if let Some(image) = &image {
-                image.setTemplate(true);
-            }
-            button.setImage(image.as_deref());
-            if state.badge.is_empty() {
-                button.setTitle(ns_string!(""));
-            } else {
-                button.setTitle(&NSString::from_str(&format!(" {}", state.badge)));
-            }
+        *ui.borrow_mut() = Some(Ui {
+            item,
+            menu,
+            header_item,
+            header,
+            target,
+            entries: RefCell::default(),
+        });
+    });
+    show(main, &MenuState::default());
+    changes
+}
+
+fn with_ui(f: impl FnOnce(&Ui)) {
+    UI.with(|ui| {
+        if let Some(ui) = ui.borrow().as_ref() {
+            f(ui);
         }
-        let menu = NSMenu::new(main);
-        menu.setAutoenablesItems(false);
-        for line in &state.lines {
-            let item = NSMenuItem::new(main);
-            item.setTitle(&NSString::from_str(line));
-            item.setEnabled(false);
-            menu.addItem(&item);
-        }
-        if !state.lines.is_empty() {
-            menu.addItem(&NSMenuItem::separatorItem(main));
-        }
-        let mut actions = Vec::new();
-        add_entries(main, &menu, &state.entries, &ui.target, &mut actions);
-        *ui.target.ivars().actions.borrow_mut() = actions;
-        menu.addItem(&NSMenuItem::separatorItem(main));
-        // SAFETY: NSApplication implements terminate: for a menu item.
-        let quit = unsafe {
-            NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(main),
-                ns_string!("Quit Taillight"),
-                Some(sel!(terminate:)),
-                ns_string!("q"),
-            )
-        };
-        menu.addItem(&quit);
-        ui.item.setMenu(Some(&menu));
     });
 }
 
+/// The menu, to open it.
+#[cfg(debug_assertions)]
+pub(crate) fn menu() -> Option<Retained<NSMenu>> {
+    UI.with(|ui| Some(ui.borrow().as_ref()?.menu.clone()))
+}
+
+/// The words beside the icon, and what VoiceOver reads for it: the app and its state.
+fn icon_words(icon: Icon) -> (&'static str, &'static str) {
+    match icon {
+        Icon::Connected => ("", "Taillight, connected"),
+        Icon::Off => ("", "Taillight, not connected"),
+        Icon::Blocked => (" Blocked", "Taillight, internet blocked"),
+    }
+}
+
+/// Puts `state` into the icon and the menu, which may be open.
+pub(crate) fn show(main: MainThreadMarker, state: &MenuState) {
+    traffic_window::set_route(&state.header);
+    with_ui(|ui| {
+        if let Some(button) = ui.item.button(main) {
+            let (title, description) = icon_words(state.icon);
+            button.setImage(Some(&firefly::icon(state.icon, description)));
+            button.setTitle(&NSString::from_str(title));
+        }
+        ui.header.show(&state.header);
+        ui.header_item.setEnabled(state.header.switch.is_some());
+        let mut shown = ui.entries.borrow_mut();
+        // An open menu keeps its items while it has the same ones to offer: new ones would close the
+        // submenu the user is in, only to say that a round trip took a millisecond more.
+        let replace = match shown.as_ref() {
+            None => true,
+            Some(shown) if ui.target.ivars().open.get() => titles(shown) != titles(&state.entries),
+            Some(shown) => *shown != state.entries,
+        };
+        if replace {
+            fill(main, ui, &state.entries);
+            *shown = Some(state.entries.clone());
+        }
+    });
+}
+
+/// What the first level of the menu offers.
+fn titles(entries: &[MenuEntry]) -> Vec<&str> {
+    entries
+        .iter()
+        .map(|entry| match entry {
+            MenuEntry::Item(item) => item.title.as_str(),
+            MenuEntry::Submenu { title, .. } | MenuEntry::Heading(title) => title,
+            MenuEntry::Separator => "",
+        })
+        .collect()
+}
+
+/// Replaces all below the header with `entries` and Quit.
+fn fill(main: MainThreadMarker, ui: &Ui, entries: &[MenuEntry]) {
+    while ui.menu.numberOfItems() > 1 {
+        ui.menu.removeItemAtIndex(1);
+    }
+    let mut actions = ui.target.ivars().actions.borrow_mut();
+    actions.start_over();
+    ui.menu.addItem(&NSMenuItem::separatorItem(main));
+    add_entries(main, &ui.menu, entries, &ui.target, &mut actions);
+    ui.menu.addItem(&NSMenuItem::separatorItem(main));
+    // SAFETY: NSApplication implements terminate: for a menu item.
+    let quit = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(main),
+            ns_string!("Quit Taillight"),
+            Some(sel!(terminate:)),
+            ns_string!("q"),
+        )
+    };
+    ui.menu.addItem(&quit);
+}
+
 /// The files the user chooses in an Open panel to send to `target`; none if they cancel.
-fn choose_files(main: MainThreadMarker, target: &str) -> Vec<std::path::PathBuf> {
+fn choose_files(main: MainThreadMarker, target: &str) -> Vec<PathBuf> {
     NSApplication::sharedApplication(main).activate();
     let panel = NSOpenPanel::openPanel(main);
     panel.setCanChooseFiles(true);
@@ -274,275 +447,149 @@ fn choose_files(main: MainThreadMarker, target: &str) -> Vec<std::path::PathBuf>
         .URLs()
         .iter()
         .filter_map(|url| url.path())
-        .map(|path| std::path::PathBuf::from(path.to_string()))
+        .map(|path| PathBuf::from(path.to_string()))
         .collect()
 }
 
-/// Puts `text` on the general pasteboard, as Copy does.
-fn copy(text: &str) {
-    let pasteboard = NSPasteboard::generalPasteboard();
+/// Puts `text` on the pasteboard, as Copy does.
+fn copy(pasteboard: &NSPasteboard, text: &str) {
     pasteboard.clearContents();
     // SAFETY: NSPasteboardTypeString is an immutable constant of AppKit.
     let kind = unsafe { NSPasteboardTypeString };
     pasteboard.setString_forType(&NSString::from_str(text), kind);
 }
 
-/// Adds `entries` to `menu`, collecting their actions in `actions`.
+/// The least distance between a title and its detail, and the least place of the details' right edge,
+/// which makes the menu as wide as its header.
+const DETAIL_GAP: f64 = 28.0;
+const DETAIL_EDGE: f64 = 216.0;
+
+/// Where the details of these items end, in points from where the titles start.
+fn detail_edge(entries: &[MenuEntry]) -> f64 {
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            MenuEntry::Item(MenuItem { title, detail, .. })
+            | MenuEntry::Submenu { title, detail, .. } => Some((title, detail)),
+            _ => None,
+        })
+        .filter(|(_, detail)| !detail.is_empty())
+        .map(|(title, detail)| text_width(title) + DETAIL_GAP + text_width(detail))
+        .fold(DETAIL_EDGE, f64::max)
+        .ceil()
+}
+
+fn text_width(text: &str) -> f64 {
+    plain(text).size().width
+}
+
+/// `text` as a menu item's title is drawn.
+fn plain(text: &str) -> Retained<NSMutableAttributedString> {
+    let text = NSMutableAttributedString::from_nsstring(&NSString::from_str(text));
+    let all = NSRange::new(0, text.length());
+    // SAFETY: a font under the font's key, for the whole text.
+    unsafe {
+        text.addAttribute_value_range(NSFontAttributeName, &NSFont::menuFontOfSize(0.0), all)
+    };
+    text
+}
+
+/// A title with a quieter `detail` that ends at `edge`.
+fn with_detail(title: &str, detail: &str, edge: f64) -> Retained<NSMutableAttributedString> {
+    let text = plain(&format!("{title}\t{detail}"));
+    let style = NSMutableParagraphStyle::new();
+    // SAFETY: no options.
+    let stop = unsafe {
+        NSTextTab::initWithTextAlignment_location_options(
+            NSTextTab::alloc(),
+            NSTextAlignment::Right,
+            edge,
+            &NSDictionary::new(),
+        )
+    };
+    style.setTabStops(Some(&NSArray::from_retained_slice(&[stop])));
+    let all = NSRange::new(0, text.length());
+    let quiet = NSRange::new(
+        title.encode_utf16().count() + 1,
+        detail.encode_utf16().count(),
+    );
+    // SAFETY: a paragraph style and a colour under their keys, within the text.
+    unsafe {
+        text.addAttribute_value_range(NSParagraphStyleAttributeName, &style, all);
+        text.addAttribute_value_range(
+            NSForegroundColorAttributeName,
+            &NSColor::secondaryLabelColor(),
+            quiet,
+        );
+    }
+    text
+}
+
+/// Adds `entries` to `menu`, keeping their actions in `actions`.
 fn add_entries(
     main: MainThreadMarker,
     menu: &NSMenu,
     entries: &[MenuEntry],
     target: &Target,
-    actions: &mut Vec<MenuAction>,
+    actions: &mut Actions,
 ) {
+    let edge = detail_edge(entries);
+    let set_detail = |item: &NSMenuItem, title: &str, detail: &str| {
+        if !detail.is_empty() {
+            item.setAttributedTitle(Some(&with_detail(title, detail, edge)));
+        }
+    };
     for entry in entries {
-        match entry {
-            MenuEntry::Separator => menu.addItem(&NSMenuItem::separatorItem(main)),
-            MenuEntry::Submenu { title, entries } => {
-                let title = NSString::from_str(title);
-                let submenu = NSMenu::initWithTitle(NSMenu::alloc(main), &title);
+        let item = match entry {
+            MenuEntry::Separator => NSMenuItem::separatorItem(main),
+            MenuEntry::Heading(title) => {
+                NSMenuItem::sectionHeaderWithTitle(&NSString::from_str(title), main)
+            }
+            MenuEntry::Submenu {
+                title,
+                detail,
+                entries,
+            } => {
+                let name = NSString::from_str(title);
+                let submenu = NSMenu::initWithTitle(NSMenu::alloc(main), &name);
                 submenu.setAutoenablesItems(false);
                 add_entries(main, &submenu, entries, target, actions);
                 let item = NSMenuItem::new(main);
-                item.setTitle(&title);
+                item.setTitle(&name);
+                set_detail(&item, title, detail);
                 item.setSubmenu(Some(&submenu));
-                menu.addItem(&item);
+                item
             }
-            MenuEntry::Item {
-                title,
-                action,
-                checked,
-                enabled,
-            } => {
+            MenuEntry::Item(entry) => {
                 // SAFETY: `act:` is a method of the target set below.
                 let item = unsafe {
                     NSMenuItem::initWithTitle_action_keyEquivalent(
                         NSMenuItem::alloc(main),
-                        &NSString::from_str(title),
+                        &NSString::from_str(&entry.title),
                         Some(sel!(act:)),
-                        ns_string!(""),
+                        &NSString::from_str(entry.key),
                     )
                 };
-                item.setTag(actions.len() as isize);
-                actions.push(action.clone());
+                item.setTag(actions.add(entry.action.clone()));
                 // SAFETY: the target lives as long as the app.
                 unsafe { item.setTarget(Some(target as &AnyObject)) };
-                item.setEnabled(*enabled);
-                if *checked {
+                item.setEnabled(entry.enabled);
+                set_detail(&item, &entry.title, &entry.detail);
+                // VoiceOver reads all of what is shortened.
+                if let MenuAction::Copy(text) = &entry.action
+                    && !entry.detail.is_empty()
+                    && *text != entry.detail
+                {
+                    let words = NSString::from_str(&format!("{}, {text}", entry.title));
+                    item.setAccessibilityLabel(Some(&words));
+                }
+                if entry.checked {
                     item.setState(NSControlStateValueOn);
                 }
-                menu.addItem(&item);
+                item
             }
-        }
-    }
-}
-
-/// The menu that [`show`] builds for `state`, as text: the icon, then one line per item, indented per
-/// submenu, with `[off]` for an item that cannot be clicked and `✓` for a checked one. For reviewing the
-/// design and the copy without opening the menu on the screen.
-pub fn outline(state: &MenuState) -> String {
-    fn entries(out: &mut String, list: &[MenuEntry], depth: usize) {
-        let pad = "    ".repeat(depth);
-        for entry in list {
-            match entry {
-                MenuEntry::Separator => out.push_str(&format!("{pad}----\n")),
-                MenuEntry::Submenu {
-                    title,
-                    entries: inner,
-                } => {
-                    out.push_str(&format!("{pad}{title} ▸\n"));
-                    entries(out, inner, depth + 1);
-                }
-                MenuEntry::Item {
-                    title,
-                    checked,
-                    enabled,
-                    ..
-                } => {
-                    let check = if *checked { "✓ " } else { "" };
-                    let off = if *enabled { "" } else { "  [off]" };
-                    out.push_str(&format!("{pad}{check}{title}{off}\n"));
-                }
-            }
-        }
-    }
-    let icon = if state.connected {
-        "network"
-    } else {
-        "network.slash"
-    };
-    let mut out = format!("icon: {icon}, badge: {:?}\n", state.badge);
-    for line in &state.lines {
-        out.push_str(&format!("{line}  [off]\n"));
-    }
-    if !state.lines.is_empty() {
-        out.push_str("----\n");
-    }
-    entries(&mut out, &state.entries, 0);
-    out.push_str("----\nQuit Taillight  ⌘Q\n");
-    out
-}
-
-/// Writes, for reviewing the design, each of `states`' menus as text into `folder` as `<name>.txt` (see
-/// [`outline`]), and the traffic window with `source`'s samples as `traffic-light.png` and
-/// `traffic-dark.png`, then exits. Nothing is shown on the screen: no status item, no window. Call from
-/// `main`, on the main thread.
-pub fn looks(
-    source: impl TrafficSource,
-    states: Vec<(String, MenuState)>,
-    folder: std::path::PathBuf,
-) -> ! {
-    let main = MainThreadMarker::new().expect("on the main thread");
-    NSApplication::sharedApplication(main)
-        .setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
-    let write = |name: &str, bytes: &[u8]| {
-        let path = folder.join(name);
-        if let Err(e) = std::fs::write(&path, bytes) {
-            eprintln!("{}: {e}", path.display());
-            std::process::exit(1);
-        }
-    };
-    for (name, state) in &states {
-        write(&format!("{name}.txt"), outline(state).as_bytes());
-    }
-    let samples = match source.samples(0) {
-        Ok(samples) => samples,
-        Err(e) => {
-            eprintln!("samples: {e}");
-            std::process::exit(1);
-        }
-    };
-    for dark in [false, true] {
-        let Some(png) = traffic_window::window_png(main, samples.clone(), Some(450.0), dark) else {
-            eprintln!("the traffic window could not be drawn");
-            std::process::exit(1);
         };
-        write(
-            &format!("traffic-{}.png", if dark { "dark" } else { "light" }),
-            &png,
-        );
-    }
-    std::process::exit(0)
-}
-
-/// For reviewing the design on the screen, once: if `traffic`, opens the real traffic window with `handler`'s samples
-/// and saves it as `traffic.png`, closes it, then opens the real menu for each of `states` in turn and
-/// saves each as `<name>.png`, the menu's own window alone, and exits. Only Taillight's own windows
-/// are captured; nothing else is opened. Call from `main`, on the main thread.
-pub fn looks_on_screen(
-    handler: impl MenuHandler,
-    states: Vec<(String, MenuState)>,
-    traffic: bool,
-    folder: std::path::PathBuf,
-) -> ! {
-    let main = MainThreadMarker::new().expect("on the main thread");
-    let app = NSApplication::sharedApplication(main);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    let handler: Arc<dyn MenuHandler> = Arc::new(handler);
-    let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
-    let target = Target::new(main, handler.clone());
-    UI.with(|ui| *ui.borrow_mut() = Some(Ui { item, target }));
-    thread::spawn(move || {
-        let on_main = |f: Box<dyn FnOnce(MainThreadMarker) + Send>| {
-            let (done, wait) = std::sync::mpsc::channel();
-            DispatchQueue::main().exec_async(move || {
-                f(MainThreadMarker::new().expect("main queue"));
-                let _ = done.send(());
-            });
-            let _ = wait.recv();
-        };
-        if traffic {
-            let traffic = handler.clone();
-            on_main(Box::new(move |main| traffic_window::open(main, traffic)));
-            thread::sleep(Duration::from_secs(2));
-            let shot = folder.clone();
-            on_main(Box::new(move |main| {
-                let app = NSApplication::sharedApplication(main);
-                for window in app.windows().iter() {
-                    if window.isVisible() && window.level() == 0 {
-                        capture(
-                            &shot.join("traffic.png"),
-                            &["-l", &window.windowNumber().to_string()],
-                        );
-                        window.close();
-                    }
-                }
-            }));
-        }
-        for (name, state) in states {
-            on_main(Box::new(move |main| {
-                show(main, &state);
-                // From a timer, not this block: the menu's tracking runs the main queue, which this
-                // block holds.
-                let block =
-                    block2::RcBlock::new(|_: std::ptr::NonNull<objc2_foundation::NSTimer>| {
-                        UI.with(|ui| {
-                            let ui = ui.borrow();
-                            let main = MainThreadMarker::new().expect("main thread");
-                            if let Some(button) = ui.as_ref().and_then(|ui| ui.item.button(main)) {
-                                // SAFETY: a click without a sender, as the user's own.
-                                unsafe { button.performClick(None) };
-                            }
-                        });
-                    });
-                // SAFETY: the block lives as long as the timer, which fires once.
-                let timer = unsafe {
-                    objc2_foundation::NSTimer::timerWithTimeInterval_repeats_block(
-                        0.05, false, &block,
-                    )
-                };
-                // SAFETY: the main run loop, on the main thread, in the common modes.
-                unsafe {
-                    objc2_foundation::NSRunLoop::mainRunLoop()
-                        .addTimer_forMode(&timer, objc2_foundation::NSRunLoopCommonModes);
-                }
-            }));
-            thread::sleep(Duration::from_millis(600));
-            let shot = folder.join(format!("{name}.png"));
-            on_main(Box::new(move |main| {
-                if let Some(number) = menu_window(main) {
-                    capture(&shot, &["-l", &number.to_string()]);
-                } else {
-                    eprintln!("{}: the menu did not open", shot.display());
-                }
-                UI.with(|ui| {
-                    if let Some(menu) = ui.borrow().as_ref().and_then(|ui| ui.item.menu(main)) {
-                        menu.cancelTracking();
-                    }
-                });
-            }));
-            // Long enough for the menu to fade out before the next one opens.
-            thread::sleep(Duration::from_millis(800));
-        }
-        std::process::exit(0);
-    });
-    app.run();
-    std::process::exit(0)
-}
-
-/// The open menu's window number: this app's largest visible window above the normal level. Captured
-/// by number, it shows the menu alone, nothing of what lies behind it.
-fn menu_window(main: MainThreadMarker) -> Option<isize> {
-    let app = NSApplication::sharedApplication(main);
-    app.windows()
-        .iter()
-        .filter(|w| w.isVisible() && w.level() > 0)
-        .max_by(|a, b| {
-            let (a, b) = (a.frame().size, b.frame().size);
-            (a.width * a.height).total_cmp(&(b.width * b.height))
-        })
-        .map(|w| w.windowNumber())
-}
-
-/// Runs `screencapture` without its sound or the window's shadow into `path`.
-fn capture(path: &std::path::Path, how: &[&str]) {
-    let status = std::process::Command::new("/usr/sbin/screencapture")
-        .args(["-x", "-o"])
-        .args(how)
-        .arg(path)
-        .status();
-    if !matches!(status, Ok(s) if s.success()) {
-        eprintln!("{}: screencapture failed: {status:?}", path.display());
+        menu.addItem(&item);
     }
 }
 
@@ -551,34 +598,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_outline_follows_the_menu() {
-        let state = MenuState {
-            lines: vec!["Connected".into()],
-            entries: vec![
-                MenuEntry::Submenu {
-                    title: "Exit Node".into(),
-                    entries: vec![MenuEntry::Item {
-                        title: "home-nas".into(),
-                        action: MenuAction::Connect,
-                        checked: true,
-                        enabled: true,
-                    }],
-                },
-                MenuEntry::Separator,
-                MenuEntry::Item {
-                    title: "Disconnect".into(),
-                    action: MenuAction::Disconnect,
-                    checked: false,
-                    enabled: false,
-                },
-            ],
-            connected: true,
-            badge: String::new(),
-        };
-        assert_eq!(
-            outline(&state),
-            "icon: network, badge: \"\"\nConnected  [off]\n----\nExit Node ▸\n    ✓ home-nas\n\
-             ----\nDisconnect  [off]\n----\nQuit Taillight  ⌘Q\n"
-        );
+    fn a_click_that_arrives_after_the_menu_changed_does_what_it_said() {
+        let mut actions = Actions::default();
+        let old = actions.add(MenuAction::Traffic);
+        actions.start_over();
+        let new = actions.add(MenuAction::SignIn);
+        assert_eq!(actions.action(old), Some(MenuAction::Traffic));
+        assert_eq!(actions.action(new), Some(MenuAction::SignIn));
+        assert_eq!(actions.action(HEADER_TAG), None);
+        actions.start_over();
+        assert_eq!(actions.action(old), None);
     }
 }

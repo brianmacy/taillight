@@ -1,40 +1,74 @@
 //! The menu bar app: the menu's contents from the tunnel's state, and its actions.
 
-use std::sync::{Mutex, PoisonError};
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    sync::{LazyLock, Mutex, MutexGuard, PoisonError},
+};
 
 use taillight_core::{
-    ipc::{Device, State, Status},
+    ipc::{Device, ExitCandidate, State, Status},
     settings::AUTO,
     taildrop,
 };
 use taillight_mac_sys::{
-    login_item,
-    menu_bar::{MenuAction, MenuEntry, MenuHandler, MenuState},
+    menu_bar::{Header, Icon, MenuAction, MenuEntry, MenuHandler, MenuItem, MenuState},
     notification,
+    os_log::{Level, Logger},
     traffic_window::TrafficSource,
     vpn::{Manager, VpnStatus},
 };
 
 use crate::{cli, run};
 
-/// What the menu knows besides the tunnel: the outcome of the last action, if it is worth showing.
+/// Why something failed, in full; the menu says it in a sentence for people.
+static LOG: LazyLock<Logger> = LazyLock::new(|| Logger::new("com.brianmacy.taillight", "menu"));
+
+pub(crate) fn log_failure(what: &str, why: &str) {
+    LOG.write(Level::Error, &format!("{what}: {why}"));
+}
+
+/// What the menu knows besides the tunnel.
 #[derive(Default)]
 pub struct AppMenu {
+    /// The outcome of the last action, if it is worth showing.
     notice: Mutex<Option<String>>,
     /// Whether the last state was blocking, to notify once when blocking starts.
     blocking: Mutex<bool>,
+    /// Why the tunnel last gave no answer, to log it once.
+    silent: Mutex<Option<String>>,
+    /// Which way the switch is being turned, until that is done.
+    turning: Mutex<Option<bool>>,
+    /// Held while the settings are read, changed and written, so that two changes don't undo each other.
+    pub(crate) changing: Mutex<()>,
+}
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl AppMenu {
     pub(crate) fn set_notice(&self, notice: Option<String>) {
-        *self.notice.lock().unwrap_or_else(PoisonError::into_inner) = notice;
+        *lock(&self.notice) = notice;
     }
 
-    fn notice(&self) -> Option<String> {
-        self.notice
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    /// Turns the connection on or off; until it is, the menu says so. The answer is a sentence to show.
+    fn turn(&self, on: bool, changed: &dyn Fn()) -> Result<Option<String>, String> {
+        *lock(&self.turning) = Some(on);
+        changed();
+        let result = if on {
+            run::connect().map(|manager| {
+                manager.is_none().then(|| {
+                    format!(
+                        "Connecting took longer than {} seconds. Turn Taillight on to try again.",
+                        run::CONNECT_WAIT.as_secs()
+                    )
+                })
+            })
+        } else {
+            run::installed().and_then(|m| run::down(&m)).map(|()| None)
+        };
+        *lock(&self.turning) = None;
+        result
     }
 }
 
@@ -42,88 +76,127 @@ impl TrafficSource for AppMenu {
     fn samples(&self, since: u64) -> Result<Vec<taillight_core::traffic::Sample>, String> {
         let manager = run::installed()?;
         if manager.status() != VpnStatus::Connected {
-            return Err("Taillight is disconnected".into());
+            return Err("Taillight is not connected".into());
         }
         run::ask_traffic(&manager, since)
     }
 }
 
+/// The tunnel now.
+pub(crate) fn tunnel() -> Tunnel {
+    let manager = match Manager::load() {
+        Ok(Some(manager)) => manager,
+        Ok(None) => return Tunnel::NotInstalled,
+        Err(why) => return Tunnel::Unknown(why),
+    };
+    match manager.status() {
+        VpnStatus::Connected => match run::ask_status(&manager) {
+            Ok(status) => Tunnel::Up(Box::new(status)),
+            Err(why) => Tunnel::Unknown(why),
+        },
+        VpnStatus::Connecting | VpnStatus::Reasserting => Tunnel::Connecting,
+        _ => Tunnel::Down,
+    }
+}
+
 impl MenuHandler for AppMenu {
     fn state(&self) -> MenuState {
-        let notice = self.notice();
-        let manager = match Manager::load() {
-            Ok(manager) => manager,
-            Err(message) => return menu_state(Tunnel::Unknown(message), notice.as_deref()),
-        };
-        let tunnel = match manager {
-            None => Tunnel::NotInstalled,
-            Some(manager) => match manager.status() {
-                VpnStatus::Connected => match run::ask_status(&manager) {
-                    Ok(status) => Tunnel::Up(Box::new(status)),
-                    Err(message) => Tunnel::Unknown(message),
-                },
-                VpnStatus::Connecting | VpnStatus::Reasserting => Tunnel::Connecting,
-                _ => Tunnel::Down,
-            },
-        };
+        let turning = *lock(&self.turning);
+        let tunnel = tunnel().while_turning(turning);
         let blocking = matches!(&tunnel, Tunnel::Up(status) if status.blocking);
-        let was_blocking = std::mem::replace(
-            &mut *self.blocking.lock().unwrap_or_else(PoisonError::into_inner),
-            blocking,
-        );
+        let was_blocking = std::mem::replace(&mut *lock(&self.blocking), blocking);
         if blocking && !was_blocking {
             notification::post(
                 "blocking",
                 "Internet blocked",
-                "No exit node is healthy, so Taillight stopped internet traffic. To go online without \
-                 one, choose Turn Exit Node Off in the Taillight menu.",
+                "No exit node is working, so Taillight stopped internet traffic. To go online without \
+                 one, choose Turn Off Exit Node in the Taillight menu.",
             );
         }
-        let mut state = menu_state(tunnel, notice.as_deref());
-        state.entries.extend(login_entries(login_item::is_on()));
-        state
+        let silent = match &tunnel {
+            Tunnel::Unknown(why) => Some(why.clone()),
+            _ => None,
+        };
+        let was_silent = std::mem::replace(&mut *lock(&self.silent), silent.clone());
+        if silent != was_silent
+            && let Some(why) = silent
+        {
+            log_failure("no answer from the tunnel", &why);
+        }
+        menu_state(tunnel, lock(&self.notice).as_deref())
     }
 
-    fn act(&self, action: MenuAction) {
-        self.set_notice(match action {
-            MenuAction::Install => Some("Allow Taillight in System Settings when asked".into()),
-            MenuAction::SignIn => Some("Signing in…".into()),
+    fn act(&self, action: MenuAction, changed: &dyn Fn()) {
+        self.set_notice(match &action {
+            MenuAction::Install => {
+                Some("Allow Taillight in System Settings when macOS asks.".into())
+            }
+            MenuAction::SignIn => Some("Opening the sign-in page…".into()),
+            MenuAction::SendFiles { target, .. } => Some(format!("Sending to {target}…")),
             _ => None,
         });
-        let is_sign_in = action == MenuAction::SignIn;
+        changed();
+        let failure = failure(&action);
         let result = match action {
-            MenuAction::Install => run::install(),
-            MenuAction::Connect => run::up(),
-            MenuAction::Disconnect => run::installed().and_then(|m| run::down(&m)),
-            MenuAction::SignOut => run::installed().and_then(|m| run::sign_out(&m)),
-            MenuAction::ExitNode(name) => run::load_settings().and_then(|settings| {
-                run::apply(&taillight_core::Settings {
-                    exit_nodes: name,
-                    ..settings
-                })
-            }),
-            // The menu bar opens the window and copies itself, on the main thread.
-            MenuAction::Traffic | MenuAction::Copy(_) | MenuAction::ChooseFiles(_) => Ok(()),
-            MenuAction::SendFiles { target, files } => {
-                self.set_notice(Some(format!("Sending to {target}…")));
-                run::installed()
-                    .and_then(|m| run::ask_status(&m))
-                    .and_then(|status| run::send_files(&status, &target, &files))
-                    .and_then(|results| sent_line(&target, &results))
-                    .map(|line| notification::post("taildrop-sent", &line, ""))
+            MenuAction::Install => run::install().map(|()| None),
+            MenuAction::Connect => self.turn(true, changed),
+            MenuAction::Disconnect => self.turn(false, changed),
+            MenuAction::ExitNode(name) => {
+                let _changing = lock(&self.changing);
+                run::load_settings()
+                    .and_then(|settings| {
+                        run::apply(&taillight_core::Settings {
+                            exit_nodes: name,
+                            ..settings
+                        })
+                    })
+                    .map(|()| None)
             }
-            MenuAction::StartAtLogin(on) => login_item::set(on),
+            // The menu bar opens the windows and copies itself, on the main thread.
+            MenuAction::Traffic
+            | MenuAction::Settings
+            | MenuAction::Copy(_)
+            | MenuAction::ChooseFiles(_) => Ok(None),
+            MenuAction::SendFiles { target, files } => run::installed()
+                .and_then(|m| run::ask_status(&m))
+                .and_then(|status| run::send_files(&status, &target, &files))
+                .and_then(|results| sent_line(&target, &results))
+                .map(|line| {
+                    notification::post("taildrop-sent", &line, "");
+                    None
+                }),
             MenuAction::SignIn => run::installed()
                 .and_then(|m| run::start_login(&m))
-                .map(|url| {
-                    self.set_notice(url.map(|_| "Continue in your browser to sign in".into()));
-                }),
+                .map(|url| url.map(|_| "Continue in your browser to sign in.".into())),
         };
-        match result {
-            Ok(()) if !is_sign_in => self.set_notice(None),
-            Ok(()) => {}
-            Err(message) => self.set_notice(Some(message)),
+        self.set_notice(result.unwrap_or_else(|why| {
+            log_failure(&failure, &why);
+            Some(failure)
+        }));
+    }
+}
+
+/// What the menu says when `action` failed. The system log says why.
+fn failure(action: &MenuAction) -> String {
+    match action {
+        MenuAction::Install => {
+            "Taillight could not be set up. Choose Install… to try again.".into()
         }
+        MenuAction::Connect => {
+            "Taillight could not connect. Turn it off and on to try again.".into()
+        }
+        MenuAction::Disconnect => "Taillight could not disconnect. Try again.".into(),
+        MenuAction::ExitNode(_) => "The exit node could not be changed. Choose it again.".into(),
+        MenuAction::SignIn => {
+            "The sign-in page could not be opened. Choose Sign In… to try again.".into()
+        }
+        MenuAction::SendFiles { target, .. } => {
+            format!("Not everything was sent to {target}. Check that it is online, then try again.")
+        }
+        MenuAction::Traffic
+        | MenuAction::Settings
+        | MenuAction::Copy(_)
+        | MenuAction::ChooseFiles(_) => "That did not work. Try again.".into(),
     }
 }
 
@@ -136,81 +209,91 @@ pub enum Tunnel {
     Down,
     /// Coming up.
     Connecting,
+    /// Going down.
+    Disconnecting,
     /// Connected, with the tunnel's status.
     Up(Box<Status>),
-    /// Something failed while asking.
+    /// It gave no answer, and why.
     Unknown(String),
 }
 
-fn item(title: &str, action: MenuAction) -> MenuEntry {
-    MenuEntry::Item {
+impl Tunnel {
+    /// The tunnel while the user's switch is being turned to `on`, before macOS says so too.
+    fn while_turning(self, on: Option<bool>) -> Self {
+        match (on, self) {
+            (Some(true), Tunnel::Down) => Tunnel::Connecting,
+            (Some(false), Tunnel::Up(_) | Tunnel::Connecting | Tunnel::Unknown(_)) => {
+                Tunnel::Disconnecting
+            }
+            (_, tunnel) => tunnel,
+        }
+    }
+}
+
+fn item(title: &str, detail: &str, action: MenuAction) -> MenuItem {
+    MenuItem {
         title: title.into(),
+        detail: detail.into(),
         action,
+        key: "",
         checked: false,
         enabled: true,
     }
 }
 
-/// The Exit Node submenu: the node in use and why, None, Auto, then each peer that offers itself, with
-/// in the order they are tried with their scores, and a check mark on the one in use (ADR 0007).
-/// Choosing a peer makes it the only one wanted.
+/// The Exit Node submenu: Off, Automatic, then each device that offers itself, in the order they are
+/// tried and with how it is doing (ADR 0007). The check mark is on Off or Automatic if that is the choice,
+/// and otherwise on the device in use. Choosing a device makes it the only one wanted.
 fn exit_node_menu(status: &Status) -> MenuEntry {
-    let mut entries = Vec::new();
-    if let Some(label) = &status.exit_node {
-        let label = if status.blocking {
-            "none is healthy, so the internet is blocked"
-        } else {
-            label.as_str()
-        };
-        entries.push(MenuEntry::Item {
-            title: format!("In use: {label}"),
-            action: MenuAction::ExitNode(status.exit_nodes.clone()),
-            checked: false,
-            enabled: false,
-        });
-        entries.push(MenuEntry::Separator);
-    }
-    entries.push(MenuEntry::Item {
-        title: "None".into(),
-        action: MenuAction::ExitNode(Vec::new()),
-        checked: status.exit_nodes.is_empty(),
-        enabled: true,
-    });
-    entries.push(MenuEntry::Item {
-        title: "Auto".into(),
-        action: MenuAction::ExitNode(vec![AUTO.into()]),
-        checked: status.exit_nodes == [AUTO],
-        enabled: true,
-    });
+    let choice = |title: &str, wanted: Vec<String>| MenuItem {
+        checked: status.exit_nodes == wanted,
+        ..item(title, "", MenuAction::ExitNode(wanted))
+    };
+    let (off, automatic) = (
+        choice("Off", Vec::new()),
+        choice("Automatic", vec![AUTO.into()]),
+    );
+    let one_of_them = !off.checked && !automatic.checked;
+    let mut entries = vec![MenuEntry::Item(off), MenuEntry::Item(automatic)];
     let mut offering: Vec<_> = status.peers.iter().filter(|d| d.exit_node_option).collect();
     let candidate = |id: &str| status.exit_candidates.iter().position(|c| c.id == id);
-    offering.sort_by_key(|d| candidate(&d.id).unwrap_or(usize::MAX));
+    offering.sort_by_key(|d| (!d.online, candidate(&d.id).unwrap_or(usize::MAX)));
     if !offering.is_empty() {
         entries.push(MenuEntry::Separator);
     }
     for device in offering {
-        let title = match candidate(&device.id) {
-            Some(i) => format!("{}  {}", device.name, quality(&status.exit_candidates[i])),
-            None => device.name.clone(),
+        let detail = match candidate(&device.id) {
+            _ if !device.online => "Offline".into(),
+            Some(i) => quality(&status.exit_candidates[i]),
+            None => "Not measured yet".into(),
         };
-        entries.push(MenuEntry::Item {
-            title,
-            action: MenuAction::ExitNode(vec![device.name.clone()]),
-            checked: status.exit_node_id.as_deref() == Some(device.id.as_str()),
+        entries.push(MenuEntry::Item(MenuItem {
+            checked: one_of_them && status.exit_node_id.as_deref() == Some(device.id.as_str()),
             enabled: device.online,
-        });
+            ..item(
+                &device.name,
+                &detail,
+                MenuAction::ExitNode(vec![device.name.clone()]),
+            )
+        }));
     }
+    let detail = match exit_node_name(status) {
+        Some(name) => name,
+        None if status.exit_node.is_some() => "None working",
+        None => "Off",
+    };
     MenuEntry::Submenu {
         title: "Exit Node".into(),
+        detail: detail.into(),
         entries,
     }
 }
 
 /// How an exit node is doing, for its menu item: the round trip, and whether it is relayed, loses
 /// packets or failed lately.
-fn quality(c: &taillight_core::ipc::ExitCandidate) -> String {
+fn quality(c: &ExitCandidate) -> String {
     let Some(score) = c.score_ms else {
-        return "not measured yet".into();
+        return "Not measured yet".into();
     };
     let mut parts = vec![format!("{} ms", c.round_trip_ms.unwrap_or(score))];
     if !c.direct {
@@ -225,129 +308,199 @@ fn quality(c: &taillight_core::ipc::ExitCandidate) -> String {
     parts.join(", ")
 }
 
-/// The first lines of the menu while the tunnel is up: the state in the menu's words, and why it
-/// stopped, if it says, on a line of its own.
-fn state_lines(status: &Status) -> Vec<String> {
-    let state = match status.state {
-        _ if status.blocking => "Internet blocked: no exit node is healthy",
-        State::NeedsLogin => "Signed out",
-        state => cli::state_text(state),
+/// The name of the exit node in use, if one is.
+pub(crate) fn exit_node_name(status: &Status) -> Option<&str> {
+    let id = status.exit_node_id.as_deref()?;
+    let peer = status.peers.iter().find(|d| d.id == id).map(|d| &d.name);
+    let candidate = || {
+        status
+            .exit_candidates
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| &c.name)
     };
-    let mut lines = vec![state.to_string()];
-    if !status.problem.is_empty() {
-        lines.push(sentence(&status.problem));
+    peer.or_else(candidate).map(String::as_str)
+}
+
+/// How internet traffic leaves this Mac.
+fn route(status: &Status) -> String {
+    match exit_node_name(status) {
+        Some(name) => format!("Internet traffic leaves through {name}"),
+        None if status.exit_node.is_some() => {
+            "No exit node is working, so internet traffic leaves directly".into()
+        }
+        None => "Internet traffic leaves directly".into(),
     }
-    lines
 }
 
 /// `text` with a capital first letter, as a line of the menu starts.
-fn sentence(text: &str) -> String {
+pub(crate) fn sentence(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map_or_else(String::new, |first| {
         first.to_uppercase().chain(chars).collect()
     })
 }
 
-/// The last entries before Quit: whether macOS opens Taillight at login; a click turns it over.
-pub fn login_entries(on: bool) -> [MenuEntry; 2] {
-    [
-        MenuEntry::Separator,
-        MenuEntry::Item {
-            title: "Open at Login".into(),
-            action: MenuAction::StartAtLogin(!on),
-            checked: on,
-            enabled: true,
+/// The switch's name for VoiceOver while it says whether this Mac is connected.
+const CONNECTED: &str = "Connected";
+
+/// The header's words and switch; there is no warning.
+fn header(title: &str, detail: &str, switch: Option<bool>) -> Header {
+    Header {
+        title: title.into(),
+        detail: detail.into(),
+        switch,
+        switch_name: CONNECTED.into(),
+        ..Header::default()
+    }
+}
+
+/// The header while the tunnel is up.
+fn up_header(status: &Status) -> Header {
+    let on = Some(true);
+    let mut header = match status.state {
+        State::Running if status.blocking => Header {
+            alert: true,
+            ..header(
+                "Internet blocked",
+                "No exit node is working, so Taillight stopped internet traffic",
+                on,
+            )
         },
-    ]
+        State::Running => header("Connected", &route(status), on),
+        State::NeedsLogin => Header {
+            // On, but not connected to anything.
+            switch_name: "Taillight".into(),
+            ..header("Signed out", "Sign in to reach your devices", on)
+        },
+        State::NeedsMachineAuth => Header {
+            switch_name: "Taillight".into(),
+            ..header(
+                "Waiting for approval",
+                "An admin of your network has to approve this Mac",
+                on,
+            )
+        },
+        State::NoState | State::Starting => header("Connecting…", "Looking for your network", on),
+        State::Stopped => header("Stopped", "Turn Taillight off and on to try again", on),
+    };
+    header
+        .notes
+        .extend(cli::key_expiry_line(status, cli::now()));
+    header
+}
+
+/// The entries while this Mac is on the network.
+fn running_entries(status: &Status) -> Vec<MenuEntry> {
+    let mut entries = Vec::new();
+    if status.blocking {
+        entries.push(MenuEntry::Item(item(
+            "Turn Off Exit Node",
+            "",
+            MenuAction::ExitNode(Vec::new()),
+        )));
+        entries.push(MenuEntry::Separator);
+    }
+    if let Some(me) = &status.this_device {
+        entries.push(MenuEntry::Submenu {
+            title: "This Device".into(),
+            detail: String::new(),
+            entries: copy_entries(me),
+        });
+    }
+    entries.push(exit_node_menu(status));
+    entries.push(MenuEntry::Submenu {
+        title: "Devices".into(),
+        detail: String::new(),
+        entries: device_entries(status),
+    });
+    entries.push(MenuEntry::Separator);
+    entries.push(MenuEntry::Item(item(
+        "Show Traffic",
+        "",
+        MenuAction::Traffic,
+    )));
+    entries
 }
 
 /// The menu's contents.
 pub fn menu_state(tunnel: Tunnel, notice: Option<&str>) -> MenuState {
-    let (mut lines, entries, connected, badge) = match tunnel {
+    let (mut header, mut entries, icon) = match tunnel {
         Tunnel::NotInstalled => (
-            vec!["Not installed".to_string()],
-            vec![item("Install…", MenuAction::Install)],
-            false,
-            "",
+            header(
+                "Not set up",
+                "Installing adds Taillight to this Mac’s network settings",
+                None,
+            ),
+            vec![MenuEntry::Item(item("Install…", "", MenuAction::Install))],
+            Icon::Off,
         ),
         Tunnel::Down => (
-            vec!["Disconnected".to_string()],
-            vec![item("Connect", MenuAction::Connect)],
-            false,
-            "",
+            header(
+                "Not connected",
+                "This Mac and your other devices can’t reach each other",
+                Some(false),
+            ),
+            Vec::new(),
+            Icon::Off,
         ),
         Tunnel::Connecting => (
-            vec!["Connecting…".to_string()],
-            vec![item("Disconnect", MenuAction::Disconnect)],
-            false,
-            "",
+            header("Connecting…", "Looking for your network", Some(true)),
+            Vec::new(),
+            Icon::Off,
         ),
-        Tunnel::Unknown(message) => (
-            vec![message],
-            vec![item("Disconnect", MenuAction::Disconnect)],
-            false,
-            "",
+        Tunnel::Disconnecting => (
+            header("Disconnecting…", "", Some(false)),
+            Vec::new(),
+            Icon::Off,
+        ),
+        Tunnel::Unknown(_) => (
+            Header {
+                alert: true,
+                ..header(
+                    "Taillight is not answering",
+                    "Turn it off and on to try again",
+                    Some(true),
+                )
+            },
+            Vec::new(),
+            Icon::Off,
         ),
         Tunnel::Up(status) => {
-            let mut lines = state_lines(&status);
-            lines.extend(account(&status).map(str::to_string));
-            if let Some(me) = &status.this_device {
-                lines.push(format!("{}  {}", me.name, me.ipv4));
-            }
-            if let Some(exit) = &status.exit_node
-                && !status.blocking
-            {
-                lines.push(format!("Exit node: {exit}"));
-            }
-            lines.extend(cli::key_expiry_line(&status, cli::now()));
-            let mut entries = Vec::new();
-            if status.blocking {
-                entries.push(item("Turn Exit Node Off", MenuAction::ExitNode(Vec::new())));
-                entries.push(MenuEntry::Separator);
-            }
-            if status.state == State::NeedsLogin {
-                entries.push(item("Sign In…", MenuAction::SignIn));
-            }
-            if status.state == State::Running {
-                entries.extend(device_menus(&status));
-                entries.push(exit_node_menu(&status));
-                entries.push(MenuEntry::Separator);
-                entries.push(item("Show Traffic", MenuAction::Traffic));
-                entries.push(MenuEntry::Separator);
-            }
-            entries.push(item("Disconnect", MenuAction::Disconnect));
-            if status.state == State::Running {
-                entries.push(item("Sign Out", MenuAction::SignOut));
-            }
-            let badge = if status.blocking { "Blocked" } else { "" };
-            (
-                lines,
-                entries,
-                status.state == State::Running && !status.blocking,
-                badge,
-            )
+            let entries = match status.state {
+                State::Running => running_entries(&status),
+                State::NeedsLogin => {
+                    vec![MenuEntry::Item(item("Sign In…", "", MenuAction::SignIn))]
+                }
+                _ => Vec::new(),
+            };
+            let icon = match status.state {
+                State::Running if status.blocking => Icon::Blocked,
+                State::Running => Icon::Connected,
+                _ => Icon::Off,
+            };
+            (up_header(&status), entries, icon)
         }
     };
-    if let Some(notice) = notice {
-        lines.push(sentence(notice));
-    }
+    header.notes.extend(notice.map(str::to_owned));
+    entries.push(MenuEntry::Item(MenuItem {
+        key: ",",
+        ..item("Settings…", "", MenuAction::Settings)
+    }));
     MenuState {
-        lines,
+        header,
         entries,
-        connected,
-        badge: badge.into(),
+        icon,
     }
 }
 
 /// The account this Mac is signed in with, as its login name.
-fn account(status: &Status) -> Option<&str> {
+pub(crate) fn account(status: &Status) -> Option<&str> {
     let me = status.this_device.as_ref()?;
     let user = status.users.iter().find(|u| u.id == me.user_id)?;
     Some(user.login_name.as_str()).filter(|n| !n.is_empty())
 }
 
-/// *My Devices*, this user's other devices, then *Network Devices*, everyone else's, if any. Each
-/// says whether it is online; a click copies its address.
 /// What sending said: how many files went, or the first failure.
 fn sent_line(target: &str, results: &[Result<u64, String>]) -> Result<String, String> {
     if let Some(Err(message)) = results.iter().find(|result| result.is_err()) {
@@ -359,262 +512,513 @@ fn sent_line(target: &str, results: &[Result<u64, String>]) -> Result<String, St
     })
 }
 
-fn device_menus(status: &Status) -> Vec<MenuEntry> {
-    let mine = |d: &&Device| {
-        status
-            .this_device
-            .as_ref()
-            .is_some_and(|me| me.user_id == d.user_id)
-    };
-    let entry = |d: &Device| MenuEntry::Item {
-        title: format!(
-            "{}  {}{}",
-            d.name,
-            d.ipv4,
-            if d.online { "" } else { "  offline" }
-        ),
-        action: MenuAction::Copy(d.ipv4.to_string()),
-        checked: false,
-        enabled: true,
-    };
-    let (own, others): (Vec<&Device>, Vec<&Device>) = status.peers.iter().partition(mine);
-    let mut menus = vec![MenuEntry::Submenu {
-        title: "My Devices".into(),
-        entries: if own.is_empty() {
-            vec![MenuEntry::Item {
-                title: "No other devices".into(),
-                action: MenuAction::Copy(String::new()),
-                checked: false,
-                enabled: false,
-            }]
+/// The groups of the Devices submenu, in its order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Group {
+    /// The user's own.
+    Yours,
+    /// What works for others: a device with tags, or one of the user's that is an exit node or routes a
+    /// subnet.
+    Servers,
+    /// Other people's.
+    Shared,
+}
+
+impl Group {
+    const ALL: [Group; 3] = [Group::Yours, Group::Servers, Group::Shared];
+
+    fn title(self) -> &'static str {
+        match self {
+            Group::Yours => "Your Devices",
+            Group::Servers => "Servers",
+            Group::Shared => "Shared with You",
+        }
+    }
+
+    fn of(device: &Device, me: Option<&Device>) -> Self {
+        let mine = me.is_some_and(|me| me.user_id == device.user_id);
+        // A device from another tailnet may have tags there.
+        if device.unsigned_peer_api_only || !(mine || device.tagged) {
+            Group::Shared
+        } else if device.tagged || device.exit_node_option || !device.subnet_routes.is_empty() {
+            Group::Servers
         } else {
-            own.into_iter().map(entry).collect()
-        },
-    }];
-    if !others.is_empty() {
-        menus.push(MenuEntry::Submenu {
-            title: "Network Devices".into(),
-            entries: others.into_iter().map(entry).collect(),
-        });
+            Group::Yours
+        }
     }
-    if status.taildrop {
-        let targets = taildrop::targets(status);
-        menus.push(MenuEntry::Submenu {
-            title: "Send File To".into(),
-            entries: if targets.is_empty() {
-                vec![MenuEntry::Item {
-                    title: "No device can receive files now".into(),
-                    action: MenuAction::Copy(String::new()),
-                    checked: false,
-                    enabled: false,
-                }]
-            } else {
-                targets
-                    .into_iter()
-                    .map(|d| MenuEntry::Item {
-                        title: format!("{}…", d.name),
-                        action: MenuAction::ChooseFiles(d.name.clone()),
-                        checked: false,
-                        enabled: true,
-                    })
-                    .collect()
-            },
-        });
+}
+
+/// The Devices submenu: the other devices by group, those online first. Each opens what can be done
+/// with it.
+fn device_entries(status: &Status) -> Vec<MenuEntry> {
+    let me = status.this_device.as_ref();
+    let targets = taildrop::targets(status);
+    let mut entries = Vec::new();
+    for group in Group::ALL {
+        let mut devices: Vec<&Device> = status
+            .peers
+            .iter()
+            .filter(|device| Group::of(device, me) == group)
+            .collect();
+        if devices.is_empty() {
+            continue;
+        }
+        devices.sort_by_key(|device| !device.online);
+        if !entries.is_empty() {
+            entries.push(MenuEntry::Separator);
+        }
+        entries.push(MenuEntry::Heading(group.title().into()));
+        entries.extend(devices.into_iter().map(|device| {
+            device_menu(device, targets.iter().any(|target| target.id == device.id))
+        }));
     }
-    menus
+    if entries.is_empty() {
+        entries.push(MenuEntry::Item(MenuItem {
+            enabled: false,
+            ..item("No other devices yet", "", MenuAction::Copy(String::new()))
+        }));
+    }
+    entries
+}
+
+/// What can be copied of a device. What it does not have is left out.
+fn copy_entries(device: &Device) -> Vec<MenuEntry> {
+    let (ipv4, ipv6) = (device.ipv4, device.ipv6);
+    let address = (ipv4 != Ipv4Addr::UNSPECIFIED).then(|| ipv4.to_string());
+    let long = (ipv6 != Ipv6Addr::UNSPECIFIED).then(|| ipv6.to_string());
+    let rows = [
+        ("Copy Address", address.clone(), address),
+        ("Copy IPv6 Address", long, Some(shortened(ipv6))),
+        ("Copy Name", Some(device.name.clone()), None),
+        ("Copy Full Name", Some(device.dns_name.clone()), None),
+    ];
+    rows.into_iter()
+        .filter_map(|(title, text, detail)| {
+            let text = text.filter(|text| !text.is_empty())?;
+            let detail = detail.unwrap_or_default();
+            Some(MenuEntry::Item(item(
+                title,
+                &detail,
+                MenuAction::Copy(text),
+            )))
+        })
+        .collect()
+}
+
+/// An IPv6 address by its first and last group, such as `fd7a:…:6c12`.
+fn shortened(address: Ipv6Addr) -> String {
+    let [first, .., last] = address.segments();
+    format!("{first:x}:…:{last:x}")
+}
+
+/// One device: its name, what is worth knowing, and what can be done with it.
+fn device_menu(device: &Device, takes_files: bool) -> MenuEntry {
+    let address = device.ipv4.to_string();
+    let detail = if !device.online {
+        "Offline"
+    } else if device.exit_node_option {
+        "Exit node"
+    } else {
+        &address
+    };
+    let mut entries = copy_entries(device);
+    if takes_files {
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::Item(item(
+            "Send File…",
+            "",
+            MenuAction::ChooseFiles(device.name.clone()),
+        )));
+    }
+    MenuEntry::Submenu {
+        title: device.name.clone(),
+        detail: detail.into(),
+        entries,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
 
-    use taillight_core::ipc::User;
-
     use super::*;
 
-    fn me() -> Device {
+    fn device(name: &str, last: u8) -> Device {
         Device {
-            id: "id-macbook".into(),
-            name: "macbook".into(),
-            dns_name: "macbook.example.ts.net".into(),
-            ipv4: Ipv4Addr::new(100, 64, 0, 1),
-            ipv6: "fd7a:115c:a1e0::1".parse().unwrap(),
+            id: format!("id-{name}"),
+            name: name.into(),
+            dns_name: format!("{name}.example.ts.net"),
+            ipv4: Ipv4Addr::new(100, 64, 0, last),
+            ipv6: Ipv6Addr::new(
+                0xfd7a,
+                0x115c,
+                0xa1e0,
+                0,
+                0,
+                0,
+                0x12,
+                0x6c00 + u16::from(last),
+            ),
             online: true,
-            exit_node_option: false,
-            subnet_routes: vec![],
-            key: String::new(),
-            os: String::new(),
-            app: String::new(),
-            user_id: 0,
-            cur_addr: String::new(),
-            relay: String::new(),
-            post_quantum: true,
-            ..Default::default()
+            user_id: 7,
+            ..Device::default()
         }
     }
 
+    fn running(peers: Vec<Device>) -> Status {
+        Status {
+            state: State::Running,
+            this_device: Some(device("macbook", 1)),
+            peers,
+            ..Status::default()
+        }
+    }
+
+    fn up(status: Status) -> MenuState {
+        menu_state(Tunnel::Up(Box::new(status)), None)
+    }
+
+    /// The titles of `entries`, with what is at their right.
+    fn lines(entries: &[MenuEntry]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|entry| match entry {
+                MenuEntry::Item(MenuItem { title, detail, .. })
+                | MenuEntry::Submenu { title, detail, .. } => {
+                    format!("{title} {detail}").trim_end().to_string()
+                }
+                MenuEntry::Heading(title) => format!("# {title}"),
+                MenuEntry::Separator => "-".into(),
+            })
+            .collect()
+    }
+
+    fn submenu<'a>(entries: &'a [MenuEntry], wanted: &str) -> &'a [MenuEntry] {
+        entries
+            .iter()
+            .find_map(|entry| match entry {
+                MenuEntry::Submenu { title, entries, .. } if title == wanted => Some(entries),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no submenu {wanted}"))
+    }
+
+    fn checked(entries: &[MenuEntry]) -> Vec<&str> {
+        entries
+            .iter()
+            .filter_map(|entry| match entry {
+                MenuEntry::Item(item) if item.checked => Some(item.title.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
-    fn each_state_offers_the_next_step() {
-        assert_eq!(
-            menu_state(Tunnel::NotInstalled, None).entries,
-            [item("Install…", MenuAction::Install)]
-        );
-        assert_eq!(
-            menu_state(Tunnel::Down, None).entries,
-            [item("Connect", MenuAction::Connect)]
-        );
+    fn the_switch_is_there_whenever_there_is_something_to_connect() {
+        let switch = |tunnel| menu_state(tunnel, None).header.switch;
+        assert_eq!(switch(Tunnel::NotInstalled), None);
+        assert_eq!(switch(Tunnel::Down), Some(false));
+        assert_eq!(switch(Tunnel::Connecting), Some(true));
+        assert_eq!(switch(Tunnel::Disconnecting), Some(false));
+        assert_eq!(switch(Tunnel::Up(Box::default())), Some(true));
+        assert_eq!(switch(Tunnel::Unknown("no answer".into())), Some(true));
+    }
+
+    #[test]
+    fn a_turned_switch_shows_at_once() {
+        let up = || Tunnel::Up(Box::default());
+        assert_eq!(Tunnel::Down.while_turning(Some(true)), Tunnel::Connecting);
+        assert_eq!(up().while_turning(Some(true)), up());
+        assert_eq!(up().while_turning(Some(false)), Tunnel::Disconnecting);
+        assert_eq!(Tunnel::Down.while_turning(Some(false)), Tunnel::Down);
+        assert_eq!(up().while_turning(None), up());
+    }
+
+    #[test]
+    fn every_state_ends_with_settings_and_offers_the_next_step() {
+        let entries = |tunnel| lines(&menu_state(tunnel, None).entries);
+        assert_eq!(entries(Tunnel::NotInstalled), ["Install…", "Settings…"]);
+        assert_eq!(entries(Tunnel::Down), ["Settings…"]);
         let needs_login = Status {
             state: State::NeedsLogin,
-            this_device: None,
-            peers: vec![],
-            exit_node: None,
             ..Status::default()
         };
         assert_eq!(
-            menu_state(Tunnel::Up(Box::new(needs_login)), None).entries,
+            entries(Tunnel::Up(Box::new(needs_login))),
+            ["Sign In…", "Settings…"]
+        );
+    }
+
+    #[test]
+    fn connected_says_how_internet_traffic_leaves() {
+        let mini = Device {
+            exit_node_option: true,
+            ..device("mini", 2)
+        };
+        let status = Status {
+            exit_node: Some("mini (nas failed: no reply through it)".into()),
+            exit_node_id: Some("id-mini".into()),
+            exit_nodes: vec!["nas".into(), "mini".into()],
+            ..running(vec![mini])
+        };
+        let state = up(status.clone());
+        assert_eq!(state.icon, Icon::Connected);
+        assert!(!state.header.alert);
+        assert_eq!(state.header.title, "Connected");
+        assert_eq!(state.header.detail, "Internet traffic leaves through mini");
+        assert_eq!(
+            lines(&state.entries),
             [
-                item("Sign In…", MenuAction::SignIn),
-                item("Disconnect", MenuAction::Disconnect)
+                "This Device",
+                "Exit Node mini",
+                "Devices",
+                "-",
+                "Show Traffic",
+                "Settings…"
+            ]
+        );
+        let off = up(running(vec![]));
+        assert_eq!(off.header.detail, "Internet traffic leaves directly");
+        assert_eq!(lines(&off.entries)[1], "Exit Node Off");
+        // Wanted, none healthy, and the settings say to go directly then.
+        let direct = up(Status {
+            exit_node_id: None,
+            ..status
+        });
+        assert_eq!(
+            direct.header.detail,
+            "No exit node is working, so internet traffic leaves directly"
+        );
+    }
+
+    #[test]
+    fn blocking_warns_and_has_the_way_out_first() {
+        let state = up(Status {
+            exit_node: Some("none healthy, blocking: gone not found".into()),
+            exit_nodes: vec!["gone".into()],
+            blocking: true,
+            ..running(vec![])
+        });
+        assert_eq!(state.icon, Icon::Blocked);
+        assert!(state.header.alert);
+        assert_eq!(state.header.title, "Internet blocked");
+        assert_eq!(
+            state.entries[0],
+            MenuEntry::Item(item(
+                "Turn Off Exit Node",
+                "",
+                MenuAction::ExitNode(Vec::new())
+            ))
+        );
+    }
+
+    #[test]
+    fn what_a_device_does_not_have_is_left_out() {
+        let new = Device {
+            name: "macbook".into(),
+            ..Device::default()
+        };
+        assert_eq!(lines(&copy_entries(&new)), ["Copy Name"]);
+        let this = up(running(vec![])).entries;
+        assert_eq!(
+            lines(submenu(&this, "This Device")),
+            [
+                "Copy Address 100.64.0.1",
+                "Copy IPv6 Address fd7a:…:6c01",
+                "Copy Name",
+                "Copy Full Name"
             ]
         );
     }
 
     #[test]
-    fn connected_shows_this_mac_and_the_exit_node() {
-        let status = Status {
-            state: State::Running,
-            this_device: Some(me()),
-            peers: vec![],
-            exit_node: Some("mini".into()),
-            ..Status::default()
-        };
-        let state = menu_state(
-            Tunnel::Up(Box::new(status)),
-            Some("Continue in your browser to sign in"),
-        );
-        assert!(state.connected);
-        assert_eq!(
-            state.lines,
-            [
-                "Connected",
-                "macbook  100.64.0.1",
-                "Exit node: mini",
-                "Continue in your browser to sign in"
-            ]
-        );
-        assert_eq!(
-            state.entries[2..],
-            [
-                MenuEntry::Separator,
-                item("Show Traffic", MenuAction::Traffic),
-                MenuEntry::Separator,
-                item("Disconnect", MenuAction::Disconnect),
-                item("Sign Out", MenuAction::SignOut)
-            ]
-        );
+    fn no_answer_says_what_to_do_and_not_why() {
+        let state = menu_state(Tunnel::Unknown("XPC error 4".into()), None);
+        assert!(state.header.alert);
+        assert_eq!(state.header.title, "Taillight is not answering");
+        assert_eq!(state.header.detail, "Turn it off and on to try again");
+        assert!(state.header.notes.is_empty());
     }
 
     #[test]
-    fn shows_the_account_and_the_devices_with_a_click_that_copies() {
+    fn devices_are_in_groups_with_those_online_first() {
         let status = Status {
-            state: State::Running,
-            this_device: Some(Device { user_id: 7, ..me() }),
-            peers: vec![
-                Device {
-                    user_id: 7,
-                    ..peer("mini", true, true)
-                },
-                Device {
-                    ipv4: Ipv4Addr::new(100, 64, 0, 3),
-                    user_id: 7,
-                    ..peer("nas", false, false)
-                },
-                Device {
-                    user_id: 8,
-                    ..peer("printer", true, false)
-                },
-            ],
-            users: vec![User {
-                id: 7,
-                login_name: "pat@example.com".into(),
-                display_name: "Pat".into(),
-            }],
-            ..Status::default()
-        };
-        let state = menu_state(Tunnel::Up(Box::new(status)), None);
-        assert_eq!(
-            state.lines,
-            ["Connected", "pat@example.com", "macbook  100.64.0.1"]
-        );
-        assert_eq!(state.badge, "");
-        let copy = |title: &str, address: &str| MenuEntry::Item {
-            title: title.into(),
-            action: MenuAction::Copy(address.into()),
-            checked: false,
-            enabled: true,
-        };
-        assert_eq!(
-            state.entries[..2],
-            [
-                MenuEntry::Submenu {
-                    title: "My Devices".into(),
-                    entries: vec![
-                        copy("mini  100.64.0.1", "100.64.0.1"),
-                        copy("nas  100.64.0.3  offline", "100.64.0.3"),
-                    ],
-                },
-                MenuEntry::Submenu {
-                    title: "Network Devices".into(),
-                    entries: vec![copy("printer  100.64.0.1", "100.64.0.1")],
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn send_file_lists_own_devices_that_take_files() {
-        let status = Status {
-            state: State::Running,
-            this_device: Some(Device { user_id: 7, ..me() }),
-            peers: vec![
-                Device {
-                    user_id: 7,
-                    peerapi_port: Some(41000),
-                    ..peer("phone", true, false)
-                },
-                Device {
-                    user_id: 8,
-                    peerapi_port: Some(41000),
-                    ..peer("theirs", true, false)
-                },
-            ],
             taildrop: true,
+            ..running(vec![
+                Device {
+                    online: false,
+                    ..device("old-imac", 6)
+                },
+                Device {
+                    peerapi_port: Some(41000),
+                    ..device("phone", 5)
+                },
+                Device {
+                    exit_node_option: true,
+                    ..device("home-nas", 4)
+                },
+                Device {
+                    user_id: 99,
+                    tagged: true,
+                    ..device("web", 8)
+                },
+                Device {
+                    user_id: 8,
+                    peerapi_port: Some(41000),
+                    ..device("printer", 9)
+                },
+                Device {
+                    user_id: 8,
+                    tagged: true,
+                    unsigned_peer_api_only: true,
+                    ..device("their-server", 10)
+                },
+            ])
+        };
+        let state = up(status);
+        let devices = submenu(&state.entries, "Devices");
+        assert_eq!(
+            lines(devices),
+            [
+                "# Your Devices",
+                "phone 100.64.0.5",
+                "old-imac Offline",
+                "-",
+                "# Servers",
+                "home-nas Exit node",
+                "web 100.64.0.8",
+                "-",
+                "# Shared with You",
+                "printer 100.64.0.9",
+                "their-server 100.64.0.10",
+            ]
+        );
+        assert_eq!(
+            submenu(devices, "phone"),
+            [
+                MenuEntry::Item(item(
+                    "Copy Address",
+                    "100.64.0.5",
+                    MenuAction::Copy("100.64.0.5".into())
+                )),
+                MenuEntry::Item(item(
+                    "Copy IPv6 Address",
+                    "fd7a:…:6c05",
+                    MenuAction::Copy("fd7a:115c:a1e0::12:6c05".into())
+                )),
+                MenuEntry::Item(item("Copy Name", "", MenuAction::Copy("phone".into()))),
+                MenuEntry::Item(item(
+                    "Copy Full Name",
+                    "",
+                    MenuAction::Copy("phone.example.ts.net".into())
+                )),
+                MenuEntry::Separator,
+                MenuEntry::Item(item(
+                    "Send File…",
+                    "",
+                    MenuAction::ChooseFiles("phone".into())
+                )),
+            ]
+        );
+        // Not online, no PeerAPI, or someone else's.
+        for other in ["old-imac", "home-nas", "printer"] {
+            assert_eq!(submenu(devices, other).len(), 4, "{other}");
+        }
+        assert_eq!(
+            lines(submenu(&up(running(vec![])).entries, "Devices")),
+            ["No other devices yet"]
+        );
+    }
+
+    #[test]
+    fn exit_nodes_show_how_they_do_in_the_order_they_are_tried() {
+        let exit = |name, last, online| Device {
+            exit_node_option: true,
+            online,
+            ..device(name, last)
+        };
+        let candidate = |name: &str, ms| ExitCandidate {
+            id: format!("id-{name}"),
+            name: name.into(),
+            score_ms: ms,
+            round_trip_ms: ms,
+            direct: name == "pi",
+            ..ExitCandidate::default()
+        };
+        let status = Status {
+            exit_node: Some("pi (auto, best: 21 ms)".into()),
+            exit_node_id: Some("id-pi".into()),
+            exit_nodes: vec![AUTO.into()],
+            exit_candidates: vec![
+                candidate("pi", Some(21)),
+                candidate("mini", Some(40)),
+                candidate("vps", None),
+            ],
+            ..running(vec![
+                exit("attic", 2, false),
+                exit("mini", 3, true),
+                exit("pi", 4, true),
+                device("phone", 5),
+                exit("vps", 6, true),
+            ])
+        };
+        let chosen = Status {
+            exit_nodes: vec!["pi".into()],
+            ..status.clone()
+        };
+        assert_eq!(checked(submenu(&up(chosen).entries, "Exit Node")), ["pi"]);
+        let entries = up(status).entries;
+        let nodes = submenu(&entries, "Exit Node");
+        assert_eq!(
+            lines(nodes),
+            [
+                "Off",
+                "Automatic",
+                "-",
+                "pi 21 ms",
+                "mini 40 ms, relayed",
+                "vps Not measured yet",
+                "attic Offline",
+            ]
+        );
+        assert_eq!(checked(nodes), ["Automatic"]);
+        let MenuEntry::Item(attic) = &nodes[6] else {
+            panic!("not an item")
+        };
+        assert!(!attic.enabled);
+        assert_eq!(attic.action, MenuAction::ExitNode(vec!["attic".into()]));
+    }
+
+    #[test]
+    fn a_key_that_expires_soon_shows_and_an_expired_one_asks_to_sign_in() {
+        let soon = Status {
+            key_expiry: Some(cli::now() + 3 * 24 * 60 * 60),
+            ..running(vec![])
+        };
+        assert_eq!(
+            up(soon).header.notes,
+            ["This Mac’s sign-in expires in 3 days"]
+        );
+        let expired = up(Status {
+            state: State::NeedsLogin,
+            problem: "this Mac's key has expired: sign in again".into(),
+            key_expiry: Some(cli::now() - 60),
             ..Status::default()
-        };
-        let send = |status: &Status| {
-            device_menus(status).into_iter().find(
-                |entry| matches!(entry, MenuEntry::Submenu { title, .. } if title == "Send File To"),
-            )
-        };
-        assert_eq!(
-            send(&status),
-            Some(MenuEntry::Submenu {
-                title: "Send File To".into(),
-                entries: vec![MenuEntry::Item {
-                    title: "phone…".into(),
-                    action: MenuAction::ChooseFiles("phone".into()),
-                    checked: false,
-                    enabled: true,
-                }],
-            })
-        );
-        assert_eq!(
-            send(&Status {
-                taildrop: false,
-                ..status
-            }),
-            None
-        );
+        });
+        assert_eq!(expired.header.title, "Signed out");
+        assert_eq!(expired.header.detail, "Sign in to reach your devices");
+        assert!(expired.header.notes.is_empty());
+        assert_eq!(lines(&expired.entries)[0], "Sign In…");
+    }
+
+    #[test]
+    fn the_last_actions_outcome_is_in_the_header() {
+        let state = menu_state(Tunnel::Down, Some("Taillight could not connect."));
+        assert_eq!(state.header.notes, ["Taillight could not connect."]);
+    }
+
+    #[test]
+    fn sending_says_how_many_files_went_or_why_not() {
         assert_eq!(
             sent_line("phone", &[Ok(1), Ok(2)]),
             Ok("Sent 2 files to phone".to_string())
@@ -622,189 +1026,6 @@ mod tests {
         assert_eq!(
             sent_line("phone", &[Ok(1), Err("no".into())]),
             Err("no".into())
-        );
-    }
-
-    #[test]
-    fn blocking_says_so_and_offers_the_way_out_first() {
-        let status = Status {
-            state: State::Running,
-            this_device: Some(me()),
-            exit_node: Some("none healthy, blocking: gone not found".into()),
-            exit_nodes: vec!["gone".into()],
-            blocking: true,
-            ..Status::default()
-        };
-        let state = menu_state(Tunnel::Up(Box::new(status)), None);
-        assert_eq!(state.badge, "Blocked");
-        assert!(!state.connected, "the icon shows the internet as cut off");
-        assert_eq!(
-            state.lines,
-            [
-                "Internet blocked: no exit node is healthy",
-                "macbook  100.64.0.1"
-            ]
-        );
-        assert_eq!(
-            state.entries[0],
-            item("Turn Exit Node Off", MenuAction::ExitNode(Vec::new()))
-        );
-    }
-
-    #[test]
-    fn a_key_that_expires_soon_shows_and_an_expired_one_asks_to_sign_in() {
-        let soon = Status {
-            state: State::Running,
-            key_expiry: Some(cli::now() + 3 * 24 * 60 * 60),
-            ..Status::default()
-        };
-        let lines = menu_state(Tunnel::Up(Box::new(soon)), None).lines;
-        assert_eq!(lines, ["Connected", "Key expires in 3 days"]);
-
-        let expired = Status {
-            state: State::NeedsLogin,
-            problem: "this Mac's key has expired: sign in again".into(),
-            key_expiry: Some(cli::now() - 60),
-            ..Status::default()
-        };
-        let state = menu_state(Tunnel::Up(Box::new(expired)), None);
-        assert_eq!(
-            state.lines,
-            ["Signed out", "This Mac's key has expired: sign in again"]
-        );
-        assert_eq!(state.entries[0], item("Sign In…", MenuAction::SignIn));
-    }
-
-    #[test]
-    fn open_at_login_shows_its_state_and_turns_it_over() {
-        for on in [false, true] {
-            let [separator, login] = login_entries(on);
-            assert_eq!(separator, MenuEntry::Separator);
-            assert_eq!(
-                login,
-                MenuEntry::Item {
-                    title: "Open at Login".into(),
-                    action: MenuAction::StartAtLogin(!on),
-                    checked: on,
-                    enabled: true,
-                }
-            );
-        }
-    }
-
-    fn peer(name: &str, online: bool, exit: bool) -> Device {
-        Device {
-            name: name.into(),
-            id: format!("id-{name}"),
-            online,
-            exit_node_option: exit,
-            ..me()
-        }
-    }
-
-    fn check(title: &str, wanted: &[&str], checked: bool, enabled: bool) -> MenuEntry {
-        MenuEntry::Item {
-            title: title.into(),
-            action: MenuAction::ExitNode(wanted.iter().map(|s| s.to_string()).collect()),
-            checked,
-            enabled,
-        }
-    }
-
-    #[test]
-    fn exit_node_submenu() {
-        let peers = vec![
-            peer("mini", true, true),
-            peer("phone", true, false),
-            peer("pi", false, true),
-        ];
-        let status = Status {
-            state: State::Running,
-            peers,
-            exit_node: Some("mini (nas failed: no reply through it)".into()),
-            exit_node_id: Some("id-mini".into()),
-            exit_nodes: vec!["nas".into(), "mini".into()],
-            ..Status::default()
-        };
-        let MenuEntry::Submenu { title, entries } = exit_node_menu(&status) else {
-            panic!("not a submenu")
-        };
-        assert_eq!(title, "Exit Node");
-        assert_eq!(
-            entries,
-            [
-                check(
-                    "In use: mini (nas failed: no reply through it)",
-                    &["nas", "mini"],
-                    false,
-                    false
-                ),
-                MenuEntry::Separator,
-                check("None", &[], false, true),
-                check("Auto", &[AUTO], false, true),
-                MenuEntry::Separator,
-                check("mini", &["mini"], true, true),
-                check("pi", &["pi"], false, false),
-            ]
-        );
-    }
-
-    #[test]
-    fn exit_nodes_show_their_scores_in_order() {
-        let status = Status {
-            state: State::Running,
-            peers: vec![peer("mini", true, true), peer("pi", true, true)],
-            exit_node: Some("pi (auto, best: 21 ms)".into()),
-            exit_node_id: Some("id-pi".into()),
-            exit_nodes: vec![AUTO.into()],
-            exit_candidates: vec![
-                taillight_core::ipc::ExitCandidate {
-                    id: "id-pi".into(),
-                    name: "pi".into(),
-                    score_ms: Some(21),
-                    round_trip_ms: Some(21),
-                    direct: true,
-                    ..Default::default()
-                },
-                taillight_core::ipc::ExitCandidate {
-                    id: "id-mini".into(),
-                    name: "mini".into(),
-                    ..Default::default()
-                },
-            ],
-            ..Status::default()
-        };
-        let MenuEntry::Submenu { entries, .. } = exit_node_menu(&status) else {
-            panic!("not a submenu")
-        };
-        assert_eq!(
-            entries[5..],
-            [
-                check("pi  21 ms", &["pi"], true, true),
-                check("mini  not measured yet", &["mini"], false, true),
-            ]
-        );
-    }
-
-    #[test]
-    fn none_healthy_is_shown_with_auto_checked() {
-        let status = Status {
-            state: State::Running,
-            exit_node: Some("none healthy, blocking".into()),
-            exit_nodes: vec![AUTO.into()],
-            ..Status::default()
-        };
-        let MenuEntry::Submenu { entries, .. } = exit_node_menu(&status) else {
-            panic!("not a submenu")
-        };
-        assert_eq!(
-            entries,
-            [
-                check("In use: none healthy, blocking", &[AUTO], false, false),
-                MenuEntry::Separator,
-                check("None", &[], false, true),
-                check("Auto", &[AUTO], true, true),
-            ]
         );
     }
 }

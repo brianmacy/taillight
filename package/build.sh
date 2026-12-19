@@ -40,7 +40,7 @@ VERSION=$(sed -nE '/^\[workspace.package\]/,/^\[/s/^version = "(.*)"/\1/p' Cargo
 
 cargo build ${FLAGS[@]+"${FLAGS[@]}"} --locked -p taillight-app -p taillight-tunnel
 rm -rf "$APP" "$ENTITLEMENTS"
-mkdir -p "$APP/Contents/MacOS" "$EXT/Contents/MacOS" "$ENTITLEMENTS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$EXT/Contents/MacOS" "$ENTITLEMENTS"
 cp "target/$PROFILE/taillight" "$APP/Contents/MacOS/Taillight"
 cp "target/$PROFILE/taillight-tunnel" "$EXT/Contents/MacOS/$TUNNEL_ID"
 fill() { sed -e "s/@VERSION@/$VERSION/g" -e "s/@BUILD@/$BUILD/g" -e "s/@TEAM_ID@/$TEAM_ID/g" "$1" > "$2"; }
@@ -48,6 +48,17 @@ fill package/app-Info.plist "$APP/Contents/Info.plist"
 fill package/tunnel-Info.plist "$EXT/Contents/Info.plist"
 fill package/app.entitlements "$ENTITLEMENTS/app.entitlements"
 fill package/tunnel.entitlements "$ENTITLEMENTS/tunnel.entitlements"
+# The app icon, in each size that its catalog names, and the accent colour.
+ASSETS=$OUT/Assets.xcassets
+rm -rf "$ASSETS"
+cp -R package/Assets.xcassets "$ASSETS"
+for size in 16 32 64 128 256 512 1024; do
+    sips -s format png -z $size $size package/app-icon.svg --out "$ASSETS/AppIcon.appiconset/$size.png" >/dev/null
+done
+xcrun actool "$ASSETS" --compile "$APP/Contents/Resources" --app-icon AppIcon --platform macosx \
+    --minimum-deployment-target "$MACOSX_DEPLOYMENT_TARGET" --errors --warnings \
+    --output-partial-info-plist "$OUT/assets.plist" >"$OUT/actool.log" || { cat "$OUT/actool.log" >&2; exit 1; }
+rm -rf "$ASSETS"
 if [[ -n $APP_PROFILE ]]; then cp "$APP_PROFILE" "$APP/Contents/embedded.provisionprofile"; fi
 if [[ -n $TUNNEL_PROFILE ]]; then cp "$TUNNEL_PROFILE" "$EXT/Contents/embedded.provisionprofile"; fi
 plutil -lint -s "$APP/Contents/Info.plist" "$EXT/Contents/Info.plist" "$ENTITLEMENTS"/*.entitlements

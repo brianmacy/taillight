@@ -134,13 +134,15 @@ fn announce(file: &InboxFile, path: &Path) {
     notification::post(
         &format!("taildrop-{}", path.display()),
         &format!("Received {name}"),
-        &format!("From {sender}, in {}", parent(path)),
+        &format!("From {sender}, in {}", folder_name(path)),
     );
 }
 
-fn parent(path: &Path) -> String {
+/// The name of the folder that `path` is in.
+fn folder_name(path: &Path) -> String {
     path.parent()
-        .map(|dir| dir.display().to_string())
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
 
@@ -184,6 +186,12 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_notification_names_the_folder_without_its_path() {
+        let path = Path::new("/Users/someone/Downloads/lawn plan.pdf");
+        assert_eq!(folder_name(path), "Downloads");
     }
 
     #[test]

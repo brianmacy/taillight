@@ -5,6 +5,7 @@ mod edit;
 #[cfg(debug_assertions)]
 mod looks;
 mod menu;
+mod preferences;
 mod receive;
 mod run;
 
@@ -17,7 +18,10 @@ fn main() -> ExitCode {
         taillight_mac_sys::notification::ask_permission();
         let menu = menu::AppMenu::default();
         if let Err(message) = run::offer_login() {
-            menu.set_notice(Some(message));
+            menu::log_failure("Open at Login", &message);
+            menu.set_notice(Some(
+                "Open at Login could not be turned on. Turn it on in Settings.".into(),
+            ));
         }
         receive::start();
         taillight_mac_sys::menu_bar::run(menu);
@@ -26,8 +30,7 @@ fn main() -> ExitCode {
     if let [command, folder, rest @ ..] = args.as_slice()
         && command == "looks"
     {
-        let on_screen = rest.first().is_some_and(|a| a == "--on-screen");
-        looks::run(folder.into(), on_screen, &rest[usize::from(on_screen)..]);
+        return looks::run(folder.into(), rest);
     }
     match cli::parse(&args) {
         Ok(command) => taillight_mac_sys::off_main::run(move || run::run(command)),

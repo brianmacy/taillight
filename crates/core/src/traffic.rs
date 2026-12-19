@@ -120,18 +120,38 @@ pub fn window(samples: &[Sample], now: u64, seconds: u64) -> &[Sample] {
     &samples[start..]
 }
 
-/// The top of the graph's axis for a peak: the next 1, 2 or 5 times a power of ten, at least 0.1 Mbit/s.
-pub fn axis_top(peak: f64) -> f64 {
-    let mut top = 0.1;
-    for _ in 0..12 {
-        for step in [1.0, 2.0, 5.0] {
-            if top * step >= peak {
-                return top * step;
-            }
-        }
-        top *= 10.0;
+/// The graph's scale: received traffic goes up from zero and sent traffic down, in the same steps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Axis {
+    /// Between two grid lines, in Mbit/s.
+    pub step: f64,
+    /// The steps above zero, for received traffic; at least one.
+    pub up: u32,
+    /// The steps below zero, for sent traffic; at least one.
+    pub down: u32,
+}
+
+/// The scale for these peaks in Mbit/s: steps of 1, 2 or 5 times a power of ten, at least 0.05, and at
+/// most two steps either way.
+pub fn axis(received: f64, sent: f64) -> Axis {
+    let wanted = received.max(sent) / 2.0;
+    let step = (-2..10)
+        .flat_map(|power| [1.0, 2.0, 5.0].map(|n| n * 10_f64.powi(power)))
+        .find(|step| *step >= wanted.max(0.05))
+        .unwrap_or(wanted);
+    let steps = |peak: f64| if peak > step { 2 } else { 1 };
+    Axis {
+        step,
+        up: steps(received),
+        down: steps(sent),
     }
-    top
+}
+
+/// The share of these samples' traffic that went through the exit node, in percent; `None` if none did.
+pub fn exit_share(samples: &[Sample]) -> Option<u32> {
+    let total = stats(samples, Line::Total).average;
+    let exit = stats(samples, Line::ExitNode).average;
+    (exit > 0.0 && total > 0.0).then(|| ((exit / total * 100.0).round() as u32).clamp(1, 100))
 }
 
 /// Where a line's samples go in a graph `width` × `height` points, the origin bottom left: `now` at the
@@ -258,18 +278,34 @@ mod tests {
     }
 
     #[test]
-    fn the_axis_ends_at_a_round_number() {
-        for (peak, top) in [
-            (0.0, 0.1),
-            (0.07, 0.1),
-            (0.15, 0.2),
-            (3.2, 5.0),
-            (53.0, 100.0),
-            (111.3, 200.0),
-            (940.0, 1000.0),
-        ] {
-            assert_eq!(axis_top(peak), top, "{peak}");
+    fn the_axis_has_round_steps_and_room_for_both_peaks() {
+        let axis_of = |received, sent| {
+            let Axis { step, up, down } = axis(received, sent);
+            (step, up, down)
+        };
+        assert_eq!(axis_of(0.0, 0.0), (0.05, 1, 1));
+        assert_eq!(axis_of(17.4, 6.8), (10.0, 2, 1));
+        assert_eq!(axis_of(6.8, 17.4), (10.0, 1, 2));
+        assert_eq!(axis_of(3.2, 0.0), (2.0, 2, 1));
+        assert_eq!(axis_of(940.0, 900.0), (500.0, 2, 2));
+        for peak in [0.01, 0.07, 0.15, 3.2, 53.0, 111.3, 940.0] {
+            let Axis { step, up, .. } = axis(peak, 0.0);
+            assert!(step * f64::from(up) >= peak, "{peak}");
         }
+    }
+
+    #[test]
+    fn the_exit_nodes_share_is_of_all_traffic() {
+        let sample = |received_bytes, exit_node_bytes| Sample {
+            received_bytes,
+            exit_node_bytes,
+            ..Sample::default()
+        };
+        assert_eq!(exit_share(&[]), None);
+        assert_eq!(exit_share(&[sample(100, 0)]), None);
+        assert_eq!(exit_share(&[sample(100, 100), sample(100, 24)]), Some(62));
+        // A little is not none.
+        assert_eq!(exit_share(&[sample(100_000, 1)]), Some(1));
     }
 
     #[test]

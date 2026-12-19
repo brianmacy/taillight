@@ -1,19 +1,29 @@
-//! `taillight looks FOLDER`, in debug builds only: writes the menu in sample states as text and draws the
-//! traffic window into FOLDER, for reviewing the design, without showing anything on the screen. The
-//! devices are made up.
+//! `taillight looks FOLDER`, in debug builds only: writes the menu in sample states as text, or opens the
+//! menu and the windows and saves a picture of each, for reviewing the design. The devices are made up.
 
-use std::{net::Ipv4Addr, path::PathBuf};
+use std::{
+    net::Ipv4Addr,
+    path::PathBuf,
+    process::ExitCode,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use taillight_core::{
+    Settings,
     ipc::{Device, ExitCandidate, State, Status, User},
     traffic::Sample,
 };
 use taillight_mac_sys::{
-    menu_bar::{self, MenuAction, MenuHandler, MenuState},
+    looks::{self, DOWN, Key, Look, RETURN, RIGHT, SPACE, Shot},
+    menu_bar::{MenuAction, MenuHandler, MenuState},
+    settings_window::{SettingsChange, SettingsSource, SettingsView},
     traffic_window::TrafficSource,
 };
 
-use crate::menu::{self, Tunnel};
+use crate::{
+    menu::{self, Tunnel},
+    preferences,
+};
 
 fn device(name: &str, last: u8, user_id: i64, online: bool) -> Device {
     Device {
@@ -37,15 +47,18 @@ fn connected() -> Status {
     nas.exit_node_option = true;
     let mut cloud = device("cloud-exit", 9, 1, true);
     cloud.exit_node_option = true;
+    let mut web = device("web-server", 8, 1, true);
+    web.tagged = true;
     Status {
         state: State::Running,
-        this_device: Some(device("work-macbook", 2, 1, true)),
+        this_device: Some(device("macbook", 2, 1, true)),
         peers: vec![
             device("studio-mini", 3, 1, true),
             nas,
             device("phone", 5, 1, true),
             device("old-imac", 6, 1, false),
             cloud,
+            web,
             device("shared-printer", 7, 2, true),
         ],
         exit_node: Some("home-nas (first choice)".into()),
@@ -71,109 +84,287 @@ fn connected() -> Status {
     }
 }
 
-fn state(tunnel: Tunnel, notice: Option<&str>) -> MenuState {
-    let mut state = menu::menu_state(tunnel, notice);
-    state.entries.extend(menu::login_entries(true));
-    state
+/// An app whose only real part is the switch.
+#[derive(Default)]
+struct SampleApp {
+    /// Whether the switch was turned off.
+    off: AtomicBool,
+    /// Whether there was no traffic yet.
+    quiet: bool,
 }
 
 /// Five minutes of made-up traffic: a download through the exit node, and a file sent to a device.
-struct SampleTraffic;
-
-impl TrafficSource for SampleTraffic {
+impl TrafficSource for SampleApp {
     fn samples(&self, since: u64) -> Result<Vec<Sample>, String> {
+        if self.quiet {
+            return Ok(Vec::new());
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|e| e.to_string())?
             .as_secs();
-        Ok((now - 300..now)
+        // A hump of `height` bytes a second, `width` seconds wide, `middle` seconds ago.
+        let hump = |age: f64, middle: f64, width: f64, height: f64| {
+            height * (-((age - middle) / width).powi(2)).exp()
+        };
+        Ok((now - 299..=now)
             .filter(|at| *at > since)
             .map(|at| {
-                let t = (at % 300) as f64;
-                let wave = (t / 9.0).sin().abs();
-                let download = if (60.0..200.0).contains(&t) {
-                    2_400_000.0 * (0.6 + 0.4 * wave)
-                } else {
-                    40_000.0
-                };
-                let upload = if (220.0..260.0).contains(&t) {
-                    1_200_000.0
-                } else {
-                    15_000.0 * wave
-                };
+                let age = (now - at) as f64;
+                let ripple = 1.0 + 0.12 * (age / 2.3).sin() + 0.08 * (age / 5.1).cos();
+                let download =
+                    hump(age, 190.0, 34.0, 2_000_000.0) + hump(age, 80.0, 22.0, 1_400_000.0);
+                let received = (download + 90_000.0) * ripple;
+                let sent = (hump(age, 128.0, 18.0, 800_000.0) + 60_000.0) * ripple;
                 Sample {
                     at,
-                    sent_bytes: upload as u64,
-                    received_bytes: download as u64,
-                    sent_packets: (upload / 1200.0) as u64,
-                    received_packets: (download / 1200.0) as u64,
-                    exit_node_bytes: if (60.0..200.0).contains(&t) {
-                        download as u64
-                    } else {
-                        0
-                    },
+                    sent_bytes: sent as u64,
+                    received_bytes: received as u64,
+                    sent_packets: (sent / 1200.0) as u64,
+                    received_packets: (received / 1200.0) as u64,
+                    exit_node_bytes: (download * ripple) as u64,
                 }
             })
             .collect())
     }
 }
 
-impl MenuHandler for SampleTraffic {
-    fn state(&self) -> MenuState {
-        MenuState::default()
+impl SettingsSource for SampleApp {
+    fn settings(&self) -> Result<SettingsView, String> {
+        Ok(settings_view(up(connected())))
     }
 
-    fn act(&self, _: MenuAction) {}
+    /// Says what the app would, and keeps nothing.
+    fn change(&self, change: SettingsChange) -> Result<Option<String>, String> {
+        preferences::changed(&Settings::defaults(), change).map(|(_, notice)| notice)
+    }
 }
 
-/// Writes the menus and the traffic window into `folder`, off-screen, or with `on_screen` opens each
-/// once on the screen and captures it; only the states named in `only`, if any. Does not return.
-pub fn run(folder: PathBuf, on_screen: bool, only: &[String]) -> ! {
-    let blocked = Status {
-        exit_node: Some("none of home-nas, auto is healthy".into()),
-        exit_node_id: None,
-        blocking: true,
-        ..connected()
+impl MenuHandler for SampleApp {
+    fn state(&self) -> MenuState {
+        // Whatever the switch did last.
+        menu::menu_state(
+            if self.off.load(Ordering::Relaxed) {
+                Tunnel::Down
+            } else {
+                Tunnel::Up(Box::new(connected()))
+            },
+            None,
+        )
+    }
+
+    fn act(&self, action: MenuAction, changed: &dyn Fn()) {
+        self.off
+            .store(action == MenuAction::Disconnect, Ordering::Relaxed);
+        changed();
+    }
+}
+
+fn up(status: Status) -> Tunnel {
+    Tunnel::Up(Box::new(status))
+}
+
+fn settings_view(tunnel: Tunnel) -> SettingsView {
+    preferences::view(&Settings::defaults(), true, &tunnel)
+}
+
+/// Connected, with exit nodes that do well and badly, and `wanted` in the settings.
+fn many_exit_nodes(wanted: &str) -> Status {
+    let exit = |name, last, online| Device {
+        exit_node_option: true,
+        ..device(name, last, 1, online)
     };
-    let needs_login = Status {
-        state: State::NeedsLogin,
-        this_device: None,
-        peers: vec![],
+    let candidate = |name: &str, ms| ExitCandidate {
+        id: format!("id-{name}"),
+        name: name.into(),
+        score_ms: ms,
+        round_trip_ms: ms,
+        direct: true,
+        ..ExitCandidate::default()
+    };
+    Status {
+        peers: vec![
+            exit("home-nas", 4, true),
+            exit("cloud-exit", 9, true),
+            exit("garage-mini", 10, true),
+            exit("attic-pi", 11, true),
+            exit("old-imac", 6, false),
+        ],
+        exit_nodes: vec![wanted.into()],
+        exit_candidates: vec![
+            candidate("home-nas", Some(8)),
+            ExitCandidate {
+                direct: false,
+                loss_percent: 2,
+                ..candidate("cloud-exit", Some(31))
+            },
+            ExitCandidate {
+                failed_recently: true,
+                ..candidate("attic-pi", Some(90))
+            },
+            candidate("garage-mini", None),
+        ],
+        ..connected()
+    }
+}
+
+/// The menu in each state.
+fn states() -> Vec<(&'static str, MenuState)> {
+    let state = |state| Status {
+        state,
         ..Status::default()
     };
-    let states = vec![
+    let none_working = Status {
+        exit_node: Some("none of home-nas, auto is healthy".into()),
+        exit_node_id: None,
+        ..connected()
+    };
+    let no_exit_node = Status {
+        exit_node: None,
+        exit_node_id: None,
+        exit_nodes: Vec::new(),
+        ..connected()
+    };
+    let blocked = Status {
+        blocking: true,
+        ..none_working.clone()
+    };
+    let expires = Status {
+        key_expiry: Some(crate::cli::now() + 3 * 24 * 60 * 60),
+        ..connected()
+    };
+    let unknown = Tunnel::Unknown("the tunnel gave no answer".into());
+    [
+        ("connected", up(connected()), None),
+        ("blocked", up(blocked), None),
+        ("no-exit-node", up(no_exit_node), None),
+        ("none-working", up(none_working), None),
+        ("needs-login", up(state(State::NeedsLogin)), None),
         (
-            "connected".to_string(),
-            state(Tunnel::Up(Box::new(connected())), None),
+            "signing-in",
+            up(state(State::NeedsLogin)),
+            Some("Continue in your browser to sign in."),
         ),
         (
-            "blocked".to_string(),
-            state(Tunnel::Up(Box::new(blocked)), None),
+            "waiting-for-approval",
+            up(state(State::NeedsMachineAuth)),
+            None,
         ),
+        ("stopped", up(state(State::Stopped)), None),
+        ("key-expires", up(expires), None),
+        ("connecting", Tunnel::Connecting, None),
+        ("disconnecting", Tunnel::Disconnecting, None),
+        ("disconnected", Tunnel::Down, None),
+        ("not-installed", Tunnel::NotInstalled, None),
+        ("not-answering", unknown, None),
         (
-            "needs-login".to_string(),
-            state(Tunnel::Up(Box::new(needs_login)), None),
+            "failed",
+            Tunnel::Down,
+            Some("Connecting took longer than 30 seconds. Turn Taillight on to try again."),
         ),
-        ("connecting".to_string(), state(Tunnel::Connecting, None)),
-        ("disconnected".to_string(), state(Tunnel::Down, None)),
-        (
-            "not-installed".to_string(),
-            state(Tunnel::NotInstalled, None),
-        ),
-        (
-            "error".to_string(),
-            state(
-                Tunnel::Down,
-                Some("the VPN configuration can't be read: permission denied"),
-            ),
-        ),
-    ];
-    let states = states
-        .into_iter()
-        .filter(|(name, _)| only.is_empty() || only.contains(name))
-        .collect();
-    if on_screen {
-        menu_bar::looks_on_screen(SampleTraffic, states, only.is_empty(), folder)
+    ]
+    .map(|(name, tunnel, notice)| (name, menu::menu_state(tunnel, notice)))
+    .into()
+}
+
+/// Writes the menus as text into `folder`; with `--light` or `--dark`, opens the menus and the windows
+/// in turn and captures each instead, or only those named. `--contrast` is as with Increase Contrast, and
+/// `-AppleAccentColor -1` as with the graphite accent colour: AppKit itself reads that one.
+pub fn run(folder: PathBuf, args: &[String]) -> ExitCode {
+    let has = |wanted: &str| args.iter().any(|arg| arg == wanted);
+    let look = Look {
+        dark: has("--dark"),
+        contrast: has("--contrast"),
+    };
+    let only: Vec<&String> = args.iter().filter(|arg| !arg.starts_with('-')).collect();
+    if !look.dark && !has("--light") {
+        for (name, state) in states() {
+            let path = folder.join(format!("{name}.txt"));
+            if let Err(e) = std::fs::write(&path, looks::outline(&state)) {
+                eprintln!("{}: {e}", path.display());
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
     }
-    menu_bar::looks(SampleTraffic, states, folder)
+    let open = |status| menu::menu_state(up(status), None);
+    let connected = || open(connected());
+    let not_signed_in = Status {
+        state: State::NeedsLogin,
+        ..Status::default()
+    };
+    let blocked = states()
+        .into_iter()
+        .find_map(|(name, state)| (name == "blocked").then_some(state))
+        .unwrap_or_default();
+    let keys = |down: usize, then: &[Key]| [vec![DOWN; down], then.to_vec()].concat();
+    let mut shots: Vec<(String, Shot)> = states()
+        .into_iter()
+        .map(|(name, state)| (name.to_string(), Shot::Menu(state, vec![])))
+        .collect();
+    shots.extend(
+        [
+            ("header-chosen", Shot::Menu(connected(), keys(1, &[]))),
+            (
+                "turned-by-return",
+                Shot::Menu(connected(), keys(1, &[RETURN])),
+            ),
+            (
+                "turned-back-by-space",
+                Shot::Menu(connected(), keys(1, &[RETURN, SPACE])),
+            ),
+            ("this-device", Shot::Menu(connected(), keys(2, &[RIGHT]))),
+            (
+                "exit-nodes",
+                Shot::Menu(open(many_exit_nodes("home-nas")), keys(3, &[RIGHT])),
+            ),
+            (
+                "exit-nodes-automatic",
+                Shot::Menu(open(many_exit_nodes("auto")), keys(3, &[RIGHT])),
+            ),
+            (
+                "devices",
+                Shot::Menu(connected(), keys(4, &[RIGHT, DOWN, RIGHT])),
+            ),
+            ("icons", Shot::Icons),
+            (
+                "settings",
+                Shot::Settings(settings_view(up(self::connected())), None),
+            ),
+            (
+                "settings-refused",
+                Shot::Settings(
+                    settings_view(up(self::connected())),
+                    Some("17.0.0.0/8".into()),
+                ),
+            ),
+            (
+                "settings-corrected",
+                Shot::Settings(
+                    settings_view(up(self::connected())),
+                    Some("192.168.7.9/24".into()),
+                ),
+            ),
+            (
+                "settings-signed-out",
+                Shot::Settings(settings_view(up(not_signed_in)), None),
+            ),
+            (
+                "settings-not-connected",
+                Shot::Settings(settings_view(Tunnel::Down), None),
+            ),
+            ("sign-out", Shot::SignOut),
+            ("traffic", Shot::Traffic(connected(), Some(135))),
+            ("traffic-blocked", Shot::Traffic(blocked, None)),
+            ("traffic-empty", Shot::Traffic(connected(), None)),
+        ]
+        .map(|(name, shot)| (name.to_string(), shot)),
+    );
+    shots.retain(|(name, _)| only.is_empty() || only.contains(&name));
+    // The window keeps the samples it has, so this one is taken by itself.
+    let app = SampleApp {
+        quiet: only == ["traffic-empty"],
+        ..SampleApp::default()
+    };
+    looks::on_screen(app, shots, look, folder)
 }
