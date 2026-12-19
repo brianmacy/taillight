@@ -72,6 +72,7 @@ fn connected() -> Status {
             loss_percent: 0,
             direct: true,
             failed_recently: false,
+            automatic: false,
         }],
         users: vec![User {
             id: 1,
@@ -180,6 +181,7 @@ fn many_exit_nodes(wanted: &str) -> Status {
         score_ms: ms,
         round_trip_ms: ms,
         direct: true,
+        automatic: wanted == "auto",
         ..ExitCandidate::default()
     };
     Status {

@@ -208,6 +208,9 @@ pub struct ExitCandidate {
     pub direct: bool,
     /// Whether it failed recently: it is left alone or carries the failure's penalty.
     pub failed_recently: bool,
+    /// Whether it may be used because of `auto`, not because the settings name it.
+    #[serde(default)]
+    pub automatic: bool,
 }
 
 /// A user of the tailnet.
@@ -458,6 +461,7 @@ mod tests {
                     loss_percent: 0,
                     direct: false,
                     failed_recently: false,
+                    automatic: true,
                 }],
                 users: vec![User {
                     id: 7,

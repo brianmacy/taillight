@@ -278,13 +278,14 @@ fn exit_node_menu(status: &Status) -> MenuEntry {
         }));
     }
     let detail = match exit_node_name(status) {
-        Some(name) => name,
-        None if status.exit_node.is_some() => "None working",
-        None => "Off",
+        Some(name) if chosen_by_auto(status) => format!("{name} (auto)"),
+        Some(name) => name.into(),
+        None if status.exit_node.is_some() => "None working".into(),
+        None => "Off".into(),
     };
     MenuEntry::Submenu {
         title: "Exit Node".into(),
-        detail: detail.into(),
+        detail,
         entries,
     }
 }
@@ -306,6 +307,14 @@ fn quality(c: &ExitCandidate) -> String {
         parts.push("failed recently".into());
     }
     parts.join(", ")
+}
+
+/// Whether Taillight picked the exit node in use, as `auto` lets it.
+fn chosen_by_auto(status: &Status) -> bool {
+    status
+        .exit_candidates
+        .iter()
+        .any(|c| c.automatic && status.exit_node_id.as_deref() == Some(c.id.as_str()))
 }
 
 /// The name of the exit node in use, if one is.
@@ -943,6 +952,7 @@ mod tests {
             score_ms: ms,
             round_trip_ms: ms,
             direct: name == "pi",
+            automatic: true,
             ..ExitCandidate::default()
         };
         let status = Status {
@@ -962,12 +972,26 @@ mod tests {
                 exit("vps", 6, true),
             ])
         };
-        let chosen = Status {
+        let in_use = |entries: &[MenuEntry]| {
+            entries.iter().find_map(|entry| match entry {
+                MenuEntry::Submenu { title, detail, .. } if title == "Exit Node" => {
+                    Some(detail.clone())
+                }
+                _ => None,
+            })
+        };
+        let mut chosen = Status {
             exit_nodes: vec!["pi".into()],
             ..status.clone()
         };
-        assert_eq!(checked(submenu(&up(chosen).entries, "Exit Node")), ["pi"]);
+        for c in &mut chosen.exit_candidates {
+            c.automatic = false;
+        }
+        let entries = up(chosen).entries;
+        assert_eq!(checked(submenu(&entries, "Exit Node")), ["pi"]);
+        assert_eq!(in_use(&entries).as_deref(), Some("pi"));
         let entries = up(status).entries;
+        assert_eq!(in_use(&entries).as_deref(), Some("pi (auto)"));
         let nodes = submenu(&entries, "Exit Node");
         assert_eq!(
             lines(nodes),

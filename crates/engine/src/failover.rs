@@ -517,19 +517,19 @@ impl Failover {
     /// The peers that offer themselves as exit nodes, for status: the candidates in order, then the
     /// others, each with its score.
     pub fn status(&self, settings: &Settings, peers: &[Peer], now: Instant) -> Vec<ExitCandidate> {
-        let mut ordered: Vec<&Peer> = self
+        let mut ordered: Vec<(&Peer, bool)> = self
             .candidates(settings, peers, now)
             .into_iter()
-            .map(|c| c.peer)
+            .map(|c| (c.peer, !c.named))
             .collect();
         for peer in peers.iter().filter(|p| p.device.exit_node_option) {
-            if !ordered.iter().any(|p| p.device.id == peer.device.id) {
-                ordered.push(peer);
+            if !ordered.iter().any(|(p, _)| p.device.id == peer.device.id) {
+                ordered.push((peer, false));
             }
         }
         ordered
             .into_iter()
-            .map(|peer| {
+            .map(|(peer, automatic)| {
                 let node = self.nodes.get(&peer.device.id);
                 let score = node.and_then(|n| n.score(now));
                 ExitCandidate {
@@ -540,6 +540,7 @@ impl Failover {
                     loss_percent: score.map_or(0, |s| s.loss_percent),
                     direct: !peer.device.cur_addr.is_empty(),
                     failed_recently: node.is_some_and(|n| n.failed_recently(now)),
+                    automatic,
                 }
             })
             .collect()
@@ -872,12 +873,19 @@ mod tests {
         assert_eq!(choice.label.as_deref(), Some("beta (auto, best: 15 ms)"));
         // A named node is first however it scores; auto is the best of the rest.
         let s = settings(&["alpha", AUTO], WhenNoExitNode::Block);
-        let order: Vec<String> = fresh
+        let order: Vec<(String, bool)> = fresh
             .status(&s, &peers, now)
             .into_iter()
-            .map(|c| c.name)
+            .map(|c| (c.name, c.automatic))
             .collect();
-        assert_eq!(order, ["alpha", "beta", "gamma"]);
+        assert_eq!(
+            order,
+            [
+                ("alpha".to_owned(), false),
+                ("beta".to_owned(), true),
+                ("gamma".to_owned(), true)
+            ]
+        );
         let mut named = Failover {
             nodes: std::mem::take(&mut fresh.nodes),
             ..Failover::default()
