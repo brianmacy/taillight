@@ -98,6 +98,10 @@ full path:
 /usr/bin/log show --last 1h --predicate 'subsystem == "com.brianmacy.taillight"'
 ```
 
+The menu bar app writes there too, in the category `notifications`: whether macOS lets Taillight notify, its settings
+for Taillight at launch, and each notification handed over or refused. A notification macOS took but did not show was most
+likely held back by a Focus, which tells the app nothing; System Settings > Focus can let Taillight through.
+
 To find a fault, list log targets under `debug_log:` in the settings file, for example `ts_runtime::path_discoverer` and
 `ts_runtime::disco`, and run `taillight bypass reload`: their debug lines go to the system log too, until the list is emptied.
 
