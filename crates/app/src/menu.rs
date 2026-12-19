@@ -30,12 +30,14 @@ pub(crate) fn log_failure(what: &str, why: &str) {
 /// What the menu knows besides the tunnel.
 #[derive(Default)]
 pub struct AppMenu {
-    /// The outcome of the last action, if it is worth showing.
-    notice: Mutex<Option<String>>,
+    /// The outcome of the last action, if it is worth showing, and what ends it.
+    notice: Mutex<Option<(String, Until)>>,
     /// Whether the last state was blocking, to notify once when blocking starts.
     blocking: Mutex<bool>,
     /// Why the tunnel last gave no answer, to log it once.
     silent: Mutex<Option<String>>,
+    /// Why the traffic window last got no figures, to log it once.
+    no_figures: Mutex<Option<String>>,
     /// Which way the switch is being turned, until that is done.
     turning: Mutex<Option<bool>>,
     /// Held while the settings are read, changed and written, so that two changes don't undo each other.
@@ -46,9 +48,43 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// When what the menu says about the last action is no longer true; the next action ends it too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Until {
+    Installed,
+    Connected,
+    Disconnected,
+    SignedIn,
+    NextAction,
+}
+
+impl Until {
+    fn of(action: &MenuAction) -> Self {
+        match action {
+            MenuAction::Install => Until::Installed,
+            MenuAction::Connect => Until::Connected,
+            MenuAction::Disconnect => Until::Disconnected,
+            MenuAction::SignIn => Until::SignedIn,
+            _ => Until::NextAction,
+        }
+    }
+
+    fn is_past(self, tunnel: &Tunnel) -> bool {
+        match self {
+            Until::Installed => !matches!(tunnel, Tunnel::NotInstalled | Tunnel::Unknown(_)),
+            Until::Connected => matches!(tunnel, Tunnel::Up(_)),
+            Until::Disconnected => matches!(tunnel, Tunnel::Down),
+            Until::SignedIn => {
+                matches!(tunnel, Tunnel::Up(status) if matches!(status.state, State::Running | State::NeedsMachineAuth))
+            }
+            Until::NextAction => false,
+        }
+    }
+}
+
 impl AppMenu {
-    pub(crate) fn set_notice(&self, notice: Option<String>) {
-        *lock(&self.notice) = notice;
+    pub(crate) fn set_notice(&self, notice: Option<String>, until: Until) {
+        *lock(&self.notice) = notice.map(|notice| (notice, until));
     }
 
     /// Turns the connection on or off; until it is, the menu says so. The answer is a sentence to show.
@@ -74,11 +110,21 @@ impl AppMenu {
 
 impl TrafficSource for AppMenu {
     fn samples(&self, since: u64) -> Result<Vec<taillight_core::traffic::Sample>, String> {
-        let manager = run::installed()?;
-        if manager.status() != VpnStatus::Connected {
-            return Err("Taillight is not connected".into());
+        let connected = run::installed()
+            .ok()
+            .filter(|manager| manager.status() == VpnStatus::Connected);
+        let Some(manager) = connected else {
+            return Err("Taillight is not connected.".into());
+        };
+        let samples = run::ask_traffic(&manager, since);
+        let why = samples.as_ref().err().cloned();
+        let before = std::mem::replace(&mut *lock(&self.no_figures), why.clone());
+        if why != before
+            && let Some(why) = why
+        {
+            log_failure("no traffic figures from the tunnel", &why);
         }
-        run::ask_traffic(&manager, since)
+        samples.map_err(|_| "Taillight is not answering.".into())
     }
 }
 
@@ -123,18 +169,22 @@ impl MenuHandler for AppMenu {
         {
             log_failure("no answer from the tunnel", &why);
         }
-        menu_state(tunnel, lock(&self.notice).as_deref())
+        let mut notice = lock(&self.notice);
+        notice.take_if(|(_, until)| until.is_past(&tunnel));
+        menu_state(tunnel, notice.as_ref().map(|(notice, _)| notice.as_str()))
     }
 
     fn act(&self, action: MenuAction, changed: &dyn Fn()) {
-        self.set_notice(match &action {
+        let until = Until::of(&action);
+        let before = match &action {
             MenuAction::Install => {
                 Some("Allow Taillight in System Settings when macOS asks.".into())
             }
             MenuAction::SignIn => Some("Opening the sign-in page…".into()),
             MenuAction::SendFiles { target, .. } => Some(format!("Sending to {target}…")),
             _ => None,
-        });
+        };
+        self.set_notice(before, until);
         changed();
         let failure = failure(&action);
         let result = match action {
@@ -169,10 +219,11 @@ impl MenuHandler for AppMenu {
                 .and_then(|m| run::start_login(&m))
                 .map(|url| url.map(|_| "Continue in your browser to sign in.".into())),
         };
-        self.set_notice(result.unwrap_or_else(|why| {
+        let after = result.unwrap_or_else(|why| {
             log_failure(&failure, &why);
             Some(failure)
-        }));
+        });
+        self.set_notice(after, until);
     }
 }
 
@@ -182,13 +233,16 @@ fn failure(action: &MenuAction) -> String {
         MenuAction::Install => {
             "Taillight could not be set up. Choose Install… to try again.".into()
         }
-        MenuAction::Connect => {
-            "Taillight could not connect. Turn it off and on to try again.".into()
-        }
+        MenuAction::Connect => "Taillight could not connect. Turn it on to try again.".into(),
         MenuAction::Disconnect => "Taillight could not disconnect. Try again.".into(),
         MenuAction::ExitNode(_) => "The exit node could not be changed. Choose it again.".into(),
         MenuAction::SignIn => {
             "The sign-in page could not be opened. Choose Sign In… to try again.".into()
+        }
+        MenuAction::SendFiles { target, files } if files.len() == 1 => {
+            format!(
+                "The file could not be sent to {target}. Check that it is online, then try again."
+            )
         }
         MenuAction::SendFiles { target, .. } => {
             format!("Not everything was sent to {target}. Check that it is online, then try again.")
@@ -1039,6 +1093,28 @@ mod tests {
     fn the_last_actions_outcome_is_in_the_header() {
         let state = menu_state(Tunnel::Down, Some("Taillight could not connect."));
         assert_eq!(state.header.notes, ["Taillight could not connect."]);
+    }
+
+    #[test]
+    fn what_the_menu_says_ends_once_it_is_no_longer_true() {
+        let up = |state| {
+            Tunnel::Up(Box::new(Status {
+                state,
+                ..Status::default()
+            }))
+        };
+        let past = |action, tunnel: &Tunnel| Until::of(&action).is_past(tunnel);
+        assert!(!past(MenuAction::SignIn, &up(State::NeedsLogin)));
+        assert!(past(MenuAction::SignIn, &up(State::Running)));
+        assert!(!past(MenuAction::Connect, &Tunnel::Down));
+        assert!(!past(MenuAction::Connect, &Tunnel::Connecting));
+        assert!(past(MenuAction::Connect, &up(State::Running)));
+        assert!(!past(MenuAction::Disconnect, &up(State::Running)));
+        assert!(past(MenuAction::Disconnect, &Tunnel::Down));
+        assert!(!past(MenuAction::Install, &Tunnel::NotInstalled));
+        assert!(past(MenuAction::Install, &Tunnel::Down));
+        let exit_node = MenuAction::ExitNode(vec!["pi".into()]);
+        assert!(!past(exit_node, &up(State::Running)));
     }
 
     #[test]

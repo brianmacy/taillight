@@ -19,9 +19,10 @@ fn main() -> ExitCode {
         let menu = menu::AppMenu::default();
         if let Err(message) = run::offer_login() {
             menu::log_failure("Open at Login", &message);
-            menu.set_notice(Some(
-                "Open at Login could not be turned on. Turn it on in Settings.".into(),
-            ));
+            menu.set_notice(
+                Some("Open at Login could not be turned on. Turn it on in Settings.".into()),
+                menu::Until::NextAction,
+            );
         }
         receive::start();
         taillight_mac_sys::menu_bar::run(menu);

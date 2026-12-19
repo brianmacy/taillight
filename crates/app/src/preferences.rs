@@ -17,11 +17,12 @@ use crate::{
 
 impl SettingsSource for AppMenu {
     fn settings(&self) -> Result<SettingsView, String> {
-        Ok(view(
-            &run::load_settings()?,
-            login_item::is_on(),
-            &menu::tunnel(),
-        ))
+        let settings = run::load_settings().map_err(|why| {
+            let words = "The settings could not be read. Close this window and open it again.";
+            log_failure(words, &why);
+            words.to_string()
+        })?;
+        Ok(view(&settings, login_item::is_on(), &menu::tunnel()))
     }
 
     fn change(&self, change: SettingsChange) -> Result<Option<String>, String> {

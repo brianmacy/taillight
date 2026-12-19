@@ -852,7 +852,7 @@ fn draw(chart: &Chart, bounds: NSRect) {
         draw_readout(&readout(&sample, chart.now()), x, bounds);
     }
     if let Some(problem) = &chart.problem {
-        let words = format!("No new figures: {problem}");
+        let words = format!("No new figures. {problem}");
         let x = right - text_width(&words, &quiet);
         text(&words, NSPoint::new(x, top + 10.0), &quiet);
     }
