@@ -130,14 +130,15 @@ impl TailnetDns {
         })
     }
 
-    /// Whether `name` is that of a resolver asked over HTTPS, whose address it can't be asked for itself.
+    /// Whether `name` is that of a resolver asked over HTTPS whose address is not known: it can't be asked
+    /// for that itself.
     pub fn is_resolvers_name(&self, name: &str) -> bool {
         let name = normalize(name);
         self.routes
             .values()
             .flatten()
             .chain(&self.resolvers)
-            .any(|r| matches!(r, Resolver::Https(https) if https.host == name))
+            .any(|r| matches!(r, Resolver::Https(https) if https.host == name && https.bootstrap.is_empty()))
     }
 
     /// Where a name MagicDNS does not answer goes: the most specific split-DNS route, else the
@@ -252,6 +253,18 @@ mod tests {
         );
         assert!(dns.is_resolvers_name("DNS.example."));
         assert!(!dns.is_resolvers_name("www.dns.example"));
+
+        // One whose address is known is asked for its own name like for any other.
+        let known = TailnetDns {
+            resolvers: vec![Resolver::Https(HttpsResolver {
+                host: "dns.example".into(),
+                port: 443,
+                path: "/dns-query".into(),
+                bootstrap: vec!["192.0.2.1".parse().unwrap()],
+            })],
+            ..tailnet()
+        };
+        assert!(!known.is_resolvers_name("dns.example"));
     }
 
     #[test]
