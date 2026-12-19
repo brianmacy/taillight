@@ -572,7 +572,7 @@ Facts from Go (`feature/taildrop`, `ipn/ipnlocal/peerapi.go`, BSD-3) and from th
   - a peer's PeerAPI port on `ts_control::Node`;
   - the capabilities a peer is granted toward this node.
 
-**Where Taillight runs it:** the menu bar app, not the tunnel. The app runs as the user, so files land in their Downloads
+**Where Taillight ran it at first** (now the tunnel: see *Moved into the tunnel* below)**:** the menu bar app, not the tunnel. The app runs as the user, so files land in their Downloads
 with their ownership. Under the packet overlay, a socket bound to this Mac's tailnet address is reached through the tunnel
 like any other. The app tells the tunnel its port, and the tunnel advertises it. Without the app running, Taillight
 advertises no port, so nothing can send.
@@ -648,6 +648,17 @@ sends to and takes files from only this user's own untagged devices.
   forgotten it). Received files are announced in Notification Center, not in a menu line. *Send File…* is a submenu of the
   targets; a click opens an Open panel (`mac-sys`, `NSOpenPanel`) and sends the chosen files one after another.
 - CLI: `file cp FILE... DEVICE`, `file targets`.
+
+**Moved into the tunnel:** a listening socket of macOS does not work with the firewall set to block all incoming
+connections, so the tunnel runs the PeerAPI on its own TCP/IP stack (`engine::peerapi`), on a port from 20000 to 39999: macOS
+gives its own connections ports from 49152, whose packets the stack would take.
+- IPC, version 3: `Request::Taildrop { on }` in place of `Request::PeerApi`, `TakeFile`, `FileTaken` and `Status::inbox`.
+- Files wait in the tunnel's state folder, at most 500. `receive.rs` looks every 2 s, saves each to `taildrop_folder` and has
+  the tunnel delete its copy. One that can't be saved does not hold up the others; it is tried again each minute, and
+  Notification Center says so once.
+- The app's request holds for 30 s, so the tunnel stops taking files soon after the app quits or crashes.
+- At most 32 connections at once from devices that may send and 4 from others. One that sends nothing for 15 s before its
+  request or 60 s within a file is closed.
 
 **Owner check:** a file each way between the MacBook and the iPhone, and one that is too big for the phone's storage to
 see it refused cleanly.

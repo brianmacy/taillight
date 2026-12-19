@@ -2,12 +2,14 @@
 //! own TCP/IP stack, so no socket of macOS listens and the firewall's "block all incoming connections"
 //! is not in the way; files wait in the tunnel. While the app runs and the `taildrop_folder` setting
 //! names a folder, it turns that on, moves each file that arrived into the folder, owned by the user,
-//! and Notification Center says who sent what. Without the app running, the tunnel takes no files.
+//! and Notification Center says who sent what. It asks for
+//! files again and again: half a minute after the app is gone, the tunnel takes no more.
 
 use std::{
+    collections::HashMap,
     io::Write,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use base64::Engine as _;
@@ -15,27 +17,100 @@ use taillight_core::{
     ipc::{InboxFile, Request, Response, State},
     taildrop,
 };
-use taillight_mac_sys::notification;
+use taillight_mac_sys::{notification, vpn::VpnStatus};
 
-use crate::run;
+use crate::{menu::log_failure, run};
 
 /// How often the app looks for files and checks the tunnel takes them.
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
 
+/// How long a file that could not be saved waits for its next try.
+const TRY_AGAIN: Duration = Duration::from_secs(60);
+
 /// Starts the thread that does it, for as long as the app runs.
 pub fn start() {
     std::thread::spawn(|| {
+        let mut files = Files::default();
+        let mut last_problem = None;
         loop {
-            if let Err(message) = step() {
-                eprintln!("Taildrop: {message}");
+            let problem = step(&mut files).err();
+            // Once, not every time it looks.
+            if problem != last_problem
+                && let Some(why) = &problem
+            {
+                log_failure("files can't be taken", why);
             }
+            last_problem = problem;
             std::thread::sleep(LOOK_AGAIN);
         }
     });
 }
 
-fn step() -> Result<(), String> {
+/// What became of the files that still wait in the tunnel.
+#[derive(Default)]
+struct Files {
+    /// Saved, but the tunnel has not deleted its copy yet.
+    saved: HashMap<String, PathBuf>,
+    /// Not saved, and when that was last tried.
+    failed: HashMap<String, Instant>,
+}
+
+impl Files {
+    /// Saves and takes `file` unless it failed a moment ago. One that fails does not keep others waiting.
+    fn take(
+        &mut self,
+        file: &InboxFile,
+        save: impl FnOnce() -> Result<PathBuf, String>,
+        taken: impl FnOnce() -> Result<(), String>,
+    ) {
+        let name = &file.name;
+        if self
+            .failed
+            .get(name)
+            .is_some_and(|at| at.elapsed() < TRY_AGAIN)
+        {
+            return;
+        }
+        let saved = match self.saved.get(name) {
+            Some(_) => Ok(()),
+            None => save().map(|path| {
+                announce(file, &path);
+                self.saved.insert(name.clone(), path);
+            }),
+        };
+        match saved.and_then(|()| taken()) {
+            Ok(()) => {
+                self.saved.remove(name);
+                self.failed.remove(name);
+            }
+            Err(why) => {
+                log_failure(&format!("{name} was not taken"), &why);
+                let first = self.failed.insert(name.clone(), Instant::now()).is_none();
+                if first && !self.saved.contains_key(name) {
+                    notification::post(
+                        &format!("taildrop-failed-{name}"),
+                        &format!("{name} could not be saved"),
+                        "Taillight keeps it and tries again every minute. Check that the folder for \
+                         received files exists and has room.",
+                    );
+                }
+            }
+        }
+    }
+
+    /// Forgets files that no longer wait.
+    fn keep(&mut self, inbox: &[InboxFile]) {
+        let waits = |name: &String| inbox.iter().any(|file| file.name == *name);
+        self.saved.retain(|name, _| waits(name));
+        self.failed.retain(|name, _| waits(name));
+    }
+}
+
+fn step(files: &mut Files) -> Result<(), String> {
     let manager = run::installed()?;
+    if manager.status() != VpnStatus::Connected {
+        return Ok(());
+    }
     let status = run::ask_status(&manager)?;
     if status.state != State::Running {
         return Ok(());
@@ -43,17 +118,20 @@ fn step() -> Result<(), String> {
     let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
     let folder = taildrop::folder(&run::load_settings()?.taildrop_folder, home.as_ref());
     let on = status.taildrop && folder.is_some();
-    if status.peerapi_port.is_some() != on {
+    // Each time while it is on: the tunnel stops taking files when the app no longer asks.
+    if on || status.peerapi_port.is_some() {
         expect_ok(run::ask(&manager, &Request::Taildrop { on })?)?;
     }
+    files.keep(&status.inbox);
     let Some(folder) = folder else {
         return Ok(());
     };
     for file in &status.inbox {
+        let name = || file.name.clone();
         let chunk = |offset| match run::ask(
             &manager,
             &Request::TakeFile {
-                name: file.name.clone(),
+                name: name(),
                 offset,
             },
         )? {
@@ -64,14 +142,11 @@ fn step() -> Result<(), String> {
             Response::Error { message } => Err(message),
             other => Err(format!("unexpected answer: {other:?}")),
         };
-        let path = save(&folder, &file.name, chunk)?;
-        expect_ok(run::ask(
-            &manager,
-            &Request::FileTaken {
-                name: file.name.clone(),
-            },
-        )?)?;
-        announce(file, &path);
+        files.take(
+            file,
+            || save(&folder, &file.name, chunk),
+            || expect_ok(run::ask(&manager, &Request::FileTaken { name: name() })?),
+        );
     }
     Ok(())
 }
@@ -172,6 +247,25 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(names.len(), 2, "no partial file is left: {names:?}");
+    }
+
+    #[test]
+    fn a_file_that_fails_waits_for_its_next_try() {
+        let mut files = Files::default();
+        let file = InboxFile {
+            name: "a.txt".into(),
+            sender: "phone".into(),
+            bytes: 1,
+        };
+        files
+            .saved
+            .insert("a.txt".into(), "/somewhere/a.txt".into());
+        let save = || -> Result<PathBuf, String> { panic!("it is saved already") };
+        files.take(&file, save, || Err("the tunnel is busy".into()));
+        files.take(&file, save, || panic!("too soon"));
+        files.failed.clear();
+        files.take(&file, save, || Ok(()));
+        assert!(files.saved.is_empty() && files.failed.is_empty());
     }
 
     #[test]

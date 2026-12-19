@@ -8,6 +8,7 @@
 
 use std::{
     collections::HashMap,
+    hash::{BuildHasher, RandomState},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     ops::RangeInclusive,
     sync::{
@@ -268,7 +269,8 @@ impl Dns {
         }
         for at in &view.exit_node_resolvers {
             let Resolver::Plain(at) = at else { continue };
-            let id = self.next_port.load(Ordering::Relaxed);
+            // Not a number to guess from the last one.
+            let id = RandomState::new().hash_one(0) as u16;
             let Some(query) = magic_dns::address_query(id, &resolver.host) else {
                 return Vec::new();
             };

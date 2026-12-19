@@ -190,6 +190,8 @@ pub(crate) struct Model {
     view: RefCell<SettingsView>,
     /// Whether the list's last row is a new one, still empty.
     adding: Cell<bool>,
+    /// How often the settings were asked for: only the last answer is shown.
+    asked: Cell<u64>,
 }
 
 thread_local! {
@@ -335,12 +337,16 @@ impl Target {
     /// Asks the source for the settings and shows them, and what there is to say.
     fn reload(&self, about: About, said: Said) {
         let source = self.ivars().source.clone();
+        let asked = self.ivars().asked.get() + 1;
+        self.ivars().asked.set(asked);
         thread::spawn(move || {
             let settings = source.settings();
             on_main(move |_| {
                 with_target(|target| match settings {
                     Ok(view) => {
-                        target.show(view);
+                        if target.ivars().asked.get() == asked {
+                            target.show(view);
+                        }
                         target.say(about, said);
                     }
                     Err(problem) => target.say(About::Rest, Some(Err(problem))),
@@ -442,6 +448,10 @@ impl Target {
     fn row_edited(&self, field: &NSTextField) {
         let mut row = -1;
         self.with_controls(|controls| row = controls.table.rowForView(field));
+        if row < 0 {
+            // The list was drawn again, so whose text this was is not known.
+            return;
+        }
         let new = field.stringValue().to_string().trim().to_string();
         let old = self.entry(row);
         self.ivars().adding.set(false);
@@ -623,6 +633,7 @@ fn build(
         controls: RefCell::default(),
         view: RefCell::default(),
         adding: Cell::new(false),
+        asked: Cell::new(0),
     });
     // SAFETY: NSObject's init, on a fresh object.
     let target: Retained<Target> = unsafe { msg_send![super(this), init] };

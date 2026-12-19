@@ -62,7 +62,7 @@ the netmap stale while the data path works. It only keeps an offline node from b
   build 76:
   - `Status::blocking` says so;
   - the icon has *Blocked* beside it;
-  - the menu's second line says why, and *Turn Exit Node Off* comes first;
+  - the menu's second line says why, and *Turn Off Exit Node* comes first;
   - Notification Center says so once when blocking starts;
   - `taillight status` says so and names `taillight exit-node off`.
 

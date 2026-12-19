@@ -299,7 +299,8 @@ impl ChartView {
             match chart.moment {
                 None => 0,
                 Some(age) if back => {
-                    let oldest = chart.shown().first().map_or(0, |s| chart.now() - s.at);
+                    let oldest = chart.shown().first();
+                    let oldest = oldest.map_or(0, |s| chart.now().saturating_sub(s.at));
                     (age + step).min(oldest)
                 }
                 Some(age) => age.saturating_sub(step),
@@ -353,7 +354,8 @@ struct Ui {
     route: Retained<NSTextField>,
     share: Retained<NSTextField>,
     /// Whether the refresher runs: set while the window is open.
-    running: Arc<AtomicBool>,
+    /// Whether the thread that asks for samples runs; each has its own.
+    running: RefCell<Arc<AtomicBool>>,
 }
 
 thread_local! {
@@ -415,8 +417,10 @@ pub fn open(main: MainThreadMarker, source: Arc<dyn TrafficSource>) {
         let ui = ui.borrow();
         let ui = ui.as_ref()?;
         ui.fill_in();
-        if !ui.running.swap(true, Ordering::SeqCst) {
-            refresh(ui.running.clone(), ui.chart.ivars().borrow().now(), source);
+        if !ui.running.borrow().load(Ordering::SeqCst) {
+            let running = Arc::new(AtomicBool::new(true));
+            ui.running.replace(running.clone());
+            refresh(running, ui.chart.ivars().borrow().now(), source);
         }
         Some(ui.window.clone())
     });
@@ -556,7 +560,7 @@ fn build(main: MainThreadMarker) -> Ui {
         .map(|span| NSString::from_str(span.label))
         .collect();
     let target = SpanTarget::new(main);
-    // SAFETY: the target has the action and is kept by the window's parts below.
+    // SAFETY: the target has the action, and SPAN_TARGET keeps it.
     let spans = unsafe {
         NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
             &NSArray::from_retained_slice(&labels),
@@ -607,7 +611,7 @@ fn build(main: MainThreadMarker) -> Ui {
         triangle,
         route,
         share,
-        running: Arc::new(AtomicBool::new(false)),
+        running: RefCell::default(),
     }
 }
 
@@ -664,11 +668,13 @@ fn refresh(running: Arc<AtomicBool>, newest: u64, source: Arc<dyn TrafficSource>
                 since = last.at;
             }
             let running = running.clone();
-            on_main(move |_| {
+            on_main(move |main| {
                 UI.with(|ui| {
                     let ui = ui.borrow();
                     let Some(ui) = ui.as_ref() else { return };
-                    if ui.window.isVisible() || ui.window.isMiniaturized() {
+                    // A hidden app's windows are not visible either, but come back without `open`.
+                    let hidden = NSApplication::sharedApplication(main).isHidden();
+                    if hidden || ui.window.isVisible() || ui.window.isMiniaturized() {
                         ui.chart.add(samples);
                         ui.fill_in();
                     } else {

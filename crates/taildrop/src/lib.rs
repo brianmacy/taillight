@@ -8,6 +8,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -19,17 +20,26 @@ use hyper::{
     server::conn::http1,
     service::service_fn,
 };
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use taillight_core::taildrop;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::Semaphore,
 };
 
 /// The path every file is put under.
 const PUT_PATH: &str = "/v0/put/";
 /// How much of a file is read at a time when sending it.
 const CHUNK: usize = 256 * 1024;
+
+/// How many connections there may be at once from devices that may send, and from all others, who only
+/// get to hear that they may not.
+const CONNECTIONS: usize = 32;
+const STRANGERS: usize = 4;
+/// How long a sender may take over a request's head, and between two parts of a file.
+const HEAD_WAIT: Duration = Duration::from_secs(15);
+const BODY_WAIT: Duration = Duration::from_secs(60);
 
 /// A file that arrived whole.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,12 +56,15 @@ pub struct Received {
 pub type Senders = dyn Fn(IpAddr) -> Option<String> + Send + Sync;
 /// Told of each file that arrived.
 pub type OnReceived = dyn Fn(Received) + Send + Sync;
+/// Whether there is room for one more file.
+pub type HasRoom = dyn Fn() -> bool + Send + Sync;
 
 /// What the server needs for each request.
 struct Server {
     folder: PathBuf,
     senders: Arc<Senders>,
     received: Arc<OnReceived>,
+    has_room: Arc<HasRoom>,
 }
 
 /// Takes files on `listener` into `folder` until the task is dropped.
@@ -66,7 +79,7 @@ pub async fn serve(
         let listener = listener.clone();
         async move { listener.accept().await.map_err(|e| e.to_string()) }
     };
-    serve_from(accept, folder, senders, received)
+    serve_from(accept, folder, senders, received, Arc::new(|| true))
         .await
         .map_err(std::io::Error::other)
 }
@@ -79,6 +92,7 @@ pub async fn serve_from<S, F, A>(
     folder: PathBuf,
     senders: Arc<Senders>,
     received: Arc<OnReceived>,
+    has_room: Arc<HasRoom>,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -89,17 +103,33 @@ where
         folder,
         senders,
         received,
+        has_room,
     });
+    let (known, strangers) = (
+        Arc::new(Semaphore::new(CONNECTIONS)),
+        Arc::new(Semaphore::new(STRANGERS)),
+    );
     loop {
         let (stream, peer) = accept().await?;
+        let places = match (server.senders)(peer.ip()) {
+            Some(_) => &known,
+            None => &strangers,
+        };
+        // Dropping the stream closes the connection.
+        let Ok(place) = places.clone().try_acquire_owned() else {
+            continue;
+        };
         let server = server.clone();
         tokio::spawn(async move {
+            let _place = place;
             let service = service_fn(move |request| {
                 let server = server.clone();
                 async move { Ok::<_, Infallible>(server.handle(peer.ip(), request).await) }
             });
             // A sender that goes away mid-file ends the connection; the file is then not kept.
             let _ = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEAD_WAIT)
                 .serve_connection(TokioIo::new(stream), service)
                 .await;
         });
@@ -124,6 +154,10 @@ impl Server {
         match *request.method() {
             // Nothing to resume: no partial file is kept.
             Method::GET => answer(StatusCode::OK, "[]"),
+            Method::PUT if !(self.has_room)() => answer(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "too many files wait to be taken",
+            ),
             Method::PUT => match self.take(&name, request.into_body()).await {
                 Ok((path, bytes)) => {
                     (self.received)(Received {
@@ -149,7 +183,11 @@ impl Server {
             .map_err(|e| format!("{}: {e}", self.folder.display()))?;
         let mut file = tokio::fs::File::from_std(partial.reopen().map_err(|e| e.to_string())?);
         let mut bytes = 0;
-        while let Some(frame) = body.frame().await {
+        loop {
+            let frame = tokio::time::timeout(BODY_WAIT, body.frame())
+                .await
+                .map_err(|_| "the sender went quiet".to_string())?;
+            let Some(frame) = frame else { break };
             let frame = frame.map_err(|e| format!("the sender stopped: {e}"))?;
             if let Ok(data) = frame.into_data() {
                 file.write_all(&data).await.map_err(|e| e.to_string())?;
@@ -283,6 +321,47 @@ mod tests {
         };
         tokio::spawn(serve(listener, folder.path().to_owned(), senders, received));
         (address, folder, got)
+    }
+
+    #[tokio::test]
+    async fn strangers_get_only_a_few_connections() {
+        let (address, _folder, _) = start(false).await;
+        let mut open = Vec::new();
+        for _ in 0..STRANGERS {
+            open.push(TcpStream::connect(address).await.unwrap());
+        }
+        // Once those are taken, the next is closed without a word.
+        let mut one_more = TcpStream::connect(address).await.unwrap();
+        let mut byte = [0];
+        let read = tokio::time::timeout(Duration::from_secs(5), one_more.read(&mut byte)).await;
+        assert_eq!(read.expect("it was closed").unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_file_without_room_is_refused() {
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let address = listener.local_addr().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let accept = move || {
+            let listener = listener.clone();
+            async move { listener.accept().await.map_err(|e| e.to_string()) }
+        };
+        tokio::spawn(serve_from(
+            accept,
+            folder.path().to_owned(),
+            Arc::new(|_| Some("phone".to_string())),
+            Arc::new(|_| panic!("nothing may arrive")),
+            Arc::new(|| false),
+        ));
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream
+            .write_all(b"PUT /v0/put/a.txt HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\na")
+            .await
+            .unwrap();
+        let mut answer = vec![0; 512];
+        let n = stream.read(&mut answer).await.unwrap();
+        assert!(answer[..n].starts_with(b"HTTP/1.1 507"));
+        assert!(files(folder.path()).is_empty());
     }
 
     fn files(dir: &Path) -> Vec<String> {

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// The version of these messages. A side refuses a message of another version, so an app and a
 /// tunnel of different builds fail clearly instead of misreading each other.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// The extension's Mach service, after the team id and a dot: other apps of the team ask it for the status.
 pub const SERVICE: &str = "com.brianmacy.taillight.tunnel";
@@ -40,7 +40,8 @@ pub enum Request {
         /// Seconds since the epoch; 0 for all that are kept.
         since: u64,
     },
-    /// Take files from peers (Taildrop) or stop: the tunnel runs the PeerAPI and advertises it.
+    /// Take files from peers (Taildrop) or stop: the tunnel runs the PeerAPI and advertises it. The
+    /// app asks again and again while it wants files: the tunnel stops when it no longer does.
     Taildrop {
         /// Whether to take them.
         on: bool,

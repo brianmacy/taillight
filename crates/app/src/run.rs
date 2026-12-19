@@ -250,7 +250,7 @@ fn traffic(json: bool) -> Result<(), String> {
 }
 
 /// Polls `done` until it says yes or `limit` passes.
-fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+pub(crate) fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
     while start.elapsed() < limit {
         if done() {
@@ -276,29 +276,28 @@ pub(crate) fn install() -> Result<(), String> {
 }
 
 fn up() -> Result<(), String> {
-    let Some(manager) = connect()? else {
+    let Some(manager) = connect(|| true)? else {
         return Err(format!(
             "not connected after {} s: {:?}",
             CONNECT_WAIT.as_secs(),
             installed()?.status()
         ));
     };
+    manager.set_stays_connected(true)?;
     println!("{}", cli::state_line(&ask_status(&manager)?));
     Ok(())
 }
 
-/// Connects, and stays connected until [`down`]. `None` if it took longer than [`CONNECT_WAIT`].
-pub(crate) fn connect() -> Result<Option<Manager>, String> {
+/// Connects. `None` if it took longer than [`CONNECT_WAIT`], or once `still_wanted` says no. With
+/// [`Manager::set_stays_connected`], macOS then connects at boot and again after a drop, until [`down`].
+pub(crate) fn connect(still_wanted: impl Fn() -> bool) -> Result<Option<Manager>, String> {
     let manager = installed()?;
     // The tunnel reads the settings from the configuration when it starts.
     manager.save(&load_settings()?.to_yaml())?;
     manager.start()?;
-    if !wait_until(CONNECT_WAIT, || manager.status() == VpnStatus::Connected) {
-        return Ok(None);
-    }
-    // From now on macOS connects at boot and again after a drop, until `down`.
-    manager.set_stays_connected(true)?;
-    Ok(Some(manager))
+    let connected = || manager.status() == VpnStatus::Connected;
+    wait_until(CONNECT_WAIT, || connected() || !still_wanted());
+    Ok((connected() && still_wanted()).then_some(manager))
 }
 
 /// Disconnects, and keeps macOS from connecting again until `up`.

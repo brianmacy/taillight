@@ -158,7 +158,9 @@ define_class!(
         // SAFETY: an action method, as NSMenuItem calls it.
         #[unsafe(method(act:))]
         fn act(&self, item: &NSMenuItem) {
-            if let Some(action) = self.ivars().actions.borrow().action(item.tag()) {
+            // Not in the `if`, which would hold the borrow while an Open panel runs the main loop.
+            let action = self.ivars().actions.borrow().action(item.tag());
+            if let Some(action) = action {
                 self.perform(action);
             }
         }

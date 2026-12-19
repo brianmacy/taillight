@@ -3,6 +3,7 @@
 use std::{
     net::{Ipv4Addr, Ipv6Addr},
     sync::{LazyLock, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
 use taillight_core::{
@@ -39,10 +40,40 @@ pub struct AppMenu {
     /// Why the traffic window last got no figures, to log it once.
     no_figures: Mutex<Option<String>>,
     /// Which way the switch is being turned, until that is done.
-    turning: Mutex<Option<bool>>,
+    turning: Mutex<Turning>,
     /// Held while the settings are read, changed and written, so that two changes don't undo each other.
     pub(crate) changing: Mutex<()>,
 }
+
+/// The switch being turned. Only the last turn counts: the user may turn it back before the first is done.
+#[derive(Default)]
+struct Turning {
+    /// Which way, until that is done.
+    to: Option<bool>,
+    /// How often it was turned.
+    turns: u64,
+}
+
+impl Turning {
+    /// Starts a turn, and gives its number.
+    fn start(&mut self, on: bool) -> u64 {
+        self.to = Some(on);
+        self.turns += 1;
+        self.turns
+    }
+
+    /// Ends a turn, unless it is no longer the last one.
+    fn end(&mut self, turn: u64) -> bool {
+        let last = turn == self.turns;
+        if last {
+            self.to = None;
+        }
+        last
+    }
+}
+
+/// How long the menu says that Taillight disconnects, if macOS does not say sooner that it has.
+const DISCONNECT_WAIT: Duration = Duration::from_secs(5);
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -87,36 +118,55 @@ impl AppMenu {
         *lock(&self.notice) = notice.map(|notice| (notice, until));
     }
 
-    /// Turns the connection on or off; until it is, the menu says so. The answer is a sentence to show.
-    fn turn(&self, on: bool, changed: &dyn Fn()) -> Result<Option<String>, String> {
-        *lock(&self.turning) = Some(on);
+    /// Turns the connection on or off; until it is, the menu says so. The answer is a sentence to show;
+    /// there is none if the switch was turned again meanwhile.
+    fn turn(&self, on: bool, changed: &dyn Fn()) -> Option<Result<Option<String>, String>> {
+        let turn = lock(&self.turning).start(on);
         changed();
         let result = if on {
-            run::connect().map(|manager| {
-                manager.is_none().then(|| {
-                    format!(
-                        "Connecting took longer than {} seconds. Turn Taillight on to try again.",
-                        run::CONNECT_WAIT.as_secs()
-                    )
-                })
-            })
+            run::connect(|| lock(&self.turning).turns == turn)
+                .and_then(|manager| self.stay_connected(turn, manager))
         } else {
-            run::installed().and_then(|m| run::down(&m)).map(|()| None)
+            run::installed().and_then(|manager| {
+                run::down(&manager)?;
+                // Until then the menu would say that it is connected.
+                run::wait_until(DISCONNECT_WAIT, || manager.status() != VpnStatus::Connected);
+                Ok(None)
+            })
         };
-        *lock(&self.turning) = None;
-        result
+        lock(&self.turning).end(turn).then_some(result)
+    }
+
+    /// Keeps `manager` connected, unless the switch was turned again: the lock is held, so that turning
+    /// it off comes after this and has the last word.
+    fn stay_connected(
+        &self,
+        turn: u64,
+        manager: Option<Manager>,
+    ) -> Result<Option<String>, String> {
+        let turning = lock(&self.turning);
+        if turning.turns != turn {
+            return Ok(None);
+        }
+        match manager {
+            Some(manager) => manager.set_stays_connected(true).map(|()| None),
+            None => Ok(Some(format!(
+                "Connecting took longer than {} seconds. Turn Taillight on to try again.",
+                run::CONNECT_WAIT.as_secs()
+            ))),
+        }
     }
 }
 
 impl TrafficSource for AppMenu {
     fn samples(&self, since: u64) -> Result<Vec<taillight_core::traffic::Sample>, String> {
-        let connected = run::installed()
-            .ok()
-            .filter(|manager| manager.status() == VpnStatus::Connected);
-        let Some(manager) = connected else {
-            return Err("Taillight is not connected.".into());
+        let samples = match run::installed() {
+            Ok(manager) if manager.status() != VpnStatus::Connected => {
+                return Err("Taillight is not connected.".into());
+            }
+            Ok(manager) => run::ask_traffic(&manager, since),
+            Err(why) => Err(why),
         };
-        let samples = run::ask_traffic(&manager, since);
         let why = samples.as_ref().err().cloned();
         let before = std::mem::replace(&mut *lock(&self.no_figures), why.clone());
         if why != before
@@ -147,7 +197,7 @@ pub(crate) fn tunnel() -> Tunnel {
 
 impl MenuHandler for AppMenu {
     fn state(&self) -> MenuState {
-        let turning = *lock(&self.turning);
+        let turning = lock(&self.turning).to;
         let tunnel = tunnel().while_turning(turning);
         let blocking = matches!(&tunnel, Tunnel::Up(status) if status.blocking);
         let was_blocking = std::mem::replace(&mut *lock(&self.blocking), blocking);
@@ -189,8 +239,12 @@ impl MenuHandler for AppMenu {
         let failure = failure(&action);
         let result = match action {
             MenuAction::Install => run::install().map(|()| None),
-            MenuAction::Connect => self.turn(true, changed),
-            MenuAction::Disconnect => self.turn(false, changed),
+            MenuAction::Connect | MenuAction::Disconnect => {
+                let Some(result) = self.turn(matches!(action, MenuAction::Connect), changed) else {
+                    return;
+                };
+                result
+            }
             MenuAction::ExitNode(name) => {
                 let _changing = lock(&self.changing);
                 run::load_settings()
@@ -404,8 +458,9 @@ pub(crate) fn sentence(text: &str) -> String {
     })
 }
 
-/// The switch's name for VoiceOver while it says whether this Mac is connected.
+/// The switch's name for VoiceOver where on means connected, and where it does not.
 const CONNECTED: &str = "Connected";
+const TAILLIGHT: &str = "Taillight";
 
 /// The header's words and switch; there is no warning.
 fn header(title: &str, detail: &str, switch: Option<bool>) -> Header {
@@ -413,7 +468,7 @@ fn header(title: &str, detail: &str, switch: Option<bool>) -> Header {
         title: title.into(),
         detail: detail.into(),
         switch,
-        switch_name: CONNECTED.into(),
+        switch_name: TAILLIGHT.into(),
         ..Header::default()
     }
 }
@@ -430,20 +485,16 @@ fn up_header(status: &Status) -> Header {
                 on,
             )
         },
-        State::Running => header("Connected", &route(status), on),
-        State::NeedsLogin => Header {
-            // On, but not connected to anything.
-            switch_name: "Taillight".into(),
-            ..header("Signed out", "Sign in to reach your devices", on)
+        State::Running => Header {
+            switch_name: CONNECTED.into(),
+            ..header("Connected", &route(status), on)
         },
-        State::NeedsMachineAuth => Header {
-            switch_name: "Taillight".into(),
-            ..header(
-                "Waiting for approval",
-                "An admin of your network has to approve this Mac",
-                on,
-            )
-        },
+        State::NeedsLogin => header("Signed out", "Sign in to reach your devices", on),
+        State::NeedsMachineAuth => header(
+            "Waiting for approval",
+            "An admin of your network has to approve this Mac",
+            on,
+        ),
         State::NoState | State::Starting => header("Connecting…", "Looking for your network", on),
         State::Stopped => header("Stopped", "Turn Taillight off and on to try again", on),
     };
@@ -504,11 +555,14 @@ pub fn menu_state(tunnel: Tunnel, notice: Option<&str>) -> MenuState {
             Icon::Off,
         ),
         Tunnel::Down => (
-            header(
-                "Not connected",
-                "Your other devices can’t be reached",
-                Some(false),
-            ),
+            Header {
+                switch_name: CONNECTED.into(),
+                ..header(
+                    "Not connected",
+                    "Your other devices can’t be reached",
+                    Some(false),
+                )
+            },
             Vec::new(),
             Icon::Off,
         ),
@@ -779,6 +833,34 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn only_the_last_turn_of_the_switch_counts() {
+        let mut turning = Turning::default();
+        let on = turning.start(true);
+        let off = turning.start(false);
+        assert!(!turning.end(on), "it was turned back");
+        assert_eq!(turning.to, Some(false), "still turning off");
+        assert!(turning.end(off));
+        assert_eq!(turning.to, None);
+    }
+
+    #[test]
+    fn the_switch_is_called_connected_only_where_that_is_true() {
+        let name = |tunnel| menu_state(tunnel, None).header.switch_name;
+        assert_eq!(name(Tunnel::Down), CONNECTED);
+        assert_eq!(name(Tunnel::Connecting), TAILLIGHT);
+        assert_eq!(name(Tunnel::Unknown("no answer".into())), TAILLIGHT);
+        let up = |state| {
+            let status = Status {
+                state,
+                ..Status::default()
+            };
+            name(Tunnel::Up(Box::new(status)))
+        };
+        assert_eq!(up(State::Running), CONNECTED);
+        assert_eq!(up(State::Starting), TAILLIGHT);
     }
 
     #[test]

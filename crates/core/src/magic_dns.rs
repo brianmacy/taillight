@@ -229,6 +229,30 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_resolvers_addresses_are_asked_for_and_read() {
+        let query = address_query(7, "dns.example.com").unwrap();
+        let asked = Packet::parse(&query).unwrap();
+        assert_eq!(asked.id(), 7);
+        assert_eq!(asked.questions[0].qname.to_string(), "dns.example.com");
+        assert!(addresses_in(&query).is_empty());
+
+        let mut reply = Packet::new_reply(7);
+        let name = Name::new("dns.example.com").unwrap();
+        let address = Ipv4Addr::new(192, 0, 2, 53);
+        reply.answers.push(ResourceRecord::new(
+            name,
+            CLASS::IN,
+            60,
+            RData::A(address.into()),
+        ));
+        assert_eq!(
+            addresses_in(&reply.build_bytes_vec().unwrap()),
+            [IpAddr::from(address)]
+        );
+        assert!(addresses_in(b"no reply").is_empty());
+    }
+
     fn records() -> Records {
         let mut records = Records::new(&["example.ts.net."]);
         records.add("mini.example.ts.net.", "100.64.0.2".parse().unwrap());

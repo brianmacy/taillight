@@ -105,6 +105,9 @@ pub(crate) fn open(main: MainThreadMarker, window: &NSWindow) {
     });
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     app.activate();
+    if window.isMiniaturized() {
+        window.deminiaturize(None);
+    }
     window.makeKeyAndOrderFront(None);
 }
 

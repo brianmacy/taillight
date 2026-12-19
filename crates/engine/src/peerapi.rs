@@ -9,10 +9,11 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 use taillight_core::{ipc::InboxFile, taildrop};
-use taillight_taildrop::{OnReceived, Received, Senders};
+use taillight_taildrop::{HasRoom, OnReceived, Received, Senders};
 use tokio::task::JoinHandle;
 use ts_netstack_smoltcp::netsock::CreateSocket;
 
@@ -22,6 +23,10 @@ use crate::stack::{Stack, tcp_ends};
 pub const CHUNK: usize = 256 * 1024;
 /// The stack's buffer per TCP connection: a window large enough for a file to come quickly.
 const TCP_BUFFER: usize = 512 * 1024;
+/// How many files may wait: the status names them all, and must fit in a message.
+const MOST_WAITING: usize = 500;
+/// How long files are taken after the app last asked for them: it asks every few seconds.
+const WANTED_FOR: Duration = Duration::from_secs(30);
 
 /// The PeerAPI while it runs; dropping it stops it.
 pub struct PeerApi {
@@ -31,6 +36,8 @@ pub struct PeerApi {
     folder: PathBuf,
     inbox: Arc<Mutex<Vec<InboxFile>>>,
     tasks: Vec<JoinHandle<()>>,
+    /// When the app last asked for files.
+    wanted_at: Mutex<Instant>,
 }
 
 impl PeerApi {
@@ -45,7 +52,7 @@ impl PeerApi {
         out: impl Fn(Vec<u8>) + Send + Sync + 'static,
     ) -> Result<PeerApi, String> {
         std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-        let inbox = Arc::new(Mutex::new(waiting(&folder)));
+        let inbox = Arc::new(Mutex::new(waiting(&folder)?));
         let stack = Stack::start(&ips, TCP_BUFFER, out)
             .await
             .map_err(|e| format!("the PeerAPI's addresses: {e}"))?;
@@ -72,10 +79,15 @@ impl PeerApi {
                 let inbox = inbox.clone();
                 move |file: Received| arrived(&inbox, file)
             });
+            let has_room: Arc<HasRoom> = Arc::new({
+                let inbox = inbox.clone();
+                move || lock(&inbox).len() < MOST_WAITING
+            });
             let (folder, senders) = (folder.clone(), senders.clone());
             tasks.push(tokio::spawn(async move {
                 if let Err(e) =
-                    taillight_taildrop::serve_from(accept, folder, senders, received).await
+                    taillight_taildrop::serve_from(accept, folder, senders, received, has_room)
+                        .await
                 {
                     tracing::warn!(error = %e, "the PeerAPI stopped");
                 }
@@ -88,12 +100,23 @@ impl PeerApi {
             folder,
             inbox,
             tasks,
+            wanted_at: Mutex::new(Instant::now()),
         })
     }
 
     /// The port it is on.
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// The app wants files now.
+    pub fn wanted(&self) {
+        *lock(&self.wanted_at) = Instant::now();
+    }
+
+    /// Whether the app has not asked for files for a while, as after it quit.
+    pub fn is_unwanted(&self) -> bool {
+        lock(&self.wanted_at).elapsed() > WANTED_FOR
     }
 
     /// Takes `packet` into the stack if it is TCP for the PeerAPI; otherwise it is left for macOS.
@@ -167,20 +190,27 @@ fn arrived(inbox: &Mutex<Vec<InboxFile>>, file: Received) {
     });
 }
 
-/// The whole files in `folder`, as from before a restart: not partial ones, nor hidden ones.
-fn waiting(folder: &Path) -> Vec<InboxFile> {
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return Vec::new();
-    };
+/// The whole files in `folder`, as from before a restart: not hidden ones. Partial ones of before are
+/// removed, as nothing finishes them.
+fn waiting(folder: &Path) -> Result<Vec<InboxFile>, String> {
+    let entries = std::fs::read_dir(folder)
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(|e| format!("{}: {e}", folder.display()))?;
     let mut files: Vec<(std::time::SystemTime, InboxFile)> = entries
-        .flatten()
+        .into_iter()
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
-            let meta = entry.metadata().ok()?;
-            let whole = meta.is_file()
-                && !name.starts_with('.')
-                && !name.ends_with(taildrop::PARTIAL)
-                && taildrop::valid_name(&name).is_ok();
+            if name.starts_with('.') && name.ends_with(taildrop::PARTIAL) {
+                if let Err(error) = std::fs::remove_file(entry.path()) {
+                    tracing::warn!(%name, %error, "a partial file was not removed");
+                }
+                return None;
+            }
+            let meta = entry
+                .metadata()
+                .inspect_err(|error| tracing::warn!(%name, %error, "a file can't be read"))
+                .ok()?;
+            let whole = meta.is_file() && taildrop::valid_name(&name).is_ok();
             whole.then(|| {
                 let at = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
                 (
@@ -195,7 +225,7 @@ fn waiting(folder: &Path) -> Vec<InboxFile> {
         })
         .collect();
     files.sort_by_key(|(at, _)| *at);
-    files.into_iter().map(|(_, file)| file).collect()
+    Ok(files.into_iter().map(|(_, file)| file).collect())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -331,7 +361,23 @@ mod tests {
         );
         assert!(api.chunk("../secret", 0).is_err());
         assert!(api.chunk(".hidden.partial", 0).is_err());
+        assert!(!folder.path().join(".hidden.partial").exists());
         assert_eq!(api.chunk("left.txt", 0).unwrap(), (b"kept".to_vec(), true));
+    }
+
+    #[tokio::test]
+    async fn files_are_unwanted_once_the_app_stops_asking() {
+        let folder = tempfile::tempdir().unwrap();
+        let ips = vec![IpAddr::from(ME)];
+        let api = PeerApi::start(ips, PORT, folder.path().into(), Arc::new(|_| None), |_| {})
+            .await
+            .unwrap();
+        assert!(!api.is_unwanted());
+        let long_ago = Instant::now() - WANTED_FOR - Duration::from_secs(1);
+        *lock(&api.wanted_at) = long_ago;
+        assert!(api.is_unwanted());
+        api.wanted();
+        assert!(!api.is_unwanted());
     }
 
     #[test]

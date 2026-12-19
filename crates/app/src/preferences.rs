@@ -124,6 +124,16 @@ fn account(tunnel: &Tunnel) -> (String, String, Option<Question>) {
             "Choose Sign In… in the Taillight menu.".into(),
             None,
         ),
+        Tunnel::Up(status) if status.state == State::NeedsMachineAuth => (
+            "Waiting for approval".into(),
+            "An admin of your network has to approve this Mac.".into(),
+            None,
+        ),
+        Tunnel::Up(status) if status.state != State::Stopped => (
+            "Connecting…".into(),
+            "Your account shows once Taillight is connected.".into(),
+            None,
+        ),
         _ => (
             "Not connected".into(),
             "Your account shows while Taillight is connected, and you can sign out then.".into(),

@@ -45,8 +45,10 @@ pub fn valid_name(name: &str) -> Result<&str, &'static str> {
 
 /// `name` in `dir`, or `name (1).ext`, `name (2).ext`… if it is taken, as Go's macOS app names them.
 pub fn free_name(dir: &Path, name: &str) -> PathBuf {
+    // Not `exists`, which follows links: the name of a link that leads nowhere is taken too.
+    let taken = |path: &Path| path.symlink_metadata().is_ok();
     let path = dir.join(name);
-    if !path.exists() {
+    if !taken(&path) {
         return path;
     }
     let (stem, ext) = match name.rsplit_once('.') {
@@ -55,7 +57,7 @@ pub fn free_name(dir: &Path, name: &str) -> PathBuf {
     };
     (1..)
         .map(|n| dir.join(format!("{stem} ({n}){ext}")))
-        .find(|path| !path.exists())
+        .find(|path| !taken(path))
         .expect("a free name")
 }
 
@@ -147,6 +149,13 @@ mod tests {
             free_name(dir.path(), "README"),
             dir.path().join("README (1)")
         );
+    }
+
+    #[test]
+    fn a_link_that_leads_nowhere_takes_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("nowhere", dir.path().join("a.txt")).unwrap();
+        assert_eq!(free_name(dir.path(), "a.txt"), dir.path().join("a (1).txt"));
     }
 
     #[test]

@@ -46,6 +46,11 @@ use crate::plan::Peer;
 const CLIENT_NAME: &str = "Taillight";
 /// The node's keys, in the state folder.
 const KEY_FILE: &str = "keys.json";
+/// Where files that arrived wait for the app, beside it.
+const TAILDROP_FOLDER: &str = "taildrop";
+/// The PeerAPI's ports: below those macOS gives to its own connections, whose packets it would take,
+/// and those of the engine's DNS.
+const PEERAPI_PORTS: std::ops::Range<u16> = 20000..40000;
 /// Why a device whose node key has expired is not connected.
 const KEY_EXPIRED: &str = "this Mac's key has expired: sign in again";
 /// How often the peers are read again; the fork has no netmap watch yet.
@@ -148,6 +153,8 @@ struct Shared {
     rest: Mutex<Rest>,
     /// Taildrop's PeerAPI, while the menu bar app wants files taken.
     peerapi: Mutex<Option<Arc<peerapi::PeerApi>>>,
+    /// Held while that is started or stopped.
+    changing_peerapi: tokio::sync::Mutex<()>,
 }
 
 /// The Mac's sleep, as macOS tells the tunnel, and its own networks, as last seen.
@@ -287,6 +294,7 @@ impl Engine {
             subnet_routes: Mutex::new(Vec::new()),
             from_beyond: AtomicU64::new(0),
             peerapi: Mutex::new(None),
+            changing_peerapi: tokio::sync::Mutex::new(()),
             rest: Mutex::new(Rest::default()),
             history: Mutex::default(),
         });
@@ -347,9 +355,8 @@ impl Engine {
                 Err(message) => Response::Error { message },
             },
             Request::TakeFile { name, offset } => {
-                let api = lock(&self.shared.peerapi).clone();
-                match api
-                    .ok_or_else(|| "Taildrop is off".to_string())
+                match self
+                    .wanted_peerapi()
                     .and_then(|api| api.chunk(&name, offset))
                 {
                     Ok((data, end)) => Response::FileChunk {
@@ -360,11 +367,7 @@ impl Engine {
                 }
             }
             Request::FileTaken { name } => {
-                let api = lock(&self.shared.peerapi).clone();
-                match api
-                    .ok_or_else(|| "Taildrop is off".to_string())
-                    .and_then(|api| api.taken(&name))
-                {
+                match self.wanted_peerapi().and_then(|api| api.taken(&name)) {
                     Ok(()) => Response::Ok,
                     Err(message) => Response::Error { message },
                 }
@@ -383,9 +386,12 @@ impl Engine {
         }
     }
 
-    /// The status, with the current state.
+    /// The status, with the current state and the files that wait now.
     pub fn status(&self) -> Status {
         let mut status = lock(&self.shared.status).clone();
+        let peerapi = lock(&self.shared.peerapi).clone();
+        status.peerapi_port = peerapi.as_ref().map(|api| api.port());
+        status.inbox = peerapi.map(|api| api.inbox()).unwrap_or_default();
         status.state = match &*self.shared.phase.borrow() {
             Phase::Starting => State::Starting,
             Phase::NeedsLogin(_) => State::NeedsLogin,
@@ -510,6 +516,13 @@ fn login_answer(runtime: &Runtime, phase: &watch::Sender<Phase>, wait: Duration)
 impl Engine {
     /// Signs out: control expires the node key, and a new one is saved for the next sign-in. The
     /// app then disconnects.
+    /// The PeerAPI, for an app that takes files from it.
+    fn wanted_peerapi(&self) -> Result<Arc<peerapi::PeerApi>, String> {
+        let api = lock(&self.shared.peerapi).clone();
+        api.inspect(|api| api.wanted())
+            .ok_or_else(|| "Taildrop is off".into())
+    }
+
     async fn logout(&self) -> Result<(), String> {
         self.shared
             .device
@@ -653,8 +666,12 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
 /// Starts or stops taking files (Taildrop): the PeerAPI on this Mac's tailnet addresses, on the tunnel's
 /// own TCP/IP stack, and advertised to peers. Starting needs the device signed in.
 async fn set_taildrop(shared: &Arc<Shared>, on: bool) -> Result<(), String> {
-    let running = lock(&shared.peerapi).is_some();
-    if on == running {
+    let _changing = shared.changing_peerapi.lock().await;
+    let running = lock(&shared.peerapi).clone();
+    if let Some(api) = running.as_ref().filter(|_| on) {
+        api.wanted();
+    }
+    if on == running.is_some() {
         return Ok(());
     }
     if !on {
@@ -685,22 +702,40 @@ async fn set_taildrop(shared: &Arc<Shared>, on: bool) -> Result<(), String> {
             let _ = shared.send_or_drop(vec![packet]);
         }
     };
-    let api =
-        peerapi::PeerApi::start(ips, port, shared.state_dir.join("taildrop"), senders, out).await?;
+    let api = peerapi::PeerApi::start(
+        ips,
+        port,
+        shared.state_dir.join(TAILDROP_FOLDER),
+        senders,
+        out,
+    )
+    .await?;
     *lock(&shared.peerapi) = Some(Arc::new(api));
-    shared
-        .device
-        .set_peerapi_port(Some(port))
-        .await
-        .map_err(|e| format!("the PeerAPI can't be advertised: {e}"))
+    let advertised = shared.device.set_peerapi_port(Some(port)).await;
+    if advertised.is_err() {
+        // So that the next request tries again.
+        lock(&shared.peerapi).take();
+    }
+    advertised.map_err(|e| format!("the PeerAPI can't be advertised: {e}"))
 }
 
-/// A port for the PeerAPI: one of the dynamic ports, different at each start, as Go's.
+/// Stops taking files if the app no longer asks for them.
+async fn stop_unwanted_taildrop(shared: &Arc<Shared>) -> Result<(), String> {
+    if lock(&shared.peerapi)
+        .as_ref()
+        .is_some_and(|api| api.is_unwanted())
+    {
+        tracing::info!("no files are taken: the app is gone");
+        set_taildrop(shared, false).await?;
+    }
+    Ok(())
+}
+
+/// One of [`PEERAPI_PORTS`], different at each start, as Go's.
 fn peerapi_port() -> u16 {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    49152 + (nanos % 16384) as u16
+    use std::hash::BuildHasher;
+    let drawn = std::hash::RandomState::new().hash_one(0);
+    PEERAPI_PORTS.start + (drawn % PEERAPI_PORTS.len() as u64) as u16
 }
 
 /// The name of the peer at `from`, if it may send this Mac files: the same user's, untagged.
@@ -823,6 +858,9 @@ async fn keep_current(shared: Arc<Shared>) {
         tokio::select! {
             () = shared.refresh.notified() => {}
             () = tokio::time::sleep(REFRESH) => {}
+        }
+        if let Err(message) = stop_unwanted_taildrop(&shared).await {
+            tracing::warn!(%message, "Taildrop was not stopped");
         }
         if let Err(message) = refresh(&shared).await {
             tracing::warn!(%message, "the routes and the status were not refreshed");
@@ -1161,11 +1199,6 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         .dns_name
         .split_once('.')
         .map(|(_, suffix)| suffix.to_owned());
-    // One lock of the PeerAPI, released before the status is locked: a std mutex is not reentrant, and
-    // a second lock in the same statement waits forever (build 88).
-    let peerapi = lock(&shared.peerapi).clone();
-    let peerapi_port = peerapi.as_ref().map(|api| api.port());
-    let inbox = peerapi.map(|api| api.inbox()).unwrap_or_default();
     *lock(&shared.status) = Status {
         users,
         exit_node_id: plan.exit_node_id.clone(),
@@ -1176,8 +1209,6 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         blocking: plan.blocking,
         dns_unusable,
         taildrop,
-        peerapi_port,
-        inbox,
         ..plan::status(
             State::Running,
             Some(me.device),
