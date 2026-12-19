@@ -220,7 +220,8 @@ fn full_path_with_taildrop() {
         let to = SocketAddr::new(MAC.into(), peerapi_port);
         let mut stream = tokio::time::timeout(PATIENCE, peer.tcp_connect(PEER_PORT + 1, to))
             .await
-            .expect("the PeerAPI answered the connection");
+            .expect("the PeerAPI answered the connection")
+            .expect("the PeerAPI took the connection");
         let body = b"hello from the peer";
         let head = format!(
             "PUT /v0/put/hello.txt HTTP/1.1\r\nHost: peer\r\nContent-Length: {}\r\n\r\n",
