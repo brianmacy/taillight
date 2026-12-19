@@ -5,7 +5,7 @@ applies to a Mac app) and a copy review before it ships. Look at it with `tailli
 builds only), which writes the menu of each sample state as text (`<state>.txt`) and shows nothing on the
 screen. `taillight looks FOLDER --light|--dark [NAME...]` opens the real menus and windows in turn and
 captures only Taillight's own windows, by number; what may be behind them is never in the pictures.
-`--contrast` draws as with Increase Contrast, `-AppleAccentColor -1` with the graphite accent colour. A click
+`--contrast` draws as with Increase Contrast, `-AppleAccentColor 6` with the pink accent colour (macOS does not take graphite, -1, from there). A click
 in another app closes a menu, so do it while nobody uses the Mac. `traffic-empty` has to be taken by itself.
 The devices are made up.
 

@@ -271,7 +271,7 @@ fn states() -> Vec<(&'static str, MenuState)> {
 
 /// Writes the menus as text into `folder`; with `--light` or `--dark`, opens the menus and the windows
 /// in turn and captures each instead, or only those named. `--contrast` is as with Increase Contrast, and
-/// `-AppleAccentColor -1` as with the graphite accent colour: AppKit itself reads that one.
+/// `-AppleAccentColor 6` as with the pink accent colour: AppKit itself reads that one.
 pub fn run(folder: PathBuf, args: &[String]) -> ExitCode {
     let has = |wanted: &str| args.iter().any(|arg| arg == wanted);
     let look = Look {
@@ -360,7 +360,10 @@ pub fn run(folder: PathBuf, args: &[String]) -> ExitCode {
                 "settings-not-connected",
                 Shot::Settings(settings_view(Tunnel::Down), None),
             ),
-            ("sign-out", Shot::SignOut),
+            (
+                "sign-out",
+                Shot::SignOut(settings_view(up(self::connected()))),
+            ),
             ("traffic", Shot::Traffic(connected(), Some(135))),
             ("traffic-blocked", Shot::Traffic(blocked, None)),
             ("traffic-empty", Shot::Traffic(connected(), None)),

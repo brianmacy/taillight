@@ -65,8 +65,8 @@ pub enum Shot {
     Icons,
     /// The Settings window with this in it, after adding this entry to the list.
     Settings(SettingsView, Option<String>),
-    /// The question before signing out.
-    SignOut,
+    /// The question before signing out, over the Settings window with this in it.
+    SignOut(SettingsView),
     /// The traffic window while the menu is in this state, reading out the moment this many seconds ago.
     Traffic(MenuState, Option<u64>),
 }
@@ -218,14 +218,18 @@ pub fn on_screen(
                     thread::sleep(SETTLE);
                     and_wait(move |main| capture_front(main, &path));
                 }
-                Shot::SignOut => {
+                Shot::SignOut(view) => {
                     let (source, path) = (handler.clone(), file(""));
                     and_wait(|main| {
                         settings_window::open(main, source, std::sync::mpsc::channel().0);
                     });
                     thread::sleep(SETTLE);
-                    and_wait(|_| settings_window::ask_to_sign_out());
-                    thread::sleep(SETTLE);
+                    and_wait(|_| {
+                        settings_window::look_at(view);
+                        settings_window::ask_to_sign_out();
+                    });
+                    // The sheet fades in after its window has dimmed.
+                    thread::sleep(3 * SETTLE);
                     and_wait(move |main| capture_front(main, &path));
                 }
                 Shot::Traffic(state, moment) => {
@@ -410,19 +414,25 @@ fn is_menu_open() -> bool {
     open.recv().unwrap_or(false)
 }
 
-/// The front window with a title, or the sheet on it.
+/// The front window with a title.
 fn front(main: MainThreadMarker) -> Option<Retained<NSWindow>> {
     let app = NSApplication::sharedApplication(main);
-    let window = app
-        .orderedWindows()
-        .iter()
-        .find(|w| w.isVisible() && w.styleMask().contains(NSWindowStyleMask::Titled))?;
-    Some(window.attachedSheet().unwrap_or(window))
+    app.orderedWindows().iter().find(|w| {
+        w.isVisible() && !w.isSheet() && w.styleMask().contains(NSWindowStyleMask::Titled)
+    })
 }
 
 fn capture_front(main: MainThreadMarker, path: &Path) {
     match front(main) {
-        Some(window) => capture(path, &window),
+        Some(window) => {
+            // A sheet is glass, which is drawn over its window.
+            if let Some(sheet) = window.attachedSheet() {
+                let frame = union(window.frame(), sheet.frame());
+                capture_together(main, path, frame, &[&sheet, &window]);
+            } else {
+                capture(path, &window);
+            }
+        }
         None => eprintln!("{}: no window", path.display()),
     }
 }
@@ -449,6 +459,22 @@ fn capture_menus(main: MainThreadMarker, path: &Path) -> bool {
         .map(|menu| menu.frame())
         .reduce(union)
         .unwrap_or_default();
+    let all: Vec<&NSWindow> = menus
+        .iter()
+        .rev()
+        .chain([&backdrop])
+        .map(|w| &**w)
+        .collect();
+    capture_together(main, path, frame, &all)
+}
+
+/// Saves `frame` of the screen with these windows alone, the front one first. Whether it did.
+fn capture_together(
+    main: MainThreadMarker,
+    path: &Path,
+    frame: NSRect,
+    windows: &[&NSWindow],
+) -> bool {
     // Core Graphics counts from the top of the first screen.
     let top = NSScreen::screens(main)
         .firstObject()
@@ -457,10 +483,8 @@ fn capture_menus(main: MainThreadMarker, path: &Path) -> bool {
         NSPoint::new(frame.origin.x, top - frame.origin.y - frame.size.height),
         frame.size,
     );
-    let mut windows: Vec<*const c_void> = menus
+    let mut windows: Vec<*const c_void> = windows
         .iter()
-        .rev()
-        .chain([&backdrop])
         .map(|w| w.windowNumber() as *const c_void)
         .collect();
     #[expect(
