@@ -92,7 +92,8 @@ firewall set to block all incoming connections. They wait there until the menu b
 **DNS.** With `dns on`, macOS asks `100.100.100.100` for the tailnet's names, its split-DNS domains and its reverse zones; other
 names stay with the Mac's own resolvers. While an exit node is on, or when the tailnet overrides local DNS, every name is asked
 there and goes where the traffic goes: through the exit node to `exit_node_resolvers` (Quad9 by default) unless the tailnet names
-resolvers. Resolvers given as DNS over HTTPS or TLS are skipped for now.
+resolvers. Resolvers given as `https://` addresses, such as NextDNS and Cloudflare, are asked over HTTPS; their own address comes
+from the tailnet or from `exit_node_resolvers`. Resolvers over TLS (`tls://`) are skipped, and the menu says so when none is left.
 
 **Logs.** The tunnel writes its errors, the app's requests (not the frequent status), each peer's change of path (direct or
 DERP) and any crash to the system log, which keeps them. In zsh, `log` alone is a built-in command that prints nothing, hence the

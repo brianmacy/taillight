@@ -424,15 +424,8 @@ fn front(main: MainThreadMarker) -> Option<Retained<NSWindow>> {
 
 fn capture_front(main: MainThreadMarker, path: &Path) {
     match front(main) {
-        Some(window) => {
-            // A sheet is glass, which is drawn over its window.
-            if let Some(sheet) = window.attachedSheet() {
-                let frame = union(window.frame(), sheet.frame());
-                capture_together(main, path, frame, &[&sheet, &window]);
-            } else {
-                capture(path, &window);
-            }
-        }
+        // A sheet on it is in the picture too.
+        Some(window) => capture(path, &window),
         None => eprintln!("{}: no window", path.display()),
     }
 }

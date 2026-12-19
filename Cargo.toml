@@ -35,12 +35,15 @@ ts_packet = { path = "../tsr-app-fork/crates/utils/ts_packet" }
 # The fork's userspace TCP/IP stack: Taildrop's PeerAPI runs on it inside the tunnel, so no socket of macOS listens.
 ts_netstack_smoltcp = { path = "../tsr-app-fork/crates/net/overlay/ts_netstack_smoltcp", features = ["tokio"] }
 
+# TLS with the roots the fork trusts, for DNS over HTTPS.
+ts_tls_util = { path = "../tsr-app-fork/crates/utils/ts_tls_util" }
+
 base64 = "0.23"
 block2 = "0.6.2"
 bytes = "1"
 futures-util = { version = "0.3", default-features = false }
 http-body-util = "0.1"
-hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 dispatch2 = "0.3.1"
 ipnet = { version = "2.11", features = ["serde"] }

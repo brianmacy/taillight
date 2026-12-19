@@ -14,11 +14,9 @@ use std::{
 use taillight_core::{ipc::InboxFile, taildrop};
 use taillight_taildrop::{OnReceived, Received, Senders};
 use tokio::task::JoinHandle;
-use ts_netstack_smoltcp::{
-    WakingPipeSender,
-    netcore::{self, HasChannel, NetstackControl},
-    netsock::CreateSocket,
-};
+use ts_netstack_smoltcp::netsock::CreateSocket;
+
+use crate::stack::{Stack, tcp_ends};
 
 /// How much of a file one [`PeerApi::chunk`] gives: its base64 must fit in a message.
 pub const CHUNK: usize = 256 * 1024;
@@ -29,7 +27,7 @@ const TCP_BUFFER: usize = 512 * 1024;
 pub struct PeerApi {
     port: u16,
     ips: Vec<IpAddr>,
-    to_stack: WakingPipeSender,
+    stack: Stack,
     folder: PathBuf,
     inbox: Arc<Mutex<Vec<InboxFile>>>,
     tasks: Vec<JoinHandle<()>>,
@@ -48,26 +46,12 @@ impl PeerApi {
     ) -> Result<PeerApi, String> {
         std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         let inbox = Arc::new(Mutex::new(waiting(&folder)));
-        let (mut stack, pipe) = ts_netstack_smoltcp::piped(netcore::Config {
-            tcp_buffer_size: TCP_BUFFER,
-            ..netcore::Config::default()
-        });
-        let channel = stack.command_channel();
-        let mut tasks = vec![tokio::spawn(async move { stack.run_tokio().await })];
-        let ts_netstack_smoltcp::WakingPipe {
-            rx: mut from_stack,
-            tx: to_stack,
-        } = pipe;
-        tasks.push(tokio::spawn(async move {
-            while let Some(packet) = from_stack.recv_async().await {
-                out(packet.to_vec());
-            }
-        }));
+        let stack = Stack::start(&ips, TCP_BUFFER, out)
+            .await
+            .map_err(|e| format!("the PeerAPI's addresses: {e}"))?;
+        let channel = &stack.channel;
+        let mut tasks = Vec::new();
         let stop = |tasks: Vec<JoinHandle<()>>| tasks.iter().for_each(JoinHandle::abort);
-        if let Err(e) = channel.set_ips(ips.iter().copied()).await {
-            stop(tasks);
-            return Err(format!("the PeerAPI's addresses: {e}"));
-        }
         for ip in &ips {
             let listener = match channel.tcp_listen(SocketAddr::new(*ip, port)).await {
                 Ok(listener) => Arc::new(listener),
@@ -100,7 +84,7 @@ impl PeerApi {
         Ok(PeerApi {
             port,
             ips,
-            to_stack,
+            stack,
             folder,
             inbox,
             tasks,
@@ -114,13 +98,12 @@ impl PeerApi {
 
     /// Takes `packet` into the stack if it is TCP for the PeerAPI; otherwise it is left for macOS.
     pub fn take(&self, packet: &[u8]) -> bool {
-        let ours = tcp_destination(packet)
-            .is_some_and(|(ip, port)| port == self.port && self.ips.contains(&ip));
-        // A full stack drops it, as the network would: TCP sends it again.
-        ours && {
-            let _ = self.to_stack.try_send(packet);
-            true
+        let ours = tcp_ends(packet)
+            .is_some_and(|(_, to)| to.port() == self.port && self.ips.contains(&to.ip()));
+        if ours {
+            self.stack.give(packet);
         }
+        ours
     }
 
     /// The files that wait, oldest first.
@@ -215,32 +198,6 @@ fn waiting(folder: &Path) -> Vec<InboxFile> {
     files.into_iter().map(|(_, file)| file).collect()
 }
 
-/// The destination of a TCP packet: its address and port. IPv6 with extension headers is not
-/// read: the PeerAPI's peers send none.
-fn tcp_destination(packet: &[u8]) -> Option<(IpAddr, u16)> {
-    const TCP: u8 = 6;
-    match packet.first()? >> 4 {
-        4 => {
-            let header = usize::from(packet.first()? & 0x0f) * 4;
-            if header < 20 || *packet.get(9)? != TCP {
-                return None;
-            }
-            let ip: [u8; 4] = packet.get(16..20)?.try_into().ok()?;
-            let port = packet.get(header + 2..header + 4)?;
-            Some((IpAddr::from(ip), u16::from_be_bytes([port[0], port[1]])))
-        }
-        6 => {
-            if *packet.get(6)? != TCP {
-                return None;
-            }
-            let ip: [u8; 16] = packet.get(24..40)?.try_into().ok()?;
-            let port = packet.get(42..44)?;
-            Some((IpAddr::from(ip), u16::from_be_bytes([port[0], port[1]])))
-        }
-        _ => None,
-    }
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -250,7 +207,10 @@ mod tests {
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use ts_netstack_smoltcp::netsock::TcpStream;
+    use ts_netstack_smoltcp::{
+        netcore::{self, HasChannel, NetstackControl},
+        netsock::TcpStream,
+    };
 
     use super::*;
 
@@ -381,9 +341,9 @@ mod tests {
         v4[9] = 6;
         v4[16..20].copy_from_slice(&ME);
         v4[22..24].copy_from_slice(&PORT.to_be_bytes());
-        assert_eq!(tcp_destination(&v4), Some((IpAddr::from(ME), PORT)));
+        assert_eq!(tcp_ends(&v4).unwrap().1, SocketAddr::from((ME, PORT)));
         v4[9] = 17;
-        assert_eq!(tcp_destination(&v4), None, "UDP");
+        assert_eq!(tcp_ends(&v4), None, "UDP");
 
         let mut v6 = vec![0u8; 60];
         v6[0] = 0x60;
@@ -391,7 +351,7 @@ mod tests {
         let me6: std::net::Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
         v6[24..40].copy_from_slice(&me6.octets());
         v6[42..44].copy_from_slice(&PORT.to_be_bytes());
-        assert_eq!(tcp_destination(&v6), Some((IpAddr::V6(me6), PORT)));
-        assert_eq!(tcp_destination(&[0x45, 0]), None, "too short");
+        assert_eq!(tcp_ends(&v6).unwrap().1, SocketAddr::from((me6, PORT)));
+        assert_eq!(tcp_ends(&[0x45, 0]), None, "too short");
     }
 }

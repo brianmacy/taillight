@@ -2511,6 +2511,10 @@ name = "taillight-engine"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "serde_json",
  "simple-dns",
@@ -2523,6 +2527,7 @@ dependencies = [
  "ts_keys",
  "ts_netstack_smoltcp",
  "ts_packet",
+ "ts_tls_util",
  "ts_tunnel",
 ]
 

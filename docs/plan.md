@@ -385,7 +385,9 @@ hysteresis from fixed series of pings (a brief better score never moves it; 30 a
 - **Forwarding** sends plain DNS over UDP. A resolver the tunnel routes (a tailnet or subnet address, or anything while an exit node
   is on) is reached with packets built from this device's tailnet address and sent into the fork; their answers are taken out of
   what the fork returns, by source port, before macOS sees them. Any other resolver is asked from an ordinary socket of the
-  extension, which macOS keeps out of the tunnel. DoH and DoT resolvers in the netmap are skipped with a warning for now.
+  extension, which macOS keeps out of the tunnel. DoT resolvers in the netmap are skipped with a warning.
+- **DNS over HTTPS** (`engine::doh`, added 2026-12-19): one HTTP/2 connection per resolver. Where the tunnel routes the resolver, it
+  runs on a userspace TCP/IP stack in the engine (`engine::stack`, shared with Taildrop's PeerAPI), so it goes through the exit node.
 - **DNS parsing** uses `simple-dns` (MIT; its only dependency is `bitflags`), not hand-written parsing. `hickory-proto` was the
   first choice, but it brings in far more code than MagicDNS needs.
 
@@ -414,8 +416,8 @@ and valid checksums; DNS settings for: no exit node, exit node, global resolvers
 **Done:** `core::udp` (4 tests, one with checksums worked out apart in Python), `core::dns` (6), `Routes::carries` (1),
 `engine::dns` (4: MagicDNS answer with addresses swapped, SERVFAIL with nowhere to go, forwarding to a real UDP resolver on
 localhost, forwarding through the tunnel with the answer taken out of the packets for macOS), plan (DNS settings with an exit node
-and with `accept_dns: false`). The setting `exit_node_resolvers` is in `config/defaults.yaml`. A route whose resolvers are all DoH
-or DoT is left out, so its names fall through to the global or exit node resolvers instead of getting NXDOMAIN.
+and with `accept_dns: false`). The setting `exit_node_resolvers` is in `config/defaults.yaml`. A route whose resolvers are all
+DoT is left out, so its names fall through to the global or exit node resolvers instead of getting NXDOMAIN.
 
 ### Task 5.4: fork `exit-node-dns`
 

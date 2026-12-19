@@ -4,7 +4,7 @@
 //! A resolver the tunnel's routes carry (a tailnet or subnet address, or anything while an exit
 //! node is on) is asked with packets from this device's tailnet address, sent into the fork; its
 //! answer is taken out of the packets for macOS by port. Any other resolver is asked from an
-//! ordinary socket, which macOS keeps out of the tunnel.
+//! ordinary socket, which macOS keeps out of the tunnel. Resolvers over HTTPS: see [`crate::doh`].
 
 use std::{
     collections::HashMap,
@@ -18,7 +18,7 @@ use std::{
 };
 
 use taillight_core::{
-    dns::{MAGIC_DNS_V4, MAGIC_DNS_V6, PORT, TailnetDns, Upstream},
+    dns::{HttpsResolver, MAGIC_DNS_V4, MAGIC_DNS_V6, PORT, Resolver, TailnetDns, Upstream},
     magic_dns::{self, Answer, Records},
     routes::Routes,
     udp,
@@ -28,7 +28,10 @@ use tokio::{
     sync::{Semaphore, oneshot},
 };
 
-use crate::lock;
+use crate::{
+    doh::{Doh, Via},
+    lock,
+};
 
 /// How long a forwarded query may take in all, across its resolvers.
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -38,9 +41,9 @@ const MIN_PER_RESOLVER: Duration = Duration::from_secs(1);
 const MAX_IN_FLIGHT: usize = 256;
 /// The source ports of queries sent through the tunnel: below macOS's ephemeral ports, so they
 /// never meet a flow of its own.
-const PORTS: RangeInclusive<u16> = 40000..=49151;
+pub(crate) const PORTS: RangeInclusive<u16> = 40000..=49151;
 /// The largest DNS message over UDP.
-const MAX_MESSAGE: usize = 65535;
+pub(crate) const MAX_MESSAGE: usize = 65535;
 
 /// What DNS answers with; the engine replaces it at each refresh.
 #[derive(Debug, Default)]
@@ -52,7 +55,7 @@ pub struct View {
     /// Whether an exit node is set.
     pub exit_node: bool,
     /// Where names go while an exit node is on and the tailnet names no resolvers.
-    pub exit_node_resolvers: Vec<SocketAddr>,
+    pub exit_node_resolvers: Vec<Resolver>,
     /// The tunnel's routes: which resolvers are asked through it.
     pub routes: Routes,
     /// This device's tailnet addresses, once signed in.
@@ -67,6 +70,8 @@ pub struct Dns {
     waiting: Mutex<Waiting>,
     next_port: AtomicU16,
     in_flight: Arc<Semaphore>,
+    /// The resolvers asked over HTTPS.
+    pub(crate) doh: Doh,
 }
 
 /// Whether a datagram is a query to MagicDNS.
@@ -107,6 +112,7 @@ impl Default for Dns {
             waiting: Mutex::default(),
             next_port: AtomicU16::new(*PORTS.start()),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            doh: Doh::default(),
         }
     }
 }
@@ -155,9 +161,12 @@ impl Dns {
             Answer::Reply(bytes) => bytes,
             Answer::Drop => return None,
             Answer::Forward(name) => {
-                let upstream =
+                let upstream = if view.tailnet.is_resolvers_name(&name) {
+                    Upstream::Resolvers(&view.exit_node_resolvers)
+                } else {
                     view.tailnet
-                        .upstream(&name, view.exit_node, &view.exit_node_resolvers);
+                        .upstream(&name, view.exit_node, &view.exit_node_resolvers)
+                };
                 let forwarded = match upstream {
                     Upstream::Resolvers(resolvers) => {
                         tokio::time::timeout(TIMEOUT, self.forward(&view, resolvers, query, send))
@@ -200,26 +209,97 @@ impl Dns {
     async fn forward(
         &self,
         view: &View,
-        resolvers: &[SocketAddr],
+        resolvers: &[Resolver],
         query: &[u8],
         send: &(dyn Fn(Vec<u8>) -> Result<(), String> + Sync),
     ) -> Option<Vec<u8>> {
         let count = u32::try_from(resolvers.len()).unwrap_or(u32::MAX).max(1);
         let each = (TIMEOUT / count).max(MIN_PER_RESOLVER);
         for resolver in resolvers {
-            let asked = if view.routes.carries(resolver.ip()) {
-                self.ask_through_tunnel(view, *resolver, query, send, each)
-                    .await
-            } else {
-                ask_directly(*resolver, query, each).await
+            let asked = match resolver {
+                Resolver::Plain(at) => self.ask_plain(view, *at, query, send, each).await,
+                Resolver::Https(https) => {
+                    let reach = |ip| match view.addresses {
+                        Some((v4, v6)) if view.routes.carries(ip) => Via::Tunnel(match ip {
+                            IpAddr::V4(_) => v4.into(),
+                            IpAddr::V6(_) => v6.into(),
+                        }),
+                        _ => Via::Outside,
+                    };
+                    let find = self.addresses(view, https, send);
+                    self.doh.ask(https, query, each, reach, find).await
+                }
             };
             match asked {
                 Ok(reply) if answers(&reply, query) => return Some(reply),
-                Ok(_) => tracing::debug!(%resolver, "a DNS reply did not match its query"),
-                Err(message) => tracing::debug!(%resolver, %message, "a resolver did not answer"),
+                Ok(_) => tracing::debug!(?resolver, "a DNS reply did not match its query"),
+                Err(message) => tracing::debug!(?resolver, %message, "a resolver did not answer"),
             }
         }
         None
+    }
+
+    async fn ask_plain(
+        &self,
+        view: &View,
+        resolver: SocketAddr,
+        query: &[u8],
+        send: &(dyn Fn(Vec<u8>) -> Result<(), String> + Sync),
+        wait: Duration,
+    ) -> Result<Vec<u8>, String> {
+        if view.routes.carries(resolver.ip()) {
+            self.ask_through_tunnel(view, resolver, query, send, wait)
+                .await
+        } else {
+            ask_directly(resolver, query, wait).await
+        }
+    }
+
+    /// The addresses of a resolver over HTTPS: its own, those the tailnet gives, or what
+    /// the exit node's resolvers say. Those are asked because the resolver can't give its own address.
+    async fn addresses(
+        &self,
+        view: &View,
+        resolver: &HttpsResolver,
+        send: &(dyn Fn(Vec<u8>) -> Result<(), String> + Sync),
+    ) -> Vec<IpAddr> {
+        if let Ok(ip) = resolver.host.parse() {
+            return vec![ip];
+        }
+        if !resolver.bootstrap.is_empty() {
+            return resolver.bootstrap.clone();
+        }
+        for at in &view.exit_node_resolvers {
+            let Resolver::Plain(at) = at else { continue };
+            let id = self.next_port.load(Ordering::Relaxed);
+            let Some(query) = magic_dns::address_query(id, &resolver.host) else {
+                return Vec::new();
+            };
+            let asked = self
+                .ask_plain(view, *at, &query, send, MIN_PER_RESOLVER)
+                .await;
+            match asked {
+                Ok(reply) if answers(&reply, &query) => {
+                    let found = magic_dns::addresses_in(&reply);
+                    if !found.is_empty() {
+                        return found;
+                    }
+                }
+                Ok(_) => tracing::debug!(%at, "a DNS reply did not match its query"),
+                Err(message) => tracing::debug!(%at, %message, "a resolver did not answer"),
+            }
+        }
+        // With an exit node on, the Mac's own resolvers would show what the exit node hides.
+        if view.exit_node {
+            return Vec::new();
+        }
+        match tokio::net::lookup_host((resolver.host.as_str(), resolver.port)).await {
+            Ok(found) => found.map(|a| a.ip()).collect(),
+            Err(message) => {
+                tracing::debug!(%message, "a resolver's address was not found");
+                Vec::new()
+            }
+        }
     }
 
     fn claim(&self, resolver: SocketAddr) -> Option<(Claim<'_>, oneshot::Receiver<Vec<u8>>)> {
@@ -423,7 +503,7 @@ mod tests {
                 .unwrap();
         });
         let tailnet = TailnetDns {
-            routes: BTreeMap::from([("corp.example".into(), vec![resolver_addr])]),
+            routes: BTreeMap::from([("corp.example".into(), vec![Resolver::Plain(resolver_addr)])]),
             ..magic()
         };
         let dns = Dns::default();
@@ -480,6 +560,41 @@ mod tests {
         assert_eq!(dns.probe(&send, resolver, wait).await, None);
     }
 
+    /// A tailnet whose override is DNS over HTTPS, as NextDNS and Cloudflare are: needs the internet.
+    /// `cargo test -p taillight-engine -- --ignored over_https`
+    #[tokio::test]
+    #[ignore = "asks public resolvers on the internet"]
+    async fn an_override_over_https_is_asked() {
+        for url in [
+            "https://dns.nextdns.io/",
+            "https://cloudflare-dns.com/dns-query",
+            "https://1.1.1.1/dns-query",
+        ] {
+            let https = crate::doh::resolver(url, &[]).unwrap();
+            let dns = Dns::default();
+            dns.set_view(View {
+                exit_node_resolvers: vec![Resolver::Plain(addr("9.9.9.9:53"))],
+                ..view(
+                    TailnetDns {
+                        resolvers: vec![Resolver::Https(https)],
+                        ..magic()
+                    },
+                    Routes::default(),
+                )
+            });
+            // The second goes over the connection the first one made.
+            for name in ["www.apple.com", "one.one.one.one"] {
+                let started = std::time::Instant::now();
+                let packet = dns
+                    .query(&no_tunnel, addr(CLIENT), addr(SERVER), &query(name))
+                    .await
+                    .unwrap();
+                println!("{url} {name}: {:?}", started.elapsed());
+                assert_eq!(read(&packet).2, RCODE::NoError, "{url} {name}");
+            }
+        }
+    }
+
     #[test]
     fn the_probe_asks_for_the_roots_name_servers() {
         let query = root_query(0x1234);
@@ -498,7 +613,7 @@ mod tests {
     async fn forwards_through_the_tunnel() {
         let resolver = addr("100.64.0.53:53");
         let tailnet = TailnetDns {
-            routes: BTreeMap::from([("corp.example".into(), vec![resolver])]),
+            routes: BTreeMap::from([("corp.example".into(), vec![Resolver::Plain(resolver)])]),
             ..magic()
         };
         let routes = Routes {

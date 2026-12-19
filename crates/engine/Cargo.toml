@@ -11,12 +11,17 @@ workspace = true
 
 [dependencies]
 base64.workspace = true
+bytes.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 ipnet.workspace = true
 tailscale.workspace = true
 taillight-core.workspace = true
 taillight-taildrop.workspace = true
 tokio = { workspace = true, features = ["fs"] }
 ts_netstack_smoltcp.workspace = true
+ts_tls_util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

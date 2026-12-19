@@ -15,8 +15,30 @@ pub const MAGIC_DNS_V6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0
 /// The DNS port.
 pub const PORT: u16 = 53;
 
-/// The tailnet's DNS settings, as the netmap gives them, with only the resolvers Taillight can use
-/// (plain DNS).
+/// A DNS resolver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolver {
+    /// Plain DNS at this address.
+    Plain(SocketAddr),
+    /// DNS over HTTPS.
+    Https(HttpsResolver),
+}
+
+/// A resolver asked over HTTPS (RFC 8484).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HttpsResolver {
+    /// Its name or address, without brackets.
+    pub host: String,
+    /// Its port.
+    pub port: u16,
+    /// The path to post queries to.
+    pub path: String,
+    /// Its addresses, if the tailnet gives them.
+    pub bootstrap: Vec<IpAddr>,
+}
+
+/// The tailnet's DNS settings, as the netmap gives them, with only the resolvers Taillight can use:
+/// plain DNS and DNS over HTTPS.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TailnetDns {
     /// Whether MagicDNS is on.
@@ -24,16 +46,18 @@ pub struct TailnetDns {
     /// Domains to try for short names, the tailnet's own first.
     pub search_domains: Vec<String>,
     /// Split DNS: a domain and its resolvers. No resolvers: MagicDNS alone answers for it.
-    pub routes: BTreeMap<String, Vec<SocketAddr>>,
+    pub routes: BTreeMap<String, Vec<Resolver>>,
     /// Resolvers for every other name, when the tailnet overrides the Mac's own DNS.
-    pub resolvers: Vec<SocketAddr>,
+    pub resolvers: Vec<Resolver>,
+    /// Whether the tailnet overrides the Mac's DNS with resolvers none of which Taillight can use.
+    pub unusable: bool,
 }
 
 /// Where a name that MagicDNS does not know goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Upstream<'a> {
     /// To these resolvers, the first that answers.
-    Resolvers(&'a [SocketAddr]),
+    Resolvers(&'a [Resolver]),
     /// Nowhere: the answer is SERVFAIL.
     Nowhere,
 }
@@ -106,13 +130,23 @@ impl TailnetDns {
         })
     }
 
+    /// Whether `name` is that of a resolver asked over HTTPS, whose address it can't be asked for itself.
+    pub fn is_resolvers_name(&self, name: &str) -> bool {
+        let name = normalize(name);
+        self.routes
+            .values()
+            .flatten()
+            .chain(&self.resolvers)
+            .any(|r| matches!(r, Resolver::Https(https) if https.host == name))
+    }
+
     /// Where a name MagicDNS does not answer goes: the most specific split-DNS route, else the
     /// tailnet's resolvers, else, with an exit node, `exit_node_resolvers`.
     pub fn upstream<'a>(
         &'a self,
         name: &str,
         exit_node: bool,
-        exit_node_resolvers: &'a [SocketAddr],
+        exit_node_resolvers: &'a [Resolver],
     ) -> Upstream<'a> {
         let name = normalize(name);
         let route = self
@@ -138,8 +172,8 @@ impl TailnetDns {
 mod tests {
     use super::*;
 
-    fn resolver(text: &str) -> SocketAddr {
-        text.parse().unwrap()
+    fn resolver(text: &str) -> Resolver {
+        Resolver::Plain(text.parse().unwrap())
     }
 
     fn tailnet() -> TailnetDns {
@@ -152,6 +186,7 @@ mod tests {
                 ("example.ts.net".into(), vec![]),
             ]),
             resolvers: vec![],
+            unusable: false,
         }
     }
 
@@ -196,6 +231,27 @@ mod tests {
             ..tailnet()
         };
         assert_eq!(dns.settings(false, &[]).unwrap().match_domains, [""]);
+    }
+
+    #[test]
+    fn a_resolver_over_https_takes_every_name_but_its_own() {
+        let https = Resolver::Https(HttpsResolver {
+            host: "dns.example".into(),
+            port: 443,
+            path: "/dns-query".into(),
+            bootstrap: vec![],
+        });
+        let dns = TailnetDns {
+            resolvers: vec![https.clone()],
+            ..tailnet()
+        };
+        assert_eq!(dns.settings(false, &[]).unwrap().match_domains, [""]);
+        assert_eq!(
+            dns.upstream("www.apple.com", false, &[]),
+            Upstream::Resolvers(&[https])
+        );
+        assert!(dns.is_resolvers_name("DNS.example."));
+        assert!(!dns.is_resolvers_name("www.dns.example"));
     }
 
     #[test]

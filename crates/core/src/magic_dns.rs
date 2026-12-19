@@ -7,7 +7,7 @@ use std::{
 
 use ipnet::IpNet;
 use simple_dns::{
-    CLASS, Name, OPCODE, Packet, PacketFlag, QCLASS, QTYPE, RCODE, ResourceRecord, TYPE,
+    CLASS, Name, OPCODE, Packet, PacketFlag, QCLASS, QTYPE, Question, RCODE, ResourceRecord, TYPE,
     rdata::{A, AAAA, PTR, RData},
 };
 
@@ -111,6 +111,34 @@ fn reverse_address(name: &str) -> Option<IpAddr> {
         .rev()
         .fold(0u128, |acc, n| (acc << 4) | u128::from(*n));
     Some(Ipv6Addr::from(bits).into())
+}
+
+/// A query for the IPv4 addresses of `name`; `None` if it is not a valid name.
+pub fn address_query(id: u16, name: &str) -> Option<Vec<u8>> {
+    let mut packet = Packet::new_query(id);
+    packet.set_flags(PacketFlag::RECURSION_DESIRED);
+    packet.questions.push(Question::new(
+        Name::new(name).ok()?,
+        QTYPE::TYPE(TYPE::A),
+        QCLASS::CLASS(CLASS::IN),
+        false,
+    ));
+    packet.build_bytes_vec().ok()
+}
+
+/// The IPv4 addresses in a reply.
+pub fn addresses_in(reply: &[u8]) -> Vec<IpAddr> {
+    let Ok(packet) = Packet::parse(reply) else {
+        return Vec::new();
+    };
+    packet
+        .answers
+        .iter()
+        .filter_map(|rr| match &rr.rdata {
+            RData::A(a) => Some(Ipv4Addr::from(a.address).into()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A reply with only a header: for queries that can't be answered as asked.

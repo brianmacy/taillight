@@ -168,6 +168,9 @@ pub struct Status {
     /// until one is, or the exit node is turned off.
     #[serde(default)]
     pub blocking: bool,
+    /// Whether the tailnet's DNS is wanted but none of its resolvers can be used, so other ones are asked.
+    #[serde(default)]
+    pub dns_unusable: bool,
     /// Whether the tailnet lets this device send and take files (Taildrop).
     #[serde(default)]
     pub taildrop: bool,
@@ -474,6 +477,7 @@ mod tests {
                 blocking: true,
                 taildrop: true,
                 peerapi_port: Some(41000),
+                dns_unusable: false,
                 inbox: vec![InboxFile {
                     name: "a.txt".into(),
                     sender: "phone".into(),

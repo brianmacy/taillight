@@ -450,6 +450,11 @@ fn up_header(status: &Status) -> Header {
     header
         .notes
         .extend(cli::key_expiry_line(status, cli::now()));
+    if status.dns_unusable {
+        header
+            .notes
+            .push("Your network’s DNS servers can’t be used".into());
+    }
     header
 }
 
@@ -1093,6 +1098,20 @@ mod tests {
     fn the_last_actions_outcome_is_in_the_header() {
         let state = menu_state(Tunnel::Down, Some("Taillight could not connect."));
         assert_eq!(state.header.notes, ["Taillight could not connect."]);
+    }
+
+    #[test]
+    fn dns_servers_that_cant_be_used_are_said() {
+        let status = Status {
+            state: State::Running,
+            dns_unusable: true,
+            ..Status::default()
+        };
+        let state = menu_state(Tunnel::Up(Box::new(status)), None);
+        assert_eq!(
+            state.header.notes,
+            ["Your network’s DNS servers can’t be used"]
+        );
     }
 
     #[test]

@@ -3,10 +3,12 @@
 
 pub mod debug_log;
 pub mod dns;
+mod doh;
 mod failover;
 mod peerapi;
 mod ping;
 pub mod plan;
+mod stack;
 mod traffic;
 
 use std::{
@@ -23,7 +25,7 @@ use base64::Engine as _;
 use ipnet::IpNet;
 use taillight_core::{
     Settings,
-    dns::{PORT, TailnetDns},
+    dns::{PORT, Resolver, TailnetDns},
     ipc::{self, Request, Response, State, Status},
     magic_dns::Records,
     tunnel_settings::TunnelSettings,
@@ -582,12 +584,20 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
         mut receiver,
     } = shared.device.packet_tunnel().await.map_err(text)?;
     *lock(&shared.sender) = Some(sender);
+    let weak = Arc::downgrade(shared);
+    shared.dns.doh.set_out(Arc::new(move |packet| {
+        if let Some(shared) = weak.upgrade() {
+            // One that does not fit is lost, as on a network: TCP sends it again.
+            let _ = shared.send_or_drop(vec![packet]);
+        }
+    }));
     let for_os = shared.clone();
     tokio::spawn(async move {
         while let Some(mut packets) = receiver.recv().await {
             let peerapi = lock(&for_os.peerapi).clone();
             packets.retain(|packet| {
                 !for_os.dns.take_reply(packet)
+                    && !for_os.dns.doh.take(packet)
                     && !for_os.pinger.take_reply(packet)
                     && !peerapi.as_ref().is_some_and(|api| api.take(packet))
             });
@@ -1104,6 +1114,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
             records.add(&extra.name, extra.address);
         }
     }
+    let dns_unusable = settings.accept_dns && tailnet_dns.unusable;
     shared.dns.set_view(dns::View {
         records,
         tailnet: tailnet_dns,
@@ -1111,7 +1122,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         exit_node_resolvers: settings
             .exit_node_resolvers
             .iter()
-            .map(|ip| SocketAddr::new(*ip, PORT))
+            .map(|ip| Resolver::Plain(SocketAddr::new(*ip, PORT)))
             .collect(),
         routes,
         addresses: Some(addresses),
@@ -1149,6 +1160,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         magic_dns_suffix: magic_dns_suffix.unwrap_or_default(),
         key_expiry,
         blocking: plan.blocking,
+        dns_unusable,
         taildrop,
         peerapi_port,
         inbox,
@@ -1162,7 +1174,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
     Ok(())
 }
 
-/// The tailnet's DNS settings, with the resolvers Taillight can ask: plain DNS only for now. Worked
+/// The tailnet's DNS settings, with the resolvers Taillight can ask: not those over TLS. Worked
 /// out again only when control sends a new config.
 fn tailnet_dns(shared: &Shared, config: Option<DnsConfig>) -> TailnetDns {
     let config = config.unwrap_or_default();
@@ -1172,19 +1184,23 @@ fn tailnet_dns(shared: &Shared, config: Option<DnsConfig>) -> TailnetDns {
     {
         return made.clone();
     }
-    let plain = |what: &str, resolvers: &[DnsResolver]| -> Vec<SocketAddr> {
-        let usable: Vec<SocketAddr> = resolvers
+    let usable = |what: &str, resolvers: &[DnsResolver]| -> Vec<Resolver> {
+        let usable: Vec<Resolver> = resolvers
             .iter()
-            .filter_map(|r| match r.addr {
-                DnsResolverAddr::Plaintext(addr) => Some(addr),
+            .filter_map(|r| match &r.addr {
+                DnsResolverAddr::Plaintext(addr) => Some(Resolver::Plain(*addr)),
+                DnsResolverAddr::Https(url) => {
+                    doh::resolver(url, &r.bootstrap_resolution).map(Resolver::Https)
+                }
                 _ => None,
             })
             .collect();
         if usable.len() < resolvers.len() {
-            tracing::warn!(%what, "DNS over HTTPS or TLS resolvers are not supported yet and are skipped");
+            tracing::warn!(%what, "resolvers that Taillight can't ask, such as those over TLS, are skipped");
         }
         usable
     };
+    let resolvers = usable("all names", &config.resolvers);
     let made = TailnetDns {
         magic_dns: config.magic_dns,
         search_domains: config.search_domains.clone(),
@@ -1193,11 +1209,12 @@ fn tailnet_dns(shared: &Shared, config: Option<DnsConfig>) -> TailnetDns {
             .iter()
             // A route whose resolvers can't be used is left out rather than answered by MagicDNS.
             .filter_map(|(domain, resolvers)| {
-                let usable = plain(domain, resolvers);
+                let usable = usable(domain, resolvers);
                 (resolvers.is_empty() || !usable.is_empty()).then(|| (domain.clone(), usable))
             })
             .collect(),
-        resolvers: plain("all names", &config.resolvers),
+        unusable: !config.resolvers.is_empty() && resolvers.is_empty(),
+        resolvers,
     };
     applied.dns = Some((config, made.clone()));
     made
