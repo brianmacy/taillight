@@ -55,6 +55,11 @@ impl Stack {
         Ok(stack)
     }
 
+    /// Whether it still runs: its tasks end only if they fail.
+    pub fn runs(&self) -> bool {
+        self.tasks.iter().all(|task| !task.is_finished())
+    }
+
     /// Gives the stack a packet. A full stack drops it, as the network would: TCP sends it again.
     pub fn give(&self, packet: &[u8]) {
         let _ = self.to_stack.try_send(packet);

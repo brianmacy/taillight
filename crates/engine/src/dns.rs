@@ -220,10 +220,7 @@ impl Dns {
                 Resolver::Plain(at) => self.ask_plain(view, *at, query, send, each).await,
                 Resolver::Https(https) => {
                     let reach = |ip| match view.addresses {
-                        Some((v4, v6)) if view.routes.carries(ip) => Via::Tunnel(match ip {
-                            IpAddr::V4(_) => v4.into(),
-                            IpAddr::V6(_) => v6.into(),
-                        }),
+                        Some((v4, v6)) if view.routes.carries(ip) => Via::Tunnel(v4, v6),
                         _ => Via::Outside,
                     };
                     let find = self.addresses(view, https, send);

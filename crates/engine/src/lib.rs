@@ -160,15 +160,18 @@ struct Rest {
 }
 
 impl Rest {
-    /// Notes the Mac's own networks; a change, such as Wi-Fi to a hotspot, unsettles them.
-    fn networks_seen(&mut self, networks: &[IpNet], now: tokio::time::Instant) {
+    /// Notes the Mac's own networks; a change, such as Wi-Fi to a hotspot, unsettles them. Returns
+    /// whether they changed.
+    fn networks_seen(&mut self, networks: &[IpNet], now: tokio::time::Instant) -> bool {
         let mut networks = networks.to_vec();
         networks.sort();
         networks.dedup();
-        if self.networks.as_ref().is_some_and(|last| *last != networks) {
+        let changed = self.networks.as_ref().is_some_and(|last| *last != networks);
+        if changed {
             self.unsettled_at = Some(now);
         }
         self.networks = Some(networks);
+        changed
     }
 
     /// Whether an unanswered probe counts against the exit node at `now`: not while the Mac sleeps
@@ -183,6 +186,14 @@ impl Rest {
 }
 
 impl Shared {
+    /// Notes the Mac's own networks.
+    fn networks_seen(&self, networks: &[IpNet], now: tokio::time::Instant) {
+        if lock(&self.rest).networks_seen(networks, now) {
+            // Connections made from the network that went away are dead.
+            self.dns.doh.forget();
+        }
+    }
+
     /// The tunnel's sender; none until the device is signed in.
     fn sender(&self) -> Result<PacketSender, String> {
         lock(&self.sender)
@@ -454,6 +465,7 @@ impl Engine {
         rest.asleep = false;
         rest.unsettled_at = Some(tokio::time::Instant::now());
         drop(rest);
+        self.shared.dns.doh.forget();
         self.shared.refresh.notify_one();
     }
 
@@ -860,7 +872,7 @@ async fn watch_exit_node(shared: Arc<Shared>) {
             answered || {
                 // Lost Wi-Fi looks like a dead exit node: look at the Mac's networks first.
                 if let Ok(networks) = shared.os.local_networks() {
-                    lock(&shared.rest).networks_seen(&networks, now);
+                    shared.networks_seen(&networks, now);
                 }
                 lock(&shared.rest).misses_count(now)
             }
@@ -1060,7 +1072,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
     );
     let tailnet_dns = tailnet_dns(shared, shared.device.dns_config().await.map_err(text)?);
     let now = tokio::time::Instant::now();
-    lock(&shared.rest).networks_seen(&local_networks, now);
+    shared.networks_seen(&local_networks, now);
     let quiet = now.duration_since(*lock(&shared.busy_at)) >= QUIET_AFTER;
     let (choice, exit_candidates) = {
         let mut failover = lock(&shared.failover);
@@ -1092,6 +1104,8 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
             .set_route_prefs(route_prefs)
             .await
             .map_err(text)?;
+        // The new exit node does not know the connections made through the old one.
+        shared.dns.doh.forget();
         lock(&shared.applied).prefs = Some(prefs);
     }
     if lock(&shared.applied).tunnel.as_ref() != Some(&plan.tunnel) {
@@ -1338,16 +1352,16 @@ mod tests {
         let now = tokio::time::Instant::now();
         let mut rest = Rest::default();
         // The first look is no change; the same networks in another order are none either.
-        rest.networks_seen(&nets(&["192.168.1.0/24", "fd00:1::/64"]), now);
-        rest.networks_seen(&nets(&["fd00:1::/64", "192.168.1.0/24"]), now);
+        assert!(!rest.networks_seen(&nets(&["192.168.1.0/24", "fd00:1::/64"]), now));
+        assert!(!rest.networks_seen(&nets(&["fd00:1::/64", "192.168.1.0/24"]), now));
         assert!(rest.misses_count(now));
         // Wi-Fi gone: no network of its own.
         let later = now + Duration::from_secs(60);
-        rest.networks_seen(&[], later);
+        assert!(rest.networks_seen(&[], later));
         assert!(!rest.misses_count(later + SETTLE));
         // On a hotspot: settled only after a while.
         let hotspot = later + Duration::from_secs(5);
-        rest.networks_seen(&nets(&["172.20.10.0/28"]), hotspot);
+        assert!(rest.networks_seen(&nets(&["172.20.10.0/28"]), hotspot));
         assert!(!rest.misses_count(hotspot + SETTLE - Duration::from_millis(1)));
         assert!(rest.misses_count(hotspot + SETTLE));
     }
