@@ -16,7 +16,7 @@ use taillight_core::{
     traffic::Sample,
 };
 use taillight_mac_sys::{
-    company, login_item,
+    company, login_item, program,
     system_extension::{self, Activation},
     vpn::{Manager, TUNNEL_ID, VpnStatus},
 };
@@ -25,6 +25,7 @@ use crate::{
     cli::{self, BypassCommand, Command},
     edit,
     menu::{lock, log_failure},
+    updates,
 };
 
 /// The settings file, under the user's home.
@@ -153,14 +154,17 @@ fn execute(command: Command) -> Result<(), String> {
             }
             Ok(())
         }
+        Command::UpdateCheck => updates::check_command(),
+        Command::UpdateInstall => updates::install_command(),
         Command::Version => {
-            println!("taillight {}", env!("CARGO_PKG_VERSION"));
+            let build = program::build().map_or_else(String::new, |build| format!(" ({build})"));
+            println!("taillight {}{build}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
     }
 }
 
-fn settings_path() -> Result<PathBuf, String> {
+pub(crate) fn settings_path() -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
     Ok(PathBuf::from(home).join(SETTINGS_FILE))
 }
@@ -212,9 +216,45 @@ pub(crate) fn load_settings() -> Result<Settings, String> {
     Ok(settings_over_company(&own_layer()?).0)
 }
 
+/// Where an app has to be for macOS to take its extension.
+const APPLICATIONS: &str = "/Applications";
+
+/// Has macOS run this app's tunnel if it still has the one of another version, as after an update, and connects again
+/// if it was connected.
+fn replace_extension() -> Result<(), String> {
+    let Some(build) = program::build().filter(|_| program::bundle().starts_with(APPLICATIONS))
+    else {
+        return Ok(());
+    };
+    let Some(manager) = Manager::load()? else {
+        return Ok(());
+    };
+    match system_extension::installed_build(TUNNEL_ID)? {
+        Some(installed) if installed != build => {}
+        _ => return Ok(()),
+    }
+    let stays_connected = manager.stays_connected();
+    down(&manager)?;
+    wait_until(CONNECT_WAIT, || manager.status() != VpnStatus::Connected);
+    let replaced = system_extension::activate(TUNNEL_ID, APPROVAL_WAIT, || {});
+    // Also with the old one, if macOS did not take this one.
+    if stays_connected {
+        let connected = connect(|| true);
+        installed()?.set_stays_connected(true)?;
+        if connected?.is_none() {
+            return Err("not connected again in time; macOS keeps trying".into());
+        }
+    }
+    replaced.map(|_| ())
+}
+
 /// Applies the company's defaults when they change, for as long as the app runs.
 pub(crate) fn follow_company() {
     thread::spawn(|| {
+        // First, so that the tunnel knows the settings that this app sends.
+        if let Err(why) = replace_extension() {
+            log_failure("the tunnel of another version could not be replaced", &why);
+        }
         // At the start too: they may have changed, or gone, while the app did not run.
         let (mut applied, mut problem) = (None, None);
         loop {
@@ -287,7 +327,7 @@ pub(crate) fn offer_login() -> Result<(), String> {
 }
 
 /// Writes down what the user changed.
-fn save_settings(settings: &Settings) -> Result<(), String> {
+pub(crate) fn save_settings(settings: &Settings) -> Result<(), String> {
     let path = settings_path()?;
     let own = own_layer()?;
     let (before, below) = settings_over_company(&own);

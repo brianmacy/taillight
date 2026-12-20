@@ -33,6 +33,8 @@ usage: taillight <command>
   login-item on|off  open the menu bar app at login
   file cp FILE... DEVICE  send files to one of your devices (Taildrop)
   file targets       the devices files can be sent to
+  update check       look for a new version of Taillight, and download it
+  update install     install it: Taillight opens again and the connection drops for a few seconds
   version            this build's version";
 
 /// A command of the command line.
@@ -81,6 +83,10 @@ pub enum Command {
     },
     /// List the devices files can be sent to.
     FileTargets,
+    /// Look for a new version and download it.
+    UpdateCheck,
+    /// Install a new version.
+    UpdateInstall,
     /// Print the version.
     Version,
 }
@@ -147,6 +153,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             files: files.iter().map(ToString::to_string).collect(),
             target: target.to_string(),
         }),
+        ["update", "check"] => Ok(Command::UpdateCheck),
+        ["update", "install"] => Ok(Command::UpdateInstall),
         ["version"] => Ok(Command::Version),
         _ => Err(USAGE.to_string()),
     }
@@ -380,6 +388,8 @@ mod tests {
                 Command::Bypass(BypassCommand::Remove("local".into())),
             ),
             ("bypass reload", Command::Bypass(BypassCommand::Reload)),
+            ("update check", Command::UpdateCheck),
+            ("update install", Command::UpdateInstall),
             ("routes on", Command::Routes(true)),
             ("routes off", Command::Routes(false)),
             ("dns off", Command::Dns(false)),

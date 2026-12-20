@@ -1,0 +1,40 @@
+{
+  "url": "https://api.github.com/repos/brianmacy/taillight/releases/270000000",
+  "html_url": "https://github.com/brianmacy/taillight/releases/tag/v0.1.1",
+  "id": 270000000,
+  "tag_name": "v0.1.1",
+  "target_commitish": "main",
+  "name": "Taillight 0.1.1",
+  "draft": false,
+  "immutable": false,
+  "prerelease": false,
+  "created_at": "2026-12-14T21:55:12Z",
+  "published_at": "2026-12-15T09:02:41Z",
+  "assets": [
+    {
+      "url": "https://api.github.com/repos/brianmacy/taillight/releases/assets/330000001",
+      "id": 330000001,
+      "name": "Taillight-0.1.1-120.dmg",
+      "label": "",
+      "content_type": "application/x-apple-diskimage",
+      "state": "uploaded",
+      "size": 17171429,
+      "digest": "sha256:9183894e82c768647986dd47242f4eceb6e0acf453df862d10ddb5a661e47825",
+      "download_count": 0,
+      "browser_download_url": "https://github.com/brianmacy/taillight/releases/download/v0.1.1/Taillight-0.1.1-120.dmg"
+    },
+    {
+      "url": "https://api.github.com/repos/brianmacy/taillight/releases/assets/330000002",
+      "id": 330000002,
+      "name": "Taillight-0.1.1-120.dmg.sha256",
+      "label": "",
+      "content_type": "application/octet-stream",
+      "state": "uploaded",
+      "size": 85,
+      "digest": "sha256:8541e66844576b78e723f2fd4cc315a34f34ef81276306a2bc35affcbef9e3f2",
+      "download_count": 0,
+      "browser_download_url": "https://github.com/brianmacy/taillight/releases/download/v0.1.1/Taillight-0.1.1-120.dmg.sha256"
+    }
+  ],
+  "body": "Taillight 0.1.1 for Apple silicon Macs with macOS 26 or newer."
+}

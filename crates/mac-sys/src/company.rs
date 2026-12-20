@@ -11,18 +11,28 @@ const DOMAIN: &str = "com.brianmacy.taillight";
 /// The key that holds the company's defaults.
 const KEY: &str = "Defaults";
 
-/// The company's defaults as YAML or JSON; `None` if there are none.
-pub fn defaults() -> Result<Option<String>, String> {
+/// The app's preferences.
+fn preferences() -> Result<Retained<NSUserDefaults>, String> {
     let domain = NSString::from_str(DOMAIN);
     // macOS complains about an app that asks for its own preferences by name.
     let own = NSBundle::mainBundle().bundleIdentifier().as_ref() == Some(&domain);
-    let preferences = if own {
-        NSUserDefaults::standardUserDefaults()
-    } else {
-        NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&domain))
-            .ok_or("macOS has no preferences for Taillight")?
-    };
-    preferences
+    if own {
+        return Ok(NSUserDefaults::standardUserDefaults());
+    }
+    NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&domain))
+        .ok_or_else(|| "macOS has no preferences for Taillight".into())
+}
+
+/// What a configuration profile sets the switch `key` to, so that the user can't change it; `None` without one.
+pub fn forced(key: &str) -> Result<Option<bool>, String> {
+    let (preferences, key) = (preferences()?, NSString::from_str(key));
+    let forced = preferences.objectIsForcedForKey(&key);
+    Ok(forced.then(|| preferences.boolForKey(&key)))
+}
+
+/// The company's defaults as YAML or JSON; `None` if there are none.
+pub fn defaults() -> Result<Option<String>, String> {
+    preferences()?
         .objectForKey(&NSString::from_str(KEY))
         .map(text)
         .transpose()
@@ -68,6 +78,11 @@ mod tests {
             &[list.into()],
         );
         assert_eq!(text(dictionary.into()).unwrap(), r#"{"bypass":["local"]}"#);
+    }
+
+    #[test]
+    fn without_a_profile_nothing_is_forced() {
+        assert_eq!(forced("NoSuchSwitchOfTaillight"), Ok(None));
     }
 
     #[test]

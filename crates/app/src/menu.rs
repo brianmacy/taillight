@@ -19,7 +19,7 @@ use taillight_mac_sys::{
     vpn::{Manager, VpnStatus},
 };
 
-use crate::{cli, run};
+use crate::{cli, run, updates};
 
 /// Why something failed, in full; the menu says it in a sentence for people.
 static LOG: LazyLock<Logger> = LazyLock::new(|| Logger::new("com.brianmacy.taillight", "menu"));
@@ -219,7 +219,11 @@ impl MenuHandler for AppMenu {
         }
         let mut notice = lock(&self.notice);
         notice.take_if(|(_, until)| until.is_past(&tunnel));
-        menu_state(tunnel, notice.as_ref().map(|(notice, _)| notice.as_str()))
+        let notice = notice.as_ref().map(|(notice, _)| notice.as_str());
+        with_updates(
+            menu_state(tunnel, notice),
+            &updates::menu_title(&updates::state()),
+        )
     }
 
     fn act(&self, action: MenuAction, changed: &dyn Fn()) {
@@ -257,6 +261,7 @@ impl MenuHandler for AppMenu {
             // The menu bar opens the windows and copies itself, on the main thread.
             MenuAction::Traffic
             | MenuAction::Settings
+            | MenuAction::Updates
             | MenuAction::Copy(_)
             | MenuAction::ChooseFiles(_) => Ok(None),
             MenuAction::SendFiles { target, files } => run::installed()
@@ -301,6 +306,7 @@ fn failure(action: &MenuAction) -> String {
         }
         MenuAction::Traffic
         | MenuAction::Settings
+        | MenuAction::Updates
         | MenuAction::Copy(_)
         | MenuAction::ChooseFiles(_) => "That did not work. Try again.".into(),
     }
@@ -615,6 +621,14 @@ pub fn menu_state(tunnel: Tunnel, notice: Option<&str>) -> MenuState {
     }
 }
 
+/// The menu with its item about updates, above Settings….
+pub(crate) fn with_updates(mut menu: MenuState, title: &str) -> MenuState {
+    let before_settings = menu.entries.len().saturating_sub(1);
+    let item = MenuEntry::Item(item(title, "", MenuAction::Updates));
+    menu.entries.insert(before_settings, item);
+    menu
+}
+
 /// The account this Mac is signed in with, as its login name.
 pub(crate) fn account(status: &Status) -> Option<&str> {
     let me = status.this_device.as_ref()?;
@@ -833,6 +847,13 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn updates_come_right_above_settings() {
+        let menu = with_updates(up(running(vec![])), "Update to 0.1.1…");
+        let lines = lines(&menu.entries);
+        assert_eq!(lines[lines.len() - 2..], ["Update to 0.1.1…", "Settings…"]);
     }
 
     #[test]

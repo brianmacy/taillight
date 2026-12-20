@@ -19,10 +19,12 @@ use taillight_mac_sys::{
     settings_window::{Page, SettingsChange, SettingsSource, SettingsView},
     traffic_window::TrafficSource,
 };
+use taillight_updates::{ELSEWHERE, State as Updates, Version};
 
 use crate::{
     menu::{self, Tunnel},
     preferences,
+    updates::{self, Switch},
 };
 
 fn device(name: &str, last: u8, user_id: i64, online: bool) -> Device {
@@ -169,6 +171,15 @@ fn settings_view(tunnel: Tunnel) -> SettingsView {
     preferences::view(&Settings::defaults(), true, &tunnel)
 }
 
+/// With an exit node, and updates in this state.
+fn updates_settings(state: Updates) -> SettingsView {
+    let switch = |on| Switch { on, forced: false };
+    SettingsView {
+        updates: updates::view(&state, (switch(true), switch(false)), true),
+        ..exit_settings(&["auto"])
+    }
+}
+
 /// With these exit nodes in the settings.
 fn exit_settings(names: &[&str]) -> SettingsView {
     let settings = Settings {
@@ -274,7 +285,13 @@ fn states() -> Vec<(&'static str, MenuState)> {
             Some("Connecting took longer than 30 seconds. Turn Taillight on to try again."),
         ),
     ]
-    .map(|(name, tunnel, notice)| (name, menu::menu_state(tunnel, notice)))
+    .map(|(name, tunnel, notice)| {
+        let menu = menu::menu_state(tunnel, notice);
+        (
+            name,
+            menu::with_updates(menu, &updates::menu_title(&Updates::Idle)),
+        )
+    })
     .into()
 }
 
@@ -298,7 +315,10 @@ pub fn run(folder: PathBuf, args: &[String]) -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    let open = |status| menu::menu_state(up(status), None);
+    let open = |status| {
+        let menu = menu::menu_state(up(status), None);
+        menu::with_updates(menu, &updates::menu_title(&Updates::Idle))
+    };
     let connected = || open(connected());
     let not_signed_in = Status {
         state: State::NeedsLogin,
@@ -309,6 +329,23 @@ pub fn run(folder: PathBuf, args: &[String]) -> ExitCode {
         .find_map(|(name, state)| (name == "blocked").then_some(state))
         .unwrap_or_default();
     let keys = |down: usize, then: &[Key]| [vec![DOWN; down], then.to_vec()].concat();
+    let now = std::time::SystemTime::now();
+    let newer: Version = match "0.1.1-120".parse() {
+        Ok(version) => version,
+        Err(why) => unreachable!("{why}"),
+    };
+    let update_ready = menu::with_updates(
+        menu::menu_state(up(self::connected()), None),
+        &updates::menu_title(&Updates::Ready(newer)),
+    );
+    let organization = Switch {
+        on: true,
+        forced: true,
+    };
+    let forced_updates = SettingsView {
+        updates: updates::view(&Updates::UpToDate(now), (organization, organization), true),
+        ..exit_settings(&["auto"])
+    };
     let mut shots: Vec<(String, Shot)> = states()
         .into_iter()
         .map(|(name, state)| (name.to_string(), Shot::Menu(state, vec![])))
@@ -383,6 +420,47 @@ pub fn run(folder: PathBuf, args: &[String]) -> ExitCode {
                 "settings-not-connected",
                 Shot::Settings(settings_view(Tunnel::Down), Page::General, None),
             ),
+            (
+                "settings-updates",
+                Shot::Settings(
+                    updates_settings(Updates::UpToDate(now)),
+                    Page::Updates,
+                    None,
+                ),
+            ),
+            (
+                "settings-updates-ready",
+                Shot::Settings(updates_settings(Updates::Ready(newer)), Page::Updates, None),
+            ),
+            (
+                "settings-updates-downloading",
+                Shot::Settings(
+                    updates_settings(Updates::Downloading(newer)),
+                    Page::Updates,
+                    None,
+                ),
+            ),
+            (
+                "settings-updates-failed",
+                Shot::Settings(
+                    updates_settings(Updates::Failed(String::new())),
+                    Page::Updates,
+                    None,
+                ),
+            ),
+            (
+                "settings-updates-forced",
+                Shot::Settings(forced_updates, Page::Updates, None),
+            ),
+            (
+                "settings-updates-none",
+                Shot::Settings(
+                    updates_settings(Updates::Unsupported(ELSEWHERE.into())),
+                    Page::Updates,
+                    None,
+                ),
+            ),
+            ("menu-update-ready", Shot::Menu(update_ready, vec![])),
             (
                 "sign-out",
                 Shot::SignOut(settings_view(up(self::connected()))),

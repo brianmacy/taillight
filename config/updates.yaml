@@ -1,0 +1,9 @@
+# How Taillight updates itself: see docs/adr/0008-updates.md.
+latest: https://api.github.com/repos/brianmacy/taillight/releases/latest
+downloads: https://github.com/brianmacy/taillight/releases/download/  # the release's files must be there
+team: YRJ3RU94RD                   # the Developer ID that signs releases
+identifier: com.brianmacy.taillight
+name: Taillight                    # as in Taillight.app and Taillight-1.2.3-456.dmg
+check_hours: 24
+max_megabytes: 200
+folder: Library/Caches/Taillight/Updates  # in the home folder: downloads until they are installed

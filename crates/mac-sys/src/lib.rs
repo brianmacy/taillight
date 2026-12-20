@@ -1,6 +1,7 @@
 //! Every macOS call. The only crate with unsafe code, behind functions that are safe to call.
 
 pub mod company;
+pub mod dates;
 mod firefly;
 pub mod host;
 pub mod interfaces;
@@ -14,6 +15,7 @@ pub mod notification;
 pub mod off_main;
 pub mod os_log;
 mod palette;
+pub mod program;
 pub mod settings_window;
 pub mod system_extension;
 pub mod traffic_window;

@@ -1,5 +1,5 @@
 //! The Settings window. *General* has what Taillight does by itself and the account, *Exit Nodes* how
-//! internet traffic leaves. A change counts at once; there is no Save button.
+//! internet traffic leaves, *Updates* how Taillight updates itself. A change counts at once; there is no Save button.
 
 use std::{
     cell::{Cell, RefCell},
@@ -15,7 +15,7 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSAlert, NSAlertFirstButtonReturn, NSBorderType, NSButton, NSColor,
+    NSAccessibility, NSAlert, NSAlertFirstButtonReturn, NSBorderType, NSBox, NSButton, NSColor,
     NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSImage,
     NSImageView, NSLayoutConstraint, NSMenuItem, NSModalResponse, NSPopUpButton, NSScrollView,
     NSSegmentSwitchTracking, NSSegmentedControl, NSStackView, NSSwitch, NSTableCellView,
@@ -75,6 +75,38 @@ pub struct SettingsView {
     pub account_detail: String,
     /// The question before signing out; `None` while signing out can't be done.
     pub sign_out: Option<Question>,
+    /// Updates of Taillight.
+    pub updates: UpdatesView,
+}
+
+/// What the window shows about updates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdatesView {
+    /// Where Taillight is with them.
+    pub title: String,
+    /// A sentence below it.
+    pub sentence: String,
+    /// Whether something went wrong.
+    pub failed: bool,
+    /// What can be done, and the button's title. Without it this copy can't be updated, and the switches don't show.
+    pub button: Option<(String, SettingsChange)>,
+    /// Whether something is going on, so that the button has to wait.
+    pub busy: bool,
+    /// Whether Taillight looks for updates by itself.
+    pub check: Toggle,
+    /// Whether it installs them by itself.
+    pub install: Toggle,
+}
+
+/// A switch that may not be the user's to turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Toggle {
+    /// Whether it is on.
+    pub on: bool,
+    /// Whether the user can turn it.
+    pub enabled: bool,
+    /// The sentence below its name.
+    pub sentence: String,
 }
 
 /// What can be chosen as the exit node.
@@ -125,6 +157,14 @@ pub enum SettingsChange {
     },
     /// Sign out.
     SignOut,
+    /// Look for updates now.
+    CheckNow,
+    /// Install the update that is ready.
+    InstallUpdate,
+    /// Look for updates once a day, or not.
+    CheckForUpdates(bool),
+    /// Install them without asking, or not.
+    InstallUpdates(bool),
 }
 
 /// Where the window gets the settings and takes its changes. Called off the main thread.
@@ -143,16 +183,19 @@ pub enum Page {
     General,
     /// How internet traffic leaves.
     ExitNodes,
+    /// How Taillight updates itself.
+    Updates,
 }
 
 impl Page {
-    const ALL: [Page; 2] = [Page::General, Page::ExitNodes];
+    const ALL: [Page; 3] = [Page::General, Page::ExitNodes, Page::Updates];
 
     /// Its name in the toolbar, which also identifies it there.
     fn name(self) -> &'static str {
         match self {
             Page::General => "General",
             Page::ExitNodes => "Exit Nodes",
+            Page::Updates => "Updates",
         }
     }
 
@@ -160,6 +203,7 @@ impl Page {
         match self {
             Page::General => "gearshape",
             Page::ExitNodes => "arrow.up.right.circle",
+            Page::Updates => "arrow.triangle.2.circlepath",
         }
     }
 }
@@ -168,7 +212,7 @@ impl Page {
 struct Controls {
     window: Retained<NSWindow>,
     /// In the order of [`Page::ALL`]; one of them shows.
-    pages: [Retained<NSStackView>; 2],
+    pages: [Retained<NSStackView>; 3],
     login: Retained<NSSwitch>,
     routes: Retained<NSSwitch>,
     exit_node: Retained<NSPopUpButton>,
@@ -185,10 +229,68 @@ struct Controls {
     account: Retained<NSTextField>,
     account_detail: Retained<NSTextField>,
     sign_out: Retained<NSButton>,
+    update: UpdateControls,
     /// Beside + and −.
     about_list: Message,
     /// At the foot of the window.
     about_rest: Message,
+}
+
+/// The controls about updates.
+struct UpdateControls {
+    triangle: Retained<NSImageView>,
+    words: Words,
+    button: Retained<NSButton>,
+    /// The line above the switches.
+    line: Retained<NSBox>,
+    check: Automatic,
+    install: Automatic,
+}
+
+/// A switch about updates, with its words.
+struct Automatic {
+    row: Retained<NSStackView>,
+    words: Words,
+    switch: Retained<NSSwitch>,
+}
+
+impl Automatic {
+    fn new(main: MainThreadMarker, name: &str, switch: Retained<NSSwitch>) -> Self {
+        let words = Words::new(main, name, "", SENTENCE);
+        Automatic {
+            row: row(main, &words, &switch),
+            words,
+            switch,
+        }
+    }
+
+    fn show(&self, toggle: &Toggle, offered: bool) {
+        self.row.setHidden(!offered);
+        self.words.say(&toggle.sentence);
+        self.switch
+            .setAccessibilityHelp(Some(&NSString::from_str(&toggle.sentence)));
+        set_on(&self.switch, toggle.on);
+        self.switch.setEnabled(toggle.enabled);
+    }
+}
+
+impl UpdateControls {
+    fn show(&self, view: &UpdatesView) {
+        self.triangle.setHidden(!view.failed);
+        self.words
+            .name
+            .setStringValue(&NSString::from_str(&view.title));
+        self.words.say(&view.sentence);
+        let offered = view.button.is_some();
+        self.button.setHidden(!offered);
+        if let Some((title, _)) = &view.button {
+            self.button.setTitle(&NSString::from_str(title));
+        }
+        self.button.setEnabled(!view.busy);
+        self.line.setHidden(!offered);
+        self.check.show(&view.check, offered);
+        self.install.show(&view.install, offered);
+    }
 }
 
 /// A setting's name and its sentence.
@@ -208,6 +310,10 @@ impl Words {
     fn view(&self, main: MainThreadMarker) -> Retained<NSStackView> {
         let both: [&NSView; 2] = [&self.name, &self.sentence];
         stack(main, Orientation::Vertical, CLOSE, &both)
+    }
+
+    fn say(&self, sentence: &str) {
+        self.sentence.setStringValue(&NSString::from_str(sentence));
     }
 
     /// Shows whether the setting can be changed.
@@ -281,7 +387,11 @@ impl About {
             | SettingsChange::ExitNodes(_)
             | SettingsChange::MoveToBetter(_)
             | SettingsChange::BlockWithout(_)
-            | SettingsChange::SignOut => About::Rest,
+            | SettingsChange::SignOut
+            | SettingsChange::CheckNow
+            | SettingsChange::InstallUpdate
+            | SettingsChange::CheckForUpdates(_)
+            | SettingsChange::InstallUpdates(_) => About::Rest,
         }
     }
 }
@@ -360,6 +470,24 @@ define_class!(
             } else {
                 self.remove_row();
             }
+        }
+
+        #[unsafe(method(update:))]
+        fn update(&self, _sender: &NSButton) {
+            let button = self.ivars().view.borrow().updates.button.clone();
+            if let Some((_, change)) = button {
+                self.change(change);
+            }
+        }
+
+        #[unsafe(method(turnCheck:))]
+        fn turn_check(&self, sender: &NSSwitch) {
+            self.change(SettingsChange::CheckForUpdates(is_on(sender)));
+        }
+
+        #[unsafe(method(turnInstall:))]
+        fn turn_install(&self, sender: &NSSwitch) {
+            self.change(SettingsChange::InstallUpdates(is_on(sender)));
         }
 
         #[unsafe(method(signOut:))]
@@ -530,7 +658,7 @@ impl Target {
         Some(item)
     }
 
-    /// Shows `page` and hides the other; the window takes its height.
+    /// Shows `page` and hides the others; the window takes its height.
     fn turn_to(&self, page: Page) {
         self.with_controls(|controls| {
             for (shown, view) in Page::ALL.into_iter().zip(&controls.pages) {
@@ -546,6 +674,11 @@ impl Target {
 
     /// Asks the source for the settings and shows them, and what there is to say.
     fn reload(&self, about: About, said: Said) {
+        self.load(move |target| target.say(about, said));
+    }
+
+    /// Asks the source for the settings and shows them, then does what comes after.
+    fn load(&self, then: impl FnOnce(&Target) + Send + 'static) {
         let source = self.ivars().source.clone();
         let asked = self.ivars().asked.get() + 1;
         self.ivars().asked.set(asked);
@@ -557,7 +690,7 @@ impl Target {
                         if target.ivars().asked.get() == asked {
                             target.show(view);
                         }
-                        target.say(about, said);
+                        then(target);
                     }
                     Err(problem) => target.say(About::Rest, Some(Err(problem))),
                 });
@@ -595,6 +728,10 @@ impl Target {
                 .account_detail
                 .setHidden(view.account_detail.is_empty());
             controls.sign_out.setEnabled(view.sign_out.is_some());
+            if before.updates != view.updates {
+                controls.update.show(&view.updates);
+                fit(controls);
+            }
         });
         let list_changed =
             before.bypass != view.bypass || before.exit_node_wanted != view.exit_node_wanted;
@@ -824,6 +961,24 @@ pub(crate) fn open(main: MainThreadMarker, source: Arc<dyn SettingsSource>, chan
     });
 }
 
+/// Opens the window at what it says about updates, and has the source look for one.
+pub(crate) fn open_updates(
+    main: MainThreadMarker,
+    source: Arc<dyn SettingsSource>,
+    changed: Sender<()>,
+) {
+    open(main, source, changed);
+    with_target(|target| {
+        target.turn_to(Page::Updates);
+        target.change(SettingsChange::CheckNow);
+    });
+}
+
+/// Has the window, if there is one, ask for the settings again. From any thread.
+pub fn refresh() {
+    on_main(|_| with_target(|target| target.load(|_| ())));
+}
+
 /// Asks the question before signing out, as the button does: for looking at the design.
 #[cfg(debug_assertions)]
 pub(crate) fn ask_to_sign_out() {
@@ -1019,6 +1174,43 @@ fn build(
         ],
     );
 
+    // SAFETY: the target has the action, and lives as long as the app.
+    let button = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            ns_string!("Check Now"),
+            Some(&target as &AnyObject),
+            Some(sel!(update:)),
+            main,
+        )
+    };
+    let update = UpdateControls {
+        triangle: triangle(main),
+        words: Words::new(main, "Updates", "", BESIDE_POP_UP),
+        button,
+        line: separator(main),
+        check: Automatic::new(
+            main,
+            "Check for Updates Automatically",
+            switch(main, &target, sel!(turnCheck:)),
+        ),
+        install: Automatic::new(
+            main,
+            "Install Updates Automatically",
+            switch(main, &target, sel!(turnInstall:)),
+        ),
+    };
+    let update_row = stack(
+        main,
+        Orientation::Horizontal,
+        8.0,
+        &[
+            &update.triangle,
+            &update.words.view(main),
+            &spacer(main),
+            &update.button,
+        ],
+    );
+
     let about_rest = Message::new(main, WIDTH - 24.0);
 
     let general = page(
@@ -1035,10 +1227,21 @@ fn build(
             &bypass,
         ],
     );
-    let rows: [&NSView; 3] = [&general, &exit_nodes, &about_rest.row];
+    let updates = page(
+        main,
+        &[
+            &update_row,
+            &update.line,
+            &update.check.row,
+            &update.install.row,
+        ],
+    );
+    update.show(&UpdatesView::default());
+    let rows: [&NSView; 4] = [&general, &exit_nodes, &updates, &about_rest.row];
     let all = stack(main, Orientation::Vertical, APART, &rows);
     same_width(&general, &all);
     same_width(&exit_nodes, &all);
+    same_width(&updates, &all);
     same_width(&list, &bypass);
     all.widthAnchor()
         .constraintEqualToConstant(WIDTH)
@@ -1062,7 +1265,7 @@ fn build(
     window.setToolbar(Some(&toolbar));
     target.ivars().controls.replace(Some(Controls {
         window,
-        pages: [general, exit_nodes],
+        pages: [general, exit_nodes, updates],
         login,
         routes,
         exit_node,
@@ -1077,6 +1280,7 @@ fn build(
         account,
         account_detail,
         sign_out,
+        update,
         about_list,
         about_rest,
     }));

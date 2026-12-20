@@ -13,7 +13,7 @@ use taillight_mac_sys::{
 use crate::{
     edit,
     menu::{self, AppMenu, Tunnel, lock, log_failure, sentence},
-    run,
+    run, updates,
 };
 
 impl SettingsSource for AppMenu {
@@ -23,10 +23,25 @@ impl SettingsSource for AppMenu {
             log_failure(words, &why);
             words.to_string()
         })?;
-        Ok(view(&settings, login_item::is_on(), &menu::tunnel()))
+        Ok(SettingsView {
+            updates: updates::shown(&settings),
+            ..view(&settings, login_item::is_on(), &menu::tunnel())
+        })
     }
 
     fn change(&self, change: SettingsChange) -> Result<Option<String>, String> {
+        // These take long, and say how they are doing themselves.
+        match change {
+            SettingsChange::CheckNow => {
+                updates::check_now();
+                return Ok(None);
+            }
+            SettingsChange::InstallUpdate => {
+                updates::install_now();
+                return Ok(None);
+            }
+            _ => {}
+        }
         let _changing = lock(&run::CHANGING);
         // A sentence for people; why it failed goes to the system log.
         let or_say = |words: &'static str| {
@@ -43,6 +58,14 @@ impl SettingsSource for AppMenu {
                 .and_then(|m| run::sign_out(&m))
                 .map(|()| Some("This Mac is signed out.".into()))
                 .map_err(or_say("This Mac could not sign out. Try again.")),
+            SettingsChange::CheckForUpdates(_) | SettingsChange::InstallUpdates(_) => {
+                // The tunnel does not need to know.
+                run::load_settings()
+                    .and_then(|settings| changed(&settings, change))
+                    .and_then(|(settings, _)| run::save_settings(&settings))
+                    .map(|()| None)
+                    .map_err(or_say("The change did not take effect. Try again."))
+            }
             change => {
                 let failed = "The change did not take effect. Try again.";
                 let settings = run::load_settings().map_err(or_say(failed))?;
@@ -102,7 +125,24 @@ pub(crate) fn changed(
         SettingsChange::AddBypass(entry) => edit::bypass_add(&settings, &entry)?,
         SettingsChange::RemoveBypass(entry) => (edit::bypass_remove(&settings, &entry)?, None),
         SettingsChange::ReplaceBypass { old, new } => edit::bypass_replace(&settings, &old, &new)?,
-        SettingsChange::OpenAtLogin(_) | SettingsChange::SignOut => (settings, None),
+        SettingsChange::CheckForUpdates(check_for_updates) => (
+            Settings {
+                check_for_updates,
+                ..settings
+            },
+            None,
+        ),
+        SettingsChange::InstallUpdates(install_updates) => (
+            Settings {
+                install_updates,
+                ..settings
+            },
+            None,
+        ),
+        SettingsChange::OpenAtLogin(_)
+        | SettingsChange::SignOut
+        | SettingsChange::CheckNow
+        | SettingsChange::InstallUpdate => (settings, None),
     })
 }
 
@@ -122,6 +162,7 @@ pub fn view(settings: &Settings, open_at_login: bool, tunnel: &Tunnel) -> Settin
         account,
         account_detail,
         sign_out,
+        ..SettingsView::default()
     }
 }
 

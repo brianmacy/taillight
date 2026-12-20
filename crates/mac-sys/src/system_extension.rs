@@ -6,7 +6,7 @@ use dispatch2::DispatchQueue;
 use objc2::{
     AnyThread, DefinedClass, define_class, msg_send, rc::Retained, runtime::ProtocolObject,
 };
-use objc2_foundation::{NSError, NSObject, NSObjectProtocol, NSString};
+use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSString};
 use objc2_system_extensions::{
     OSSystemExtensionManager, OSSystemExtensionProperties, OSSystemExtensionReplacementAction,
     OSSystemExtensionRequest, OSSystemExtensionRequestDelegate, OSSystemExtensionRequestResult,
@@ -24,6 +24,8 @@ pub enum Activation {
 /// What macOS reported.
 enum Event {
     NeedsApproval,
+    /// The builds of the extension that are enabled.
+    Found(Vec<String>),
     Finished(OSSystemExtensionRequestResult),
     Failed(String),
 }
@@ -61,6 +63,21 @@ define_class!(
             self.tell(Event::Finished(result));
         }
 
+        #[unsafe(method(request:foundProperties:))]
+        fn found(
+            &self,
+            _: &OSSystemExtensionRequest,
+            found: &NSArray<OSSystemExtensionProperties>,
+        ) {
+            let enabled = found.iter().filter(|it| {
+                // SAFETY: only read, as `bundleVersion` below.
+                unsafe { it.isEnabled() && !it.isUninstalling() }
+            });
+            // SAFETY: as above.
+            let builds = enabled.map(|it| unsafe { it.bundleVersion() }.to_string());
+            self.tell(Event::Found(builds.collect()));
+        }
+
         #[unsafe(method(request:didFailWithError:))]
         fn failed(&self, _: &OSSystemExtensionRequest, error: &NSError) {
             self.tell(Event::Failed(format!(
@@ -83,6 +100,41 @@ impl Watcher {
     fn tell(&self, event: Event) {
         // The receiver is gone only once `activate` gave up waiting, which it has reported.
         self.ivars().send(event).ok();
+    }
+}
+
+/// How long macOS may take to say which extensions there are.
+const LOOK: Duration = Duration::from_secs(30);
+
+/// The enabled build (`CFBundleVersion`) of the extension `identifier`; `None` if it is not installed. Never call it on
+/// the main thread.
+pub fn installed_build(identifier: &str) -> Result<Option<String>, String> {
+    let (sender, events) = mpsc::channel();
+    let watcher = Watcher::new(sender);
+    let queue = DispatchQueue::new("com.brianmacy.taillight.extension", None);
+    // SAFETY: a valid identifier and a serial queue of our own for the delegate's calls.
+    let request = unsafe {
+        OSSystemExtensionRequest::propertiesRequestForExtension_queue(
+            &NSString::from_str(identifier),
+            &queue,
+        )
+    };
+    // SAFETY: the watcher outlives the request's use of it: both live until this function returns.
+    unsafe {
+        request.setDelegate(Some(ProtocolObject::from_ref(&*watcher)));
+        OSSystemExtensionManager::sharedManager().submitRequest(&request);
+    }
+    loop {
+        match events.recv_timeout(LOOK) {
+            Ok(Event::Found(builds)) => return Ok(builds.into_iter().next()),
+            Ok(Event::Failed(why)) => {
+                return Err(format!(
+                    "macOS did not say which extension is installed: {why}"
+                ));
+            }
+            Ok(_) => {}
+            Err(_) => return Err("macOS did not say which extension is installed in time".into()),
+        }
     }
 }
 
@@ -122,6 +174,7 @@ pub fn activate(
             Event::Finished(OSSystemExtensionRequestResult::WillCompleteAfterReboot) => {
                 return Ok(Activation::AfterRestart);
             }
+            Event::Found(_) => {}
             Event::Finished(_) => return Ok(Activation::Activated),
             Event::Failed(message) => {
                 return Err(format!("macOS did not install the extension: {message}"));

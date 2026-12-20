@@ -22,6 +22,7 @@ taillight-core = { version = "0.1.0", path = "crates/core" }
 taillight-mac-sys = { version = "0.1.0", path = "crates/mac-sys" }
 taillight-engine = { version = "0.1.0", path = "crates/engine" }
 taillight-client = { version = "0.1.0", path = "crates/client" }
+taillight-updates = { version = "0.1.0", path = "crates/updates" }
 taillight-taildrop = { version = "0.1.0", path = "crates/taildrop" }
 # The fork, at a released tag.
 # Post-quantum only, the fork's default since `.14`: the classical WireGuard handshake is not in the program
@@ -38,6 +39,7 @@ ts_netstack_smoltcp = { git = "https://github.com/brianmacy/tailscale-rs", tag =
 # TLS with the roots the fork trusts, for DNS over HTTPS.
 ts_tls_util = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.21" }
 
+aws-lc-rs = "1"
 base64 = "0.23"
 block2 = "0.6.2"
 bytes = "1"
@@ -57,6 +59,7 @@ objc2-network-extension = "0.3.2"
 objc2-service-management = { version = "0.3.2", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }
 objc2-system-extensions = "0.3.2"
 objc2-user-notifications = "0.3.2"
+rustix = { version = "1", features = ["fs"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde-saphyr = "3.0.0"
 simple-dns = "0.13.1"

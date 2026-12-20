@@ -79,6 +79,10 @@ pub struct Settings {
     pub debug_log: Vec<String>,
     /// Where files sent to this Mac go (Taildrop), with `~` for the home folder; empty takes none.
     pub taildrop_folder: String,
+    /// Whether Taillight looks for a new version of itself once a day (ADR 0008). Only the app reads it.
+    pub check_for_updates: bool,
+    /// Whether it installs one by itself while no exit node is chosen. Only the app reads it.
+    pub install_updates: bool,
 }
 
 /// Why a settings file can't be used.
@@ -150,6 +154,8 @@ impl Settings {
             exit_node_resolvers: Vec::new(),
             debug_log: Vec::new(),
             taildrop_folder: String::new(),
+            check_for_updates: true,
+            install_updates: false,
         })
     }
 
@@ -163,7 +169,7 @@ impl Settings {
         Ok((settings, notices))
     }
 
-    /// Writes all of the settings, in the layout of `config/defaults.yaml`.
+    /// Writes all of the settings that the tunnel needs, in the layout of `config/defaults.yaml`.
     pub fn to_yaml(&self) -> String {
         format!(
             "# Taillight's settings. See docs/adr/0003-bypass-list.md.\n{}",
@@ -197,6 +203,8 @@ mod tests {
                 accept_dns: true,
                 debug_log: vec![],
                 taildrop_folder: "~/Downloads".into(),
+                check_for_updates: true,
+                install_updates: false,
                 bypass: vec![
                     BypassEntry::Local,
                     net("17.0.0.0/8"),

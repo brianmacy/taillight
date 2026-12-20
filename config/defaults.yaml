@@ -5,6 +5,8 @@ auto_switch: when_idle   # when_idle or never: auto moves to a clearly better no
 accept_routes: true      # use other devices' subnet routes
 accept_dns: true         # use the tailnet's DNS settings and MagicDNS
 taildrop_folder: ~/Downloads  # where files sent to this Mac go; "" takes none
+check_for_updates: true  # look for a new version of Taillight once a day (ADR 0008)
+install_updates: false   # install it by itself while no exit node is chosen
 bypass:                  # goes directly while an exit node is on
   - local                # the networks this Mac is on, as "Allow local network access"
   - 17.0.0.0/8           # Apple (APPLE-WWNET, whois 2026-12-16)

@@ -39,6 +39,8 @@ pub struct Layer {
     bypass_remove: Vec<BypassEntry>,
     exit_node_resolvers: Option<Vec<IpAddr>>,
     debug_log: Option<Vec<String>>,
+    check_for_updates: Option<bool>,
+    install_updates: Option<bool>,
 }
 
 /// The document as written, before it is checked.
@@ -59,6 +61,8 @@ struct File {
     exit_node_resolvers: Option<Vec<String>>,
     debug_log: Option<Vec<String>>,
     taildrop_folder: Option<String>,
+    check_for_updates: Option<bool>,
+    install_updates: Option<bool>,
 }
 
 impl From<SettingsErrorKind> for SettingsError {
@@ -126,6 +130,8 @@ impl Layer {
                 let targets = targets.iter().map(|t| t.trim().to_string());
                 targets.filter(|t| !t.is_empty()).collect()
             }),
+            check_for_updates: file.check_for_updates,
+            install_updates: file.install_updates,
         };
         Ok((layer, notices, file.version))
     }
@@ -150,6 +156,8 @@ impl Layer {
             exit_node_resolvers: (self.exit_node_resolvers.clone())
                 .unwrap_or(below.exit_node_resolvers),
             debug_log: self.debug_log.clone().unwrap_or(below.debug_log),
+            check_for_updates: self.check_for_updates.unwrap_or(below.check_for_updates),
+            install_updates: self.install_updates.unwrap_or(below.install_updates),
         }
     }
 
@@ -176,7 +184,9 @@ impl Layer {
             accept_dns,
             taildrop_folder,
             exit_node_resolvers,
-            debug_log
+            debug_log,
+            check_for_updates,
+            install_updates
         );
         let only_in = |a: &Settings, b: &Settings| -> Vec<BypassEntry> {
             let only = a.bypass.iter().filter(|entry| !b.bypass.contains(entry));
@@ -248,6 +258,20 @@ impl Layer {
                 "taildrop_folder",
                 quoted(folder),
                 "where files sent to this Mac go; \"\" takes none",
+            );
+        }
+        if let Some(on) = self.check_for_updates {
+            line(
+                "check_for_updates",
+                on.to_string(),
+                "look for a new version of Taillight once a day",
+            );
+        }
+        if let Some(on) = self.install_updates {
+            line(
+                "install_updates",
+                on.to_string(),
+                "install it by itself while no exit node is chosen",
             );
         }
         let bypass = |entries: &[BypassEntry]| -> Vec<String> {
@@ -325,7 +349,8 @@ impl Layer {
     }
 }
 
-/// A layer that sets everything.
+/// A layer that sets everything that the tunnel needs. It does not know what is only the app's, and an older one, as while
+/// an update is put in place, would refuse it.
 impl From<&Settings> for Layer {
     fn from(settings: &Settings) -> Self {
         let settings = settings.clone();
@@ -341,6 +366,8 @@ impl From<&Settings> for Layer {
             bypass_remove: Vec::new(),
             exit_node_resolvers: Some(settings.exit_node_resolvers),
             debug_log: Some(settings.debug_log).filter(|targets| !targets.is_empty()),
+            check_for_updates: None,
+            install_updates: None,
         }
     }
 }
@@ -477,6 +504,23 @@ fn exit_node_list(list: Vec<String>) -> Result<Vec<String>, SettingsErrorKind> {
 mod tests {
     use super::*;
     use crate::settings::AUTO;
+
+    #[test]
+    fn updates_are_settings_that_the_tunnel_does_not_see() {
+        let defaults = Settings::defaults();
+        let changed = Settings {
+            check_for_updates: false,
+            install_updates: true,
+            ..defaults.clone()
+        };
+        assert!(!changed.to_yaml().contains("_updates"));
+        let own = Layer::default().changed(&defaults, &defaults, &changed);
+        let read = Layer::own_from_yaml(&format!("version: 2\n{}", own.to_yaml())).unwrap();
+        assert_eq!(read.over(defaults.clone()), changed);
+        // A company sets them as any other default.
+        let (company, _) = Layer::from_yaml("{\"install_updates\": true}").unwrap();
+        assert!(merged(Some(&company), &Layer::default()).0.install_updates);
+    }
 
     fn layer(text: &str) -> Layer {
         Layer::from_yaml(text).unwrap().0

@@ -115,6 +115,8 @@ pub enum MenuAction {
     Traffic,
     /// Open the Settings window.
     Settings,
+    /// Open it at what it says about updates, and look for one.
+    Updates,
     /// Put this text on the clipboard, such as a device's address.
     Copy(String),
     /// Choose files in an Open panel to send to this device: the menu bar asks, then hands on
@@ -259,6 +261,13 @@ impl Target {
             MenuAction::Traffic => return traffic_window::open(self.mtm(), handler),
             MenuAction::Settings => {
                 return settings_window::open(self.mtm(), handler, self.ivars().changed.clone());
+            }
+            MenuAction::Updates => {
+                return settings_window::open_updates(
+                    self.mtm(),
+                    handler,
+                    self.ivars().changed.clone(),
+                );
             }
             MenuAction::Copy(text) => return copy(&self.ivars().pasteboard, &text),
             MenuAction::ChooseFiles(target) => {

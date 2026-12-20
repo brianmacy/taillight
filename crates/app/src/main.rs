@@ -8,6 +8,7 @@ mod menu;
 mod preferences;
 mod receive;
 mod run;
+mod updates;
 
 use std::process::ExitCode;
 
@@ -26,6 +27,7 @@ fn main() -> ExitCode {
         }
         receive::start();
         run::follow_company();
+        updates::follow();
         taillight_mac_sys::menu_bar::run(menu);
     }
     #[cfg(debug_assertions)]
