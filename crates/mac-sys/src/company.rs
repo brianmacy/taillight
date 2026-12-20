@@ -3,7 +3,7 @@
 
 use objc2::{AnyThread, rc::Retained, runtime::AnyObject};
 use objc2_foundation::{
-    NSDictionary, NSJSONSerialization, NSJSONWritingOptions, NSString, NSUserDefaults,
+    NSBundle, NSDictionary, NSJSONSerialization, NSJSONWritingOptions, NSString, NSUserDefaults,
 };
 
 /// The app's preferences, also for the command line.
@@ -13,11 +13,15 @@ const KEY: &str = "Defaults";
 
 /// The company's defaults as YAML or JSON; `None` if there are none.
 pub fn defaults() -> Result<Option<String>, String> {
-    let preferences = NSUserDefaults::initWithSuiteName(
-        NSUserDefaults::alloc(),
-        Some(&NSString::from_str(DOMAIN)),
-    )
-    .unwrap_or_else(NSUserDefaults::standardUserDefaults);
+    let domain = NSString::from_str(DOMAIN);
+    // macOS complains about an app that asks for its own preferences by name.
+    let own = NSBundle::mainBundle().bundleIdentifier().as_ref() == Some(&domain);
+    let preferences = if own {
+        NSUserDefaults::standardUserDefaults()
+    } else {
+        NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&domain))
+            .ok_or("macOS has no preferences for Taillight")?
+    };
     preferences
         .objectForKey(&NSString::from_str(KEY))
         .map(text)
