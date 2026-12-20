@@ -30,7 +30,7 @@ pub(crate) fn state() -> State {
 }
 
 fn set(state: State) {
-    if let State::Failed(why) = &state {
+    if let State::CheckFailed(why) | State::Failed(why) = &state {
         log_failure("updating", why);
     }
     *lock(&STATE) = state;
@@ -136,7 +136,24 @@ fn begin(what: State) -> bool {
 
 fn look(updater: &Updater) {
     if begin(State::Checking) {
-        set(updater.look(set));
+        set(or_waiting(updater, updater.look(set)));
+    }
+}
+
+/// `state`, or the version that still waits to be installed when looking for a newer one failed.
+fn or_waiting(updater: &Updater, state: State) -> State {
+    match &state {
+        State::CheckFailed(why) | State::Failed(why) => match updater.waiting() {
+            Some(version) => {
+                log_failure(
+                    "looking for a newer version than the one that is ready",
+                    why,
+                );
+                State::Ready(version)
+            }
+            None => state,
+        },
+        _ => state,
     }
 }
 
@@ -163,7 +180,7 @@ pub(crate) fn check_now() {
     }
     match updater() {
         Ok(updater) => look(&updater),
-        Err(why) => set(State::Failed(why)),
+        Err(why) => set(State::CheckFailed(why)),
     }
 }
 
@@ -204,7 +221,7 @@ pub(crate) fn view(
         )
     };
     let (title, sentence) = match state {
-        State::Idle => ("Updates".into(), yours),
+        State::Idle => ("Not checked yet".into(), yours),
         State::Checking => ("Checking for updates…".into(), yours),
         State::UpToDate(time) => ("Taillight is up to date".into(), at(*time)),
         State::NoReleases(time) => ("No published releases yet".into(), at(*time)),
@@ -223,27 +240,31 @@ pub(crate) fn view(
             ),
         ),
         State::Installing(version) => (format!("Updating to {}…", version.short()), yours),
+        State::CheckFailed(_) => (
+            "Taillight could not check for updates".into(),
+            "Check that this Mac is online, then choose Check Now.".into(),
+        ),
         State::Failed(_) => (
             "Taillight could not be updated".into(),
-            "Check that this Mac is online, then choose Check Now.".into(),
+            format!("{yours} Choose Check Now to try again."),
         ),
         State::Unsupported(why) => ("This copy does not update itself".into(), why.clone()),
     };
     let button = match state {
         State::Unsupported(_) => None,
         State::Ready(_) | State::Installing(_) => {
-            Some(("Update and Relaunch…", SettingsChange::InstallUpdate))
+            Some(("Update and Relaunch", SettingsChange::InstallUpdate))
         }
         _ => Some(("Check Now", SettingsChange::CheckNow)),
     };
     UpdatesView {
         title,
         sentence,
-        failed: matches!(state, State::Failed(_)),
+        failed: matches!(state, State::CheckFailed(_) | State::Failed(_)),
         button: button.map(|(title, change)| (title.into(), change)),
         busy: state.is_busy(),
         check: check.shown("Taillight asks GitHub once a day. GitHub sees this Mac’s address."),
-        install: install.shown("Only while no exit node is chosen, and if no password is needed."),
+        install: install.shown("This Mac disconnects for a few seconds. Only while no exit node is chosen, and if no password is needed."),
     }
 }
 
@@ -260,11 +281,14 @@ fn look_command(updater: &Updater) -> Result<(Option<Version>, String), String> 
     let state = match updater.start() {
         // Not downloaded again if it is still the latest.
         State::Unsupported(why) => return Err(why),
-        _ => updater.look(|state| {
-            if let State::Downloading(version) = state {
-                println!("Downloading {version}…");
-            }
-        }),
+        _ => or_waiting(
+            updater,
+            updater.look(|state| {
+                if let State::Downloading(version) = state {
+                    println!("Downloading {version}…");
+                }
+            }),
+        ),
     };
     Ok(match state {
         State::Ready(version) => (
@@ -272,7 +296,7 @@ fn look_command(updater: &Updater) -> Result<(Option<Version>, String), String> 
             format!("{version} is ready: `taillight update install`"),
         ),
         State::NoReleases(_) => (None, "No published releases yet".into()),
-        State::Failed(why) => return Err(why),
+        State::CheckFailed(why) | State::Failed(why) => return Err(why),
         _ => (None, format!("Taillight {running} is up to date")),
     })
 }
@@ -333,6 +357,9 @@ mod tests {
     fn why_it_failed_is_for_the_log() {
         let shown = view(&State::Failed("codesign: -67062".into()), (ON, ON), false);
         assert!(shown.failed && !shown.sentence.contains("67062"));
+        assert!(!shown.sentence.contains("online"));
+        let shown = view(&State::CheckFailed("curl: 6".into()), (ON, ON), false);
+        assert!(shown.failed && shown.sentence.contains("online"));
     }
 
     #[test]

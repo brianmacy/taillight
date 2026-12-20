@@ -441,6 +441,14 @@ pub fn run(folder: PathBuf, args: &[String]) -> ExitCode {
                 ),
             ),
             (
+                "settings-updates-offline",
+                Shot::Settings(
+                    updates_settings(Updates::CheckFailed(String::new())),
+                    Page::Updates,
+                    None,
+                ),
+            ),
+            (
                 "settings-updates-failed",
                 Shot::Settings(
                     updates_settings(Updates::Failed(String::new())),

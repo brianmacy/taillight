@@ -6,8 +6,6 @@ use std::{
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    thread,
-    time::Duration,
 };
 
 use crate::{
@@ -118,7 +116,7 @@ impl Trust {
             text(&mount)?,
             text(image)?,
         ];
-        attach(&arguments)?;
+        output("/usr/bin/hdiutil", &arguments)?;
         let app = folder.join(&self.name);
         let copied = text(&mount.join(&self.name))
             .and_then(|from| output("/usr/bin/ditto", &["--noqtn", from, text(&app)?]));
@@ -168,19 +166,6 @@ pub(crate) fn version_of(app: &Path) -> Result<Version, String> {
         output("/usr/bin/plutil", &arguments)
     };
     Version::new(value(SHORT)?.trim(), value(BUILD)?.trim())
-}
-
-/// Attaches a disk image. While macOS attaches another one it may refuse for a moment.
-fn attach(arguments: &[&str]) -> Result<(), String> {
-    const BUSY: &str = "Resource temporarily unavailable";
-    let mut tries = 10;
-    loop {
-        tries -= 1;
-        match output("/usr/bin/hdiutil", arguments) {
-            Err(why) if tries > 0 && why.contains(BUSY) => thread::sleep(Duration::from_secs(1)),
-            result => return result.map(|_| ()),
-        }
-    }
 }
 
 fn detach(mount: &Path) -> Result<(), String> {
@@ -249,17 +234,20 @@ pub(crate) mod tests {
     /// A disk image with `app` in it, signed on the spot.
     pub fn image(app: &Path, file: &Path) {
         let file = text(file).unwrap();
+        let source = text(app.parent().unwrap()).unwrap();
+        // `hdiutil create` would attach the image to fill it, and sometimes leave it so; then it can't be attached again.
         let arguments = [
+            "image",
             "create",
-            "-volname",
-            "Taillight",
-            "-srcfolder",
-            text(app.parent().unwrap()).unwrap(),
-            "-format",
+            "from",
+            "--format",
             "UDZO",
+            "--volumeName",
+            "Taillight",
+            source,
             file,
         ];
-        output("/usr/bin/hdiutil", &arguments).unwrap();
+        output("/usr/sbin/diskutil", &arguments).unwrap();
         let arguments = ["--force", "--sign", "-", "--identifier", "test.image", file];
         output("/usr/bin/codesign", &arguments).unwrap();
     }

@@ -10,6 +10,7 @@ mod trust;
 mod version;
 
 use std::{
+    cell::Cell,
     fs::{self, File, TryLockError},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
@@ -49,7 +50,9 @@ pub enum State {
     Ready(Version),
     /// Putting this version in place.
     Installing(Version),
-    /// It failed, and why, for the log.
+    /// The latest release could not be asked for, and why, for the log.
+    CheckFailed(String),
+    /// Getting, checking or installing a new version failed, and why, for the log.
     Failed(String),
     /// This copy does not update itself, and why, for the user.
     Unsupported(String),
@@ -137,6 +140,11 @@ impl Updater {
         self.last().unwrap_or_default()
     }
 
+    /// The version that is downloaded and checked, and waits to be installed.
+    pub fn waiting(&self) -> Option<Version> {
+        self.find_staged()
+    }
+
     /// Whether it is time to check again.
     pub fn is_due(&self) -> bool {
         // A check in the future was made with a wrong clock.
@@ -152,7 +160,15 @@ impl Updater {
     /// Asks GitHub for the latest release, and downloads and checks it if it is newer than the running one. Tells
     /// `progress` when it begins to download. Returns where it ends.
     pub fn look(&self, progress: impl Fn(State)) -> State {
-        self.look_or_fail(progress).unwrap_or_else(State::Failed)
+        let downloading = Cell::new(false);
+        let found = self.look_or_fail(|state| {
+            downloading.set(true);
+            progress(state);
+        });
+        found.unwrap_or_else(|why| match downloading.get() {
+            true => State::Failed(why),
+            false => State::CheckFailed(why),
+        })
     }
 
     /// Puts the checked `version` in the place of the app. Returns whether it did: not if the user does not give the
@@ -168,7 +184,7 @@ impl Updater {
         }
         let installed = install::install(&self.trust, &self.staged(version), &self.app, version)?;
         if installed {
-            self.clean()?;
+            self.clean(None)?;
         }
         Ok(installed)
     }
@@ -207,12 +223,13 @@ impl Updater {
         }
     }
 
-    /// Removes the downloads.
-    fn clean(&self) -> Result<(), String> {
+    /// Removes the downloads, except `keep`.
+    fn clean(&self, keep: Option<Version>) -> Result<(), String> {
+        let keep = keep.map(|version| self.stage(version));
         for entry in fs::read_dir(&self.folder).map_err(at(&self.folder))? {
             let entry = entry.map_err(at(&self.folder))?;
             let path = entry.path();
-            if entry.file_type().map_err(at(&path))?.is_dir() {
+            if keep.as_ref() != Some(&path) && entry.file_type().map_err(at(&path))?.is_dir() {
                 fs::remove_dir_all(&path).map_err(at(&path))?;
             }
         }
@@ -261,30 +278,35 @@ impl Updater {
         let entries = fs::read_dir(&self.folder).ok()?;
         let versions =
             entries.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<Version>().ok());
-        let version = versions.filter(|version| *version > self.running).max()?;
-        self.trust.check_app(&self.staged(version), version).ok()?;
-        Some(version)
+        // Not just the newest, whose download may have failed.
+        versions
+            .filter(|version| *version > self.running)
+            .filter(|version| (self.trust.check_app(&self.staged(*version), *version)).is_ok())
+            .max()
     }
 
     fn look_or_fail(&self, progress: impl Fn(State)) -> Result<State, String> {
         let _only_one = self.lock()?;
         self.remember(Found::Open)?;
         let Some(release) = release::latest(&self.config, self.running)? else {
-            self.clean()?;
+            self.clean(None)?;
             return self.remember(Found::NoReleases);
         };
         let version = release.version;
         if version <= self.running {
-            self.clean()?;
+            self.clean(None)?;
             return self.remember(Found::Nothing);
         }
         if (self.trust.check_app(&self.staged(version), version)).is_ok() {
             self.remember(Found::Newer)?;
             return Ok(State::Ready(version));
         }
-        self.clean()?;
         progress(State::Downloading(version));
         let stage = self.stage(version);
+        // What a download that failed left. An older version that is ready stays until this one is.
+        if stage.exists() {
+            fs::remove_dir_all(&stage).map_err(at(&stage))?;
+        }
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&stage)
@@ -293,6 +315,7 @@ impl Updater {
         release::download(&self.config, self.running, &release, &image)?;
         self.trust.unpack(&image, &stage, version)?;
         fs::remove_file(&image).map_err(at(&image))?;
+        self.clean(Some(version))?;
         self.remember(Found::Newer)?;
         Ok(State::Ready(version))
     }
@@ -415,10 +438,33 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_leaves_the_version_that_is_ready() {
+        let trial = Trial::new("0.1.0-113");
+        let updater = &trial.updater;
+        trial.publish("0.1.1-120", "test.taillight");
+        let ready = "0.1.1-120".parse().unwrap();
+        assert_eq!(trial.look().0, State::Ready(ready));
+        // GitHub does not answer.
+        fs::write(trial.folder.path().join("latest.json"), "no").unwrap();
+        assert!(matches!(trial.look().0, State::CheckFailed(_)));
+        assert_eq!(updater.waiting(), Some(ready));
+        // A newer one is refused.
+        trial.publish("0.1.2-130", "test.other");
+        assert!(matches!(trial.look().0, State::Failed(_)));
+        assert_eq!(updater.waiting(), Some(ready));
+        // A good one takes its place.
+        fs::remove_dir_all(trial.folder.path().join("v0.1.2")).unwrap();
+        trial.publish("0.1.2-130", "test.taillight");
+        let newer = "0.1.2-130".parse().unwrap();
+        assert_eq!(trial.look().0, State::Ready(newer));
+        assert!(!updater.stage(ready).exists());
+    }
+
+    #[test]
     fn only_one_checks_at_a_time() {
         let trial = Trial::new("0.1.0-113");
         let held = trial.updater.lock().unwrap();
-        assert!(matches!(trial.look().0, State::Failed(why) if why.contains("already")));
+        assert!(matches!(trial.look().0, State::CheckFailed(why) if why.contains("already")));
         drop(held);
         trial.publish("0.1.0-113", "test.taillight");
         assert!(matches!(trial.look().0, State::UpToDate(_)));

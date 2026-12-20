@@ -731,6 +731,10 @@ impl Target {
             if before.updates != view.updates {
                 controls.update.show(&view.updates);
                 fit(controls);
+                // Checking and downloading end long after the click.
+                if before.updates.busy && !view.updates.busy && controls.window.isVisible() {
+                    announce(&controls.window, &view.updates.title);
+                }
             }
         });
         let list_changed =
