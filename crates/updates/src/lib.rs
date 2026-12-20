@@ -206,7 +206,7 @@ impl Updater {
 
     /// Makes the folder for downloads, which only this user can open, and keeps every other Taillight from using it, be
     /// it the app or the command line, for as long as the answer lives.
-    fn lock(&self) -> Result<File, String> {
+    fn lock(&self) -> Result<Lock, String> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -215,7 +215,7 @@ impl Updater {
         let path = self.folder.join("lock");
         let file = File::create(&path).map_err(at(&path))?;
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(Lock(file)),
             Err(TryLockError::WouldBlock) => {
                 Err("Taillight is already checking for updates or installing one".into())
             }
@@ -325,6 +325,19 @@ fn time(seconds: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(seconds)
 }
 
+/// Holds the folder for downloads.
+struct Lock(File);
+
+impl Drop for Lock {
+    /// Closing the file is not enough: a program that another thread starts at this moment has it open too until it
+    /// runs, and would keep the lock.
+    fn drop(&mut self) {
+        if let Err(e) = self.0.unlock() {
+            eprintln!("taillight: the folder for updates stays locked: {e}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{cell::RefCell, os::unix::fs::PermissionsExt};
@@ -412,6 +425,18 @@ mod tests {
         assert!(!updater.stage(version).exists());
         // Not a second time.
         assert!(updater.install(version).is_err());
+    }
+
+    #[test]
+    fn the_folder_is_free_again_although_a_started_program_has_the_lock_open() {
+        let trial = Trial::new("0.1.0-113");
+        let lock = trial.updater.lock().unwrap();
+        // As a program has it between its start and its running.
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(trial.updater.lock().is_err());
+        drop(lock);
+        assert!(trial.updater.lock().is_ok());
+        drop(inherited);
     }
 
     #[test]
