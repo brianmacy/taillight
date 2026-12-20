@@ -374,6 +374,16 @@ impl Engine {
                     Err(message) => Response::Error { message },
                 }
             }
+            Request::Ping { address } => self
+                .runtime
+                .block_on(ping(&self.shared, address))
+                .unwrap_or_else(|message| Response::Error { message }),
+            Request::Network => match self.runtime.block_on(self.shared.device.network_report()) {
+                Ok(report) => Response::Network(network_report(report)),
+                Err(e) => Response::Error {
+                    message: e.to_string(),
+                },
+            },
             Request::Apply { settings_yaml } => match Settings::from_yaml(&settings_yaml) {
                 Ok((settings, _)) => {
                     debug_log::set(&settings.debug_log);
@@ -1070,6 +1080,56 @@ async fn ping_candidates(shared: Arc<Shared>) {
     shared.refresh.notify_one();
 }
 
+/// Pings a peer once for the app, and says how it is reached after that.
+async fn ping(shared: &Shared, address: Ipv4Addr) -> Result<Response, String> {
+    let (ours, key) = {
+        let status = lock(&shared.status);
+        let me = status.this_device.as_ref().ok_or("not connected yet")?;
+        let peer = status.peers.iter().find(|d| d.ipv4 == address);
+        let peer = peer.ok_or_else(|| format!("{address} is no other device of the tailnet"))?;
+        (me.ipv4, peer.key.clone())
+    };
+    let send = |packet| shared.send_or_drop(vec![packet]);
+    let round_trip = shared.pinger.ping(&send, ours, address, PING_WAIT).await;
+    let paths = shared
+        .device
+        .peer_paths()
+        .await
+        .map_err(|e| e.to_string())?;
+    let path = paths.iter().find(|(k, _)| k.to_string() == key);
+    let (cur_addr, relay) = path_text(path.map(|(_, path)| path));
+    Ok(Response::Ping {
+        round_trip_us: round_trip.map(micros),
+        cur_addr,
+        relay,
+    })
+}
+
+fn micros(time: Duration) -> u64 {
+    u64::try_from(time.as_micros()).unwrap_or(u64::MAX)
+}
+
+fn network_report(report: tailscale::NetworkReport) -> ipc::NetworkReport {
+    let relays = report.regions.into_iter().map(|region| ipc::RelayLatency {
+        code: region.code,
+        name: region.name,
+        latency_us: micros(region.latency),
+        is_home: region.is_home,
+    });
+    ipc::NetworkReport {
+        udp: report.udp,
+        addresses: report.addresses.iter().map(ToString::to_string).collect(),
+        mapping_varies_by_dest_ip: report.mapping_varies_by_dest_ip,
+        port_mapping: report.port_mapping.map(|address| address.to_string()),
+        port_mapping_protocols: report
+            .port_mapping_protocols
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        relays: relays.collect(),
+    }
+}
+
 /// The node capability with which the tailnet lets a device send and take files (Go's
 /// `tailcfg.CapabilityFileSharing`).
 const FILE_SHARING: &str = "https://tailscale.com/cap/file-sharing";
@@ -1293,13 +1353,16 @@ fn this_mac(mut me: Peer) -> Peer {
 fn add_paths(peers: &mut [Peer], paths: &[(String, PeerPath)]) {
     for peer in peers {
         let path = paths.iter().find(|(key, _)| *key == peer.device.key);
-        let (cur_addr, relay) = match path.map(|(_, path)| path) {
-            Some(PeerPath::Direct(address)) => (address.to_string(), String::new()),
-            Some(PeerPath::Relay(region)) => (String::new(), region.clone()),
-            None => (String::new(), String::new()),
-        };
-        peer.device.cur_addr = cur_addr;
-        peer.device.relay = relay;
+        (peer.device.cur_addr, peer.device.relay) = path_text(path.map(|(_, path)| path));
+    }
+}
+
+/// A path as [`ipc::Device::cur_addr`] and [`ipc::Device::relay`].
+fn path_text(path: Option<&PeerPath>) -> (String, String) {
+    match path {
+        Some(PeerPath::Direct(address)) => (address.to_string(), String::new()),
+        Some(PeerPath::Relay(region)) => (String::new(), region.clone()),
+        None => (String::new(), String::new()),
     }
 }
 

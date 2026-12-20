@@ -84,13 +84,8 @@ pub fn targets(status: &Status) -> Vec<&Device> {
 
 /// The device `name` names among the targets: its short name, its full name, or an address.
 pub fn find_target<'a>(status: &'a Status, name: &str) -> Option<&'a Device> {
-    let name = name.trim_end_matches('.');
-    targets(status).into_iter().find(|device| {
-        device.name.eq_ignore_ascii_case(name)
-            || device.dns_name.eq_ignore_ascii_case(name)
-            || device.ipv4.to_string() == name
-            || device.ipv6.to_string() == name
-    })
+    let mut targets = targets(status).into_iter();
+    targets.find(|device| device.is_called(name))
 }
 
 #[cfg(test)]

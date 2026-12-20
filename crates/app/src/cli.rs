@@ -1,9 +1,12 @@
 //! The command line: what was asked, and how status reads. No I/O.
 
-use std::fmt::Write as _;
+use std::{
+    fmt::Write as _,
+    net::{IpAddr, SocketAddr},
+};
 
 use taillight_core::{
-    ipc::{Device, ExitCandidate, State, Status},
+    ipc::{Device, ExitCandidate, NetworkReport, State, Status, User},
     traffic::{Line, Sample, stats},
 };
 
@@ -16,6 +19,10 @@ usage: taillight <command>
   down               disconnect, and stay so
   status [--json]    this Mac, the other devices and the exit node
   traffic [--json]   this Mac's traffic of the last minute in Mbit/s, and through the exit node: now, average and peak
+  ip [DEVICE]        the tailnet addresses of this Mac, or of a device
+  whois WHO [--json] the device with this address (also ip:port) or name, and its user
+  ping DEVICE        ping a device through the tunnel until the way to it is direct, at most 10 times
+  netcheck [--json]  the network this Mac is in: UDP, outside addresses, port mappings, and the relays' latency
   login              sign in: opens the sign-in page in the browser (also after this Mac's key expired)
   logout             sign out: control expires this Mac's key, and Taillight disconnects
   exit-node NAME...  send everything through the first healthy one of NAME... (names, MagicDNS names,
@@ -54,6 +61,22 @@ pub enum Command {
     /// The last minute's traffic.
     Traffic {
         /// The samples as JSON instead of text.
+        json: bool,
+    },
+    /// The addresses of this Mac, or of the device named.
+    Ip(Option<String>),
+    /// Who is at an address.
+    Whois {
+        /// An address, with or without a port, or a name.
+        who: String,
+        /// JSON instead of text.
+        json: bool,
+    },
+    /// Ping a device: a name or an address.
+    Ping(String),
+    /// What is known about the network.
+    Netcheck {
+        /// JSON instead of text.
         json: bool,
     },
     /// Sign in.
@@ -123,6 +146,19 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         ["status", "--json"] => Ok(Command::Status { json: true }),
         ["traffic"] => Ok(Command::Traffic { json: false }),
         ["traffic", "--json"] => Ok(Command::Traffic { json: true }),
+        ["ip"] => Ok(Command::Ip(None)),
+        ["ip", device] => Ok(Command::Ip(Some(device.to_string()))),
+        ["whois", who] | ["whois", who, "--json"] | ["whois", "--json", who]
+            if *who != "--json" =>
+        {
+            Ok(Command::Whois {
+                who: who.to_string(),
+                json: args.len() == 3,
+            })
+        }
+        ["ping", device] => Ok(Command::Ping(device.to_string())),
+        ["netcheck"] => Ok(Command::Netcheck { json: false }),
+        ["netcheck", "--json"] => Ok(Command::Netcheck { json: true }),
         ["login"] => Ok(Command::Login),
         ["logout"] => Ok(Command::Logout),
         ["exit-node", "off"] => Ok(Command::ExitNode(Vec::new())),
@@ -264,6 +300,105 @@ pub fn format_status(status: &Status) -> String {
     out
 }
 
+/// The device that `who` means: a name or an address, also with a port as a log or a server shows it.
+pub fn find<'a>(status: &'a Status, who: &str) -> Option<&'a Device> {
+    let address = who.parse::<SocketAddr>().map(|at| at.ip());
+    let address = address.or_else(|_| who.trim_matches(['[', ']']).parse::<IpAddr>());
+    match address {
+        Ok(address) => status.find_device(&address.to_string()),
+        Err(_) => status.find_device(who),
+    }
+}
+
+/// A device and its user, as text. One with tags acts as them, so it has no user.
+pub fn format_whois(device: &Device, user: Option<&User>) -> String {
+    let mut out = format!(
+        "{}\n  addresses  {}, {}\n",
+        device.dns_name, device.ipv4, device.ipv6
+    );
+    if !device.os.is_empty() {
+        let _ = writeln!(out, "  system     {}", device.os);
+    }
+    if device.tagged {
+        out.push_str("  user       none: the device has tags\n");
+    } else if let Some(user) = user {
+        let _ = write!(out, "  user       {}", user.login_name);
+        if !user.display_name.is_empty() {
+            let _ = write!(out, " ({})", user.display_name);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// One ping's answer as a line.
+pub fn format_ping(
+    device: &Device,
+    round_trip_us: Option<u64>,
+    cur_addr: &str,
+    relay: &str,
+) -> String {
+    let Some(round_trip) = round_trip_us else {
+        return format!("no answer from {} ({})", device.name, device.ipv4);
+    };
+    let way = match (cur_addr, relay) {
+        ("", "") => String::new(),
+        ("", relay) => format!(" through relay \"{relay}\""),
+        (address, _) => format!(" directly at {address}"),
+    };
+    format!(
+        "answer from {} ({}){way} in {}",
+        device.name,
+        device.ipv4,
+        milliseconds(round_trip)
+    )
+}
+
+fn milliseconds(us: u64) -> String {
+    format!("{:.1} ms", us as f64 / 1000.0)
+}
+
+/// What is known about the network, as text.
+pub fn format_network(report: &NetworkReport) -> String {
+    let yes_no = |yes| if yes { "yes" } else { "no" };
+    let or_none = |list: &[String]| {
+        if list.is_empty() {
+            "none".to_string()
+        } else {
+            list.join(", ")
+        }
+    };
+    let direct = match report.mapping_varies_by_dest_ip {
+        Some(true) => "hard to find: the router uses another port for each destination",
+        Some(false) => "easy to find: the router keeps one port for all destinations",
+        None => "not known yet",
+    };
+    let mut out = format!(
+        "UDP                {}\noutside addresses  {}\ndirect paths       {direct}\nport mapping       {}\n\
+         router speaks      {}\n",
+        yes_no(report.udp),
+        or_none(&report.addresses),
+        report.port_mapping.as_deref().unwrap_or("none"),
+        or_none(&report.port_mapping_protocols),
+    );
+    if report.relays.is_empty() {
+        out.push_str("No relay has answered yet\n");
+        return out;
+    }
+    out.push_str("relays, nearest first (* = this Mac's own)\n");
+    for relay in &report.relays {
+        let _ = writeln!(
+            out,
+            "{} {:<4}  {:>9}  {}",
+            if relay.is_home { "*" } else { " " },
+            relay.code,
+            milliseconds(relay.latency_us),
+            relay.name
+        );
+    }
+    out
+}
+
 /// The last minute's traffic as a table of Mbit/s: now, average and peak for each line.
 pub fn format_traffic(samples: &[Sample]) -> String {
     if samples.is_empty() {
@@ -348,6 +483,8 @@ pub fn score_text(c: &ExitCandidate) -> String {
 mod tests {
     use std::net::Ipv4Addr;
 
+    use taillight_core::ipc::RelayLatency;
+
     use super::*;
 
     fn args(line: &str) -> Vec<String> {
@@ -364,6 +501,32 @@ mod tests {
             ("status --json", Command::Status { json: true }),
             ("traffic", Command::Traffic { json: false }),
             ("traffic --json", Command::Traffic { json: true }),
+            ("ip", Command::Ip(None)),
+            ("ip mini", Command::Ip(Some("mini".into()))),
+            (
+                "whois 100.64.0.2:5900",
+                Command::Whois {
+                    who: "100.64.0.2:5900".into(),
+                    json: false,
+                },
+            ),
+            (
+                "whois --json mini",
+                Command::Whois {
+                    who: "mini".into(),
+                    json: true,
+                },
+            ),
+            (
+                "whois mini --json",
+                Command::Whois {
+                    who: "mini".into(),
+                    json: true,
+                },
+            ),
+            ("ping mini", Command::Ping("mini".into())),
+            ("netcheck", Command::Netcheck { json: false }),
+            ("netcheck --json", Command::Netcheck { json: true }),
             ("login", Command::Login),
             ("logout", Command::Logout),
             ("exit-node mini", Command::ExitNode(vec!["mini".into()])),
@@ -418,6 +581,10 @@ mod tests {
             "status --yaml",
             "exit-node",
             "up now",
+            "whois",
+            "whois --json",
+            "ping",
+            "ip a b",
             "file cp phone",
             "file",
         ] {
@@ -480,6 +647,93 @@ mod tests {
              100.64.0.4       nas      online, relay \"nyc\"\n\
              100.64.0.5       old      online, no post-quantum handshake, can't connect\n"
         );
+    }
+
+    #[test]
+    fn whois_text() {
+        let mut mini = device("mini", 2, true, false, &[]);
+        mini.user_id = 7;
+        mini.os = "macOS".into();
+        let status = Status {
+            peers: vec![mini],
+            users: vec![User {
+                id: 7,
+                login_name: "someone@example.com".into(),
+                display_name: "Someone".into(),
+            }],
+            ..Status::default()
+        };
+        for who in [
+            "mini",
+            "100.64.0.2",
+            "100.64.0.2:5900",
+            "[fd7a:115c:a1e0::2]:22",
+            "fd7a:115c:a1e0::2",
+        ] {
+            let device = find(&status, who).unwrap_or_else(|| panic!("{who}"));
+            assert_eq!(
+                format_whois(device, status.owner(device)),
+                "mini.example.ts.net\n  addresses  100.64.0.2, fd7a:115c:a1e0::2\n  system     macOS\n  \
+                 user       someone@example.com (Someone)\n"
+            );
+        }
+        assert!(find(&status, "100.64.0.3").is_none());
+        let tagged = Device {
+            tagged: true,
+            ..status.peers[0].clone()
+        };
+        assert!(format_whois(&tagged, status.owner(&tagged)).contains("none: the device has tags"));
+    }
+
+    #[test]
+    fn ping_lines() {
+        let mini = device("mini", 2, true, false, &[]);
+        assert_eq!(
+            format_ping(&mini, Some(34_210), "", "nyc"),
+            "answer from mini (100.64.0.2) through relay \"nyc\" in 34.2 ms"
+        );
+        assert_eq!(
+            format_ping(&mini, Some(800), "192.0.2.1:41641", ""),
+            "answer from mini (100.64.0.2) directly at 192.0.2.1:41641 in 0.8 ms"
+        );
+        assert_eq!(
+            format_ping(&mini, None, "", "nyc"),
+            "no answer from mini (100.64.0.2)"
+        );
+    }
+
+    #[test]
+    fn network_text() {
+        let relay = |code: &str, name: &str, latency_us, is_home| RelayLatency {
+            code: code.into(),
+            name: name.into(),
+            latency_us,
+            is_home,
+        };
+        let report = NetworkReport {
+            udp: true,
+            addresses: vec!["192.0.2.1:41641".into()],
+            mapping_varies_by_dest_ip: Some(false),
+            port_mapping: Some("192.0.2.1:41641".into()),
+            port_mapping_protocols: vec!["NAT-PMP".into(), "UPnP".into()],
+            relays: vec![
+                relay("nyc", "New York City", 12_300, true),
+                relay("tor", "Toronto", 25_000, false),
+            ],
+        };
+        assert_eq!(
+            format_network(&report),
+            "UDP                yes\n\
+             outside addresses  192.0.2.1:41641\n\
+             direct paths       easy to find: the router keeps one port for all destinations\n\
+             port mapping       192.0.2.1:41641\n\
+             router speaks      NAT-PMP, UPnP\n\
+             relays, nearest first (* = this Mac's own)\n\
+             * nyc     12.3 ms  New York City\n  tor     25.0 ms  Toronto\n"
+        );
+        let nothing = format_network(&NetworkReport::default());
+        assert!(nothing.starts_with("UDP                no\noutside addresses  none\n"));
+        assert!(nothing.ends_with("No relay has answered yet\n"));
     }
 
     #[test]

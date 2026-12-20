@@ -49,6 +49,14 @@ run its extension. A Developer ID build is notarized and stapled when `signing.y
 `build/<build number>/Taillight-<version>-<build>.dmg`, the app and a link to Applications, itself signed, notarized and
 stapled: drag Taillight to Applications, open it, and choose *Install* in its menu.
 
+### Releasing
+
+Releases are built and signed on the owner's Mac, so that no signing key is kept on GitHub.
+
+1. Raise `version` in `Cargo.toml`, run `cargo update --workspace`, commit, and wait for GitHub's *Check*.
+2. `package/build.sh --release` with a `notary_profile`. Try the disk image with `package/test-update.sh`.
+3. Make a GitHub release with the tag `v<version>` and that one disk image, its name unchanged.
+
 ## Using it
 
 With no arguments `Taillight` is the menu bar app; it turns *Open at Login* on at its first start, so macOS opens it when you log in; after that only you change it, in Settings or with `taillight login-item on|off`. The menu bar icon is a firefly: it glows while connected, is crossed out while not, and is a red sign beside *Blocked* while Taillight blocks the internet.
@@ -64,6 +72,10 @@ up                 connect, and stay connected (at boot, after a drop) until dow
 down               disconnect, and stay so
 status [--json]    this Mac, the other devices and the exit node
 traffic [--json]   the last minute's traffic of this Mac in Mbit/s, and how much of it through the exit node: now, average and peak; the menu's Show Traffic draws it
+ip [DEVICE]        the tailnet addresses of this Mac, or of a device
+whois WHO [--json] the device with this address (also ip:port) or name, and its user
+ping DEVICE        ping a device through the tunnel until the way to it is direct, at most 10 times
+netcheck [--json]  the network this Mac is in: UDP, outside addresses, port mappings, and the relays' latency
 login              sign in: opens the sign-in page in the browser (also after this Mac's key expired)
 logout             sign out: control expires this Mac's key, and Taillight disconnects
 exit-node NAME...  send everything through the first healthy one of NAME... (names, MagicDNS

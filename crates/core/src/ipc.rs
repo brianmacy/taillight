@@ -68,6 +68,13 @@ pub enum Request {
         /// Its name, as in [`Status::inbox`].
         name: String,
     },
+    /// Ping a device of the tailnet once, through the tunnel. The answer is [`Response::Ping`].
+    Ping {
+        /// Its tailnet address.
+        address: Ipv4Addr,
+    },
+    /// What the tunnel knows about the network that this Mac is in. The answer is [`Response::Network`].
+    Network,
 }
 
 impl Request {
@@ -87,6 +94,8 @@ impl Request {
             Request::Taildrop { .. } => "taildrop",
             Request::TakeFile { .. } => "take-file",
             Request::FileTaken { .. } => "file-taken",
+            Request::Ping { .. } => "ping",
+            Request::Network => "network",
         }
     }
 }
@@ -118,6 +127,17 @@ pub enum Response {
         /// Whether these are the file's last bytes.
         end: bool,
     },
+    /// The answer to [`Request::Ping`].
+    Ping {
+        /// The round trip in microseconds; `None` if no answer came in time.
+        round_trip_us: Option<u64>,
+        /// How the device is reached after it, as [`Device::cur_addr`].
+        cur_addr: String,
+        /// As [`Device::relay`].
+        relay: String,
+    },
+    /// The answer to [`Request::Network`].
+    Network(NetworkReport),
     /// The request failed; the text says why, for people.
     Error {
         /// Why.
@@ -190,6 +210,50 @@ pub struct Status {
     /// Files that arrived and wait in the tunnel for the menu bar app, oldest first.
     #[serde(default)]
     pub inbox: Vec<InboxFile>,
+}
+
+impl Status {
+    /// The device called `name`, this Mac included: its name, its MagicDNS name or one of its addresses.
+    pub fn find_device(&self, name: &str) -> Option<&Device> {
+        let mut devices = self.this_device.iter().chain(&self.peers);
+        devices.find(|device| device.is_called(name))
+    }
+
+    /// Who owns `device`, if known.
+    pub fn owner(&self, device: &Device) -> Option<&User> {
+        self.users.iter().find(|user| user.id == device.user_id)
+    }
+}
+
+/// What the tunnel last found out about the network that this Mac is in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkReport {
+    /// Whether UDP gets out: a STUN server answered.
+    pub udp: bool,
+    /// This Mac's outside addresses (`ip:port`), as the servers see them.
+    pub addresses: Vec<String>,
+    /// Whether the router uses another outside port for each destination, which makes direct paths hard to
+    /// find; `None` if not known.
+    pub mapping_varies_by_dest_ip: Option<bool>,
+    /// The router's outside address and port that it maps to this Mac, if it does.
+    pub port_mapping: Option<String>,
+    /// The protocols for port mappings that the router speaks, such as `NAT-PMP`.
+    pub port_mapping_protocols: Vec<String>,
+    /// The relays (DERP regions) that answered, nearest first.
+    pub relays: Vec<RelayLatency>,
+}
+
+/// A relay (DERP region) and how far away it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayLatency {
+    /// Its short name, such as `nyc`.
+    pub code: String,
+    /// Its name, such as `New York City`.
+    pub name: String,
+    /// The round trip in microseconds.
+    pub latency_us: u64,
+    /// Whether other devices reach this Mac through it.
+    pub is_home: bool,
 }
 
 /// A file that arrived through Taildrop and waits in the tunnel.
@@ -282,6 +346,17 @@ pub struct Device {
     /// tailnet does: it may not send files.
     #[serde(default)]
     pub unsigned_peer_api_only: bool,
+}
+
+impl Device {
+    /// Whether `name` is its name, its MagicDNS name or one of its addresses.
+    pub fn is_called(&self, name: &str) -> bool {
+        let name = name.trim_end_matches('.');
+        self.name.eq_ignore_ascii_case(name)
+            || self.dns_name.eq_ignore_ascii_case(name)
+            || name.parse() == Ok(self.ipv4)
+            || name.parse() == Ok(self.ipv6)
+    }
 }
 
 impl Default for Device {
@@ -451,6 +526,10 @@ mod tests {
             Request::Traffic {
                 since: 1_800_000_000,
             },
+            Request::Ping {
+                address: Ipv4Addr::new(100, 64, 0, 2),
+            },
+            Request::Network,
         ] {
             assert_eq!(decode::<Request>(&encode(&request)).unwrap(), request);
         }
@@ -490,6 +569,19 @@ mod tests {
                 data: "aGk=".into(),
                 end: true,
             },
+            Response::Ping {
+                round_trip_us: Some(1234),
+                cur_addr: String::new(),
+                relay: "nyc".into(),
+            },
+            Response::Network(NetworkReport {
+                udp: true,
+                addresses: vec!["192.0.2.1:41641".into()],
+                mapping_varies_by_dest_ip: Some(false),
+                port_mapping: None,
+                port_mapping_protocols: vec!["UPnP".into()],
+                relays: vec![RelayLatency::default()],
+            }),
             Response::Traffic {
                 samples: vec![crate::traffic::Sample {
                     at: 1_800_000_000,
@@ -538,6 +630,34 @@ mod tests {
         ] {
             assert_eq!(decode::<Response>(&encode(&response)).unwrap(), response);
         }
+    }
+
+    #[test]
+    fn devices_are_found_by_name_and_address() {
+        let mini = Device {
+            ipv4: Ipv4Addr::new(100, 64, 0, 2),
+            ipv6: "fd7a:115c:a1e0::2".parse().unwrap(),
+            user_id: 7,
+            ..device("mini")
+        };
+        let status = Status {
+            peers: vec![mini],
+            ..full_status()
+        };
+        for name in [
+            "mini",
+            "MINI",
+            "mini.example.ts.net.",
+            "100.64.0.2",
+            "fd7a:115c:a1e0:0::2",
+        ] {
+            assert_eq!(status.find_device(name).unwrap().name, "mini", "{name}");
+        }
+        assert_eq!(status.find_device("100.64.0.1").unwrap().name, "macbook");
+        assert_eq!(status.find_device("min"), None);
+        let owner = |name| status.owner(status.find_device(name).unwrap());
+        assert_eq!(owner("mini").unwrap().login_name, "me@example.com");
+        assert_eq!(owner("macbook"), None);
     }
 
     #[test]

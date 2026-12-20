@@ -10,7 +10,7 @@ use std::{
 
 use taillight_core::{
     Settings,
-    ipc::{self, Request, Response, State, Status},
+    ipc::{self, Device, Request, Response, State, Status},
     layer::{self, Layer},
     login_offer, taildrop,
     traffic::Sample,
@@ -38,6 +38,9 @@ pub(crate) const CONNECT_WAIT: Duration = Duration::from_secs(30);
 const LOGIN_WAIT: Duration = Duration::from_secs(10 * 60);
 /// How often to look again while waiting.
 const POLL: Duration = Duration::from_millis(500);
+/// How often `ping` asks, as `tailscale ping`, and the time between two.
+const PINGS: usize = 10;
+const PING_PAUSE: Duration = Duration::from_secs(1);
 /// How often the app looks for new company defaults.
 const FOLLOW: Duration = Duration::from_secs(60);
 
@@ -66,6 +69,37 @@ fn execute(command: Command) -> Result<(), String> {
         }
         Command::Status { json } => status(json),
         Command::Traffic { json } => traffic(json),
+        Command::Ip(device) => {
+            let status = ask_status(&connected()?)?;
+            let device = match &device {
+                Some(name) => Some(find(&status, name)?),
+                None => status.this_device.as_ref(),
+            };
+            let device = device.ok_or("this Mac has no addresses yet")?;
+            println!("{}\n{}", device.ipv4, device.ipv6);
+            Ok(())
+        }
+        Command::Whois { who, json } => {
+            let status = ask_status(&connected()?)?;
+            let device = find(&status, &who)?;
+            let user = status.owner(device).filter(|_| !device.tagged);
+            if json {
+                print_json(&serde_json::json!({ "device": device, "user": user }))
+            } else {
+                print!("{}", cli::format_whois(device, user));
+                Ok(())
+            }
+        }
+        Command::Ping(device) => ping(&device),
+        Command::Netcheck { json } => match ask_twice(&connected()?, &Request::Network)? {
+            Response::Network(report) if json => print_json(&report),
+            Response::Network(report) => {
+                print!("{}", cli::format_network(&report));
+                Ok(())
+            }
+            Response::Error { message } => Err(message),
+            other => Err(format!("unexpected answer: {other:?}")),
+        },
         Command::Login => login(),
         Command::Logout => {
             sign_out(&installed()?)?;
@@ -84,11 +118,7 @@ fn execute(command: Command) -> Result<(), String> {
             Ok(())
         }
         Command::ExitNodeList => {
-            let manager = installed()?;
-            if manager.status() != VpnStatus::Connected {
-                return Err("connect first: `taillight up`".into());
-            }
-            print!("{}", cli::format_exit_nodes(&ask_status(&manager)?));
+            print!("{}", cli::format_exit_nodes(&ask_status(&connected()?)?));
             Ok(())
         }
         Command::Bypass(command) => bypass(command),
@@ -344,6 +374,68 @@ pub(crate) fn installed() -> Result<Manager, String> {
         .ok_or_else(|| "Taillight is not installed: run `taillight install`".to_string())
 }
 
+/// The tunnel, which has to be up.
+fn connected() -> Result<Manager, String> {
+    let manager = installed()?;
+    if manager.status() != VpnStatus::Connected {
+        return Err("connect first: `taillight up`".into());
+    }
+    Ok(manager)
+}
+
+fn print_json(value: &impl serde::Serialize) -> Result<(), String> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn find<'a>(status: &'a Status, who: &str) -> Result<&'a Device, String> {
+    cli::find(status, who).ok_or_else(|| format!("no device of the tailnet is {who}"))
+}
+
+/// Pings a device until the way to it is direct, as `tailscale ping`: the first pings have the two devices look
+/// for a direct way.
+fn ping(who: &str) -> Result<(), String> {
+    let manager = connected()?;
+    let status = ask_status(&manager)?;
+    let device = find(&status, who)?;
+    let request = Request::Ping {
+        address: device.ipv4,
+    };
+    let mut answered = false;
+    for turn in 0..PINGS {
+        if turn > 0 {
+            thread::sleep(PING_PAUSE);
+        }
+        match ask(&manager, &request)? {
+            Response::Ping {
+                round_trip_us,
+                cur_addr,
+                relay,
+            } => {
+                println!(
+                    "{}",
+                    cli::format_ping(device, round_trip_us, &cur_addr, &relay)
+                );
+                answered |= round_trip_us.is_some();
+                if round_trip_us.is_some() && !cur_addr.is_empty() {
+                    return Ok(());
+                }
+            }
+            Response::Error { message } => return Err(message),
+            other => return Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+    if answered {
+        println!("No direct way found: it stays with the relay");
+        Ok(())
+    } else {
+        Err(format!("{} does not answer", device.name))
+    }
+}
+
 pub(crate) fn ask(manager: &Manager, request: &Request) -> Result<Response, String> {
     ipc::ask(request, |message| manager.send(message))
 }
@@ -379,23 +471,16 @@ pub(crate) fn ask_traffic(manager: &Manager, since: u64) -> Result<Vec<Sample>, 
 
 /// Prints the last minute's traffic.
 fn traffic(json: bool) -> Result<(), String> {
-    let manager = installed()?;
-    if manager.status() != VpnStatus::Connected {
-        return Err("Disconnected".into());
-    }
+    let manager = connected()?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_secs();
     let samples = ask_traffic(&manager, now.saturating_sub(60))?;
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&samples).map_err(|e| e.to_string())?
-        );
-    } else {
-        print!("{}", cli::format_traffic(&samples));
+        return print_json(&samples);
     }
+    print!("{}", cli::format_traffic(&samples));
     Ok(())
 }
 
@@ -470,10 +555,7 @@ fn status(json: bool) -> Result<(), String> {
         }
     };
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
-        );
+        print_json(&status)?;
     } else if !connected {
         println!("Disconnected");
     } else {

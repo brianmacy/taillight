@@ -210,6 +210,27 @@ fn full_path_with_taildrop() {
     assert_eq!(running.peerapi_port, None);
     packets_flow_both_ways(&engine, &peer_runtime, &peer, &from_tailnet, b"before");
 
+    // The peer's own TCP/IP stack answers a ping. The way to it is known by now.
+    let answer = engine.answer(Request::Ping {
+        address: peer.address(),
+    });
+    let Response::Ping {
+        round_trip_us: Some(_),
+        cur_addr,
+        relay,
+    } = &answer
+    else {
+        panic!("{answer:?}");
+    };
+    assert!(!cur_addr.is_empty() || !relay.is_empty(), "{answer:?}");
+    let to_itself = engine.answer(Request::Ping { address: MAC });
+    assert!(
+        matches!(&to_itself, Response::Error { message } if message.contains("no other device")),
+        "{to_itself:?}"
+    );
+    let answer = engine.answer(Request::Network);
+    assert!(matches!(answer, Response::Network(_)), "{answer:?}");
+
     // Taildrop on: the PeerAPI is advertised, and the status is still made, with the state Running.
     assert_eq!(engine.answer(Request::Taildrop { on: true }), Response::Ok);
     let with_taildrop = wait_for_status(&engine, "the PeerAPI in the status", |s| {

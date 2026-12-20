@@ -210,7 +210,7 @@ pub fn whois(status: &Status, address: IpAddr) -> Option<(&Device, Option<&User>
 
 /// Who owns `device`, if the status says.
 pub fn owner<'a>(status: &'a Status, device: &Device) -> Option<&'a User> {
-    status.users.iter().find(|user| user.id == device.user_id)
+    status.owner(device)
 }
 
 /// A Taillight in this process that answers as the extension does, over XPC: for the tests of apps that use
@@ -345,11 +345,7 @@ mod tests {
         // No extension of this team exists.
         let client = Client::new("0000000000", PATIENCE);
         assert_eq!(client.status(), Err(Error::Unavailable));
-        assert!(
-            start.elapsed() < Duration::from_secs(1),
-            "{:?}",
-            start.elapsed()
-        );
+        assert!(start.elapsed() < PATIENCE / 2, "{:?}", start.elapsed());
     }
 
     #[test]

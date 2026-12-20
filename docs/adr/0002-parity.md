@@ -26,8 +26,8 @@ MacBook has switched, before the mini does. **No** rows are left out; each says 
 | Split DNS (routes per domain), extra records | must | same | same | 5 |
 | Exit node `auto` and fail-over: an ordered list, health checked through the node, fail-over in place and back, `block` or `direct` when none is healthy | must | Go has `auto:any` only, from the netmap and DERP regions, with no check that the node forwards | ADR 0007, engine | 4 |
 | DNS through the exit node | must | none | for now plain DNS through the exit node to `exit_node_resolvers` (phase 5, task 5.4); later fork `exit-node-dns`: the exit node's peer API, as Go | 5 |
-| **CLI:** `status`, `status --json`, `whois --json`, `up`, `down`, `login`, `logout`, `ip`, `set --exit-node --accept-routes --accept-dns`, `exit-node list`, `version` | must | none | app in CLI mode. `status --json` and `whois --json` in Go's shape, because Porthole's viewer reads them | 3, 4, 6 |
-| `ping`, `netcheck` | should | path info is coming with `path-changes` (gap-design) | fork `status-api` | 6 |
+| **CLI:** `status`, `status --json`, `whois --json`, `up`, `down`, `login`, `logout`, `ip`, `set --exit-node --accept-routes --accept-dns`, `exit-node list`, `version` | must | none | app in CLI mode, in Taillight's own JSON; Porthole asks through `taillight-client` | 3, 4, 6 |
+| `ping`, `netcheck` | should | none | built: `ping` with the engine's own echo requests, `netcheck` from the fork's `Device::network_report` (`.22`) | 6 |
 | **Start at login** (the menu) | must | n/a | `SMAppService.mainApp`, as Porthole | 6 |
 | **Connect at boot,** stay connected | must | n/a | VPN on-demand rule "connect always"; the tunnel keeps its settings in the VPN configuration | 6 |
 | **Sleep and wake** | must | link monitor and network-loss recovery since `.1` | provider's `sleep`/`wake` tell the engine; tested in the soak | 6 |
