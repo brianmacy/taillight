@@ -245,6 +245,8 @@ pub fn now() -> u64 {
 pub const BLOCKED: &str =
     "No internet: no exit node is healthy, and Taillight blocks rather than go direct";
 
+const NOT_YET: &str = "No internet until Taillight has connected";
+
 /// The status as text: the state, then one line per device, this Mac first.
 pub fn format_status(status: &Status) -> String {
     let mut out = state_line(status);
@@ -253,7 +255,11 @@ pub fn format_status(status: &Status) -> String {
     }
     out.push('\n');
     if status.blocking {
-        out.push_str(BLOCKED);
+        out.push_str(if status.state == State::Running {
+            BLOCKED
+        } else {
+            NOT_YET
+        });
         out.push_str(": `taillight exit-node off` to go direct\n");
     }
     if let Some(line) = key_expiry_line(status, now()) {

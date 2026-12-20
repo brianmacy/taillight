@@ -64,6 +64,7 @@ enum Target {
         requirement: String,
         /// Taillight's command line, asked when the Mach service is missing.
         cli: PathBuf,
+        cli_requirement: String,
     },
     Endpoint(Endpoint),
 }
@@ -80,8 +81,9 @@ impl Client {
         Client {
             target: Target::Service {
                 name: ipc::service_name(team_id),
-                requirement: xpc::same_team(team_id),
+                requirement: xpc::one_of(team_id, &[ipc::SERVICE]),
                 cli: PathBuf::from(DEFAULT_CLI),
+                cli_requirement: xpc::one_of(team_id, &[ipc::APP]),
             },
             timeout,
         }
@@ -114,11 +116,13 @@ impl Client {
         if let (
             Err(Error::Unavailable),
             Target::Service {
-                requirement, cli, ..
+                cli,
+                cli_requirement,
+                ..
             },
         ) = (&answer, &self.target)
         {
-            return ask_cli(cli, requirement, self.timeout);
+            return ask_cli(cli, cli_requirement, self.timeout);
         }
         match answer? {
             Response::Status(status) => Ok(*status),
@@ -431,7 +435,12 @@ mod tests {
     #[ignore = "needs Taillight installed in Applications and connected"]
     fn the_installed_command_line_answers() {
         let team = std::env::var("TAILLIGHT_TEAM_ID").expect("TAILLIGHT_TEAM_ID");
-        let status = ask_cli(Path::new(DEFAULT_CLI), &xpc::same_team(&team), PATIENCE).unwrap();
+        let status = ask_cli(
+            Path::new(DEFAULT_CLI),
+            &xpc::one_of(&team, &[ipc::APP]),
+            PATIENCE,
+        )
+        .unwrap();
         println!("{:?}: {} peers", status.state, status.peers.len());
         assert!(is_connected(&status));
     }

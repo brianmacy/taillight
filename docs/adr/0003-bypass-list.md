@@ -40,6 +40,10 @@ The tunnel tells macOS which routes enter it (`includedRoutes`) and which do not
 - **`local`** means the networks of this Mac's interfaces other than the tunnel, read from the system, plus the link-local ranges
   `169.254.0.0/16` and `fe80::/10`. It is set again whenever the networks change. Without `local`, the printer and the router are
   reached through the exit node, which usually fails, as in the official app with "Allow local network access" off.
+  Only the private parts of those networks count: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`, and
+  `198.18.0.0/15`, which containers use. A network tells this Mac itself how large it is, so one that claims
+  addresses of the internet would otherwise pull their traffic and DNS out of the exit node. In a network with
+  public addresses, put its range on the list to reach its devices directly.
 - **IPv6 never leaks.** With an exit node on, `::/0` always enters the tunnel, also when the exit node offers no IPv6. Such packets
   are then dropped in the tunnel, not sent directly. Only IPv6 entries on the bypass list go directly.
 - **DNS is not affected.** Names are resolved as the [DNS settings](0002-parity.md) say, also for bypassed addresses. A name of

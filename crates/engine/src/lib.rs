@@ -12,7 +12,7 @@ mod stack;
 mod traffic;
 
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -24,10 +24,11 @@ use std::{
 use base64::Engine as _;
 use ipnet::IpNet;
 use taillight_core::{
-    Settings,
+    Settings, addresses,
     dns::{PORT, Resolver, TailnetDns},
     ipc::{self, Request, Response, State, Status},
     magic_dns::Records,
+    settings::WhenNoExitNode,
     tunnel_settings::TunnelSettings,
     udp,
 };
@@ -125,6 +126,8 @@ enum Phase {
 struct Applied {
     prefs: Option<(Option<String>, bool)>,
     tunnel: Option<TunnelSettings>,
+    /// This device's tailnet addresses, as saved beside the keys.
+    addresses: Option<(Ipv4Addr, Ipv6Addr)>,
     /// The tailnet's DNS config as control last sent it, and what was made of it.
     dns: Option<(DnsConfig, TailnetDns)>,
 }
@@ -289,7 +292,10 @@ impl Engine {
             phase: watch::Sender::new(Phase::Starting),
             sender: Mutex::new(None),
             status: Mutex::new(plan::status(State::Starting, None, &[], None)),
-            applied: Mutex::new(Applied::default()),
+            applied: Mutex::new(Applied {
+                addresses: saved_addresses(state_dir),
+                ..Applied::default()
+            }),
             refresh: Notify::new(),
             dns: dns::Dns::default(),
             traffic: traffic::Traffic::default(),
@@ -303,6 +309,8 @@ impl Engine {
             rest: Mutex::new(Rest::default()),
             history: Mutex::default(),
         });
+        // Before macOS counts the tunnel as up, so that nothing leaves meanwhile.
+        hold_back(&shared, &Phase::Starting)?;
         runtime.spawn(bring_up(shared.clone()));
         Ok(Engine { runtime, shared })
     }
@@ -545,6 +553,7 @@ impl Engine {
             .await
             .map_err(|e| e.to_string())?;
         renew_node_key(&self.shared.state_dir, false).await?;
+        forget_addresses(&self.shared);
         self.shared
             .phase
             .send_replace(Phase::NeedsLogin(String::new()));
@@ -605,18 +614,118 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Sets the tunnel's settings for a `phase` before [`Phase::Running`]: with an exit node wanted and `when_no_exit_node`
+/// at `block`, internet traffic goes nowhere until there is one, also while control has not answered. Only to sign in,
+/// which takes a browser, it goes directly. Before the first sign-in there are no addresses, and nothing is set.
+///
+/// It waits for macOS, so it must not be called on the engine's threads without telling the runtime.
+fn hold_back(shared: &Shared, phase: &Phase) -> Result<(), String> {
+    let Some(addresses) = lock(&shared.applied).addresses else {
+        return Ok(());
+    };
+    let settings = lock(&shared.settings).clone();
+    let blocking = matches!(phase, Phase::Starting | Phase::Failed(_))
+        && settings.wants_exit_node()
+        && settings.when_no_exit_node == WhenNoExitNode::Block;
+    lock(&shared.status).blocking = blocking;
+    if !blocking && lock(&shared.applied).tunnel.is_none() {
+        return Ok(());
+    }
+    // As in `refresh`: without them, traffic stays in.
+    let local_networks = shared.os.local_networks().unwrap_or_else(|message| {
+        tracing::warn!(%message, "the Mac's own networks are unknown");
+        Vec::new()
+    });
+    let choice = failover::Choice {
+        node: None,
+        default_routes: blocking,
+        label: None,
+    };
+    let dns = TailnetDns::default();
+    let tunnel = plan::plan(&settings, &choice, addresses, &[], &local_networks, &dns).tunnel;
+    if lock(&shared.applied).tunnel.as_ref() != Some(&tunnel) {
+        tracing::info!(blocking, "the tunnel's settings until it has connected");
+        shared.os.set_settings(&tunnel)?;
+        lock(&shared.applied).tunnel = Some(tunnel);
+    }
+    Ok(())
+}
+
+/// Keeps [`hold_back`]'s settings in step with the phase, the settings and the Mac's networks. Never returns. Dropping it
+/// never leaves a change of the settings under way.
+async fn keep_holding_back(shared: &Shared) {
+    let mut phases = shared.phase.subscribe();
+    loop {
+        let phase = phases.borrow_and_update().clone();
+        if let Err(message) = tokio::task::block_in_place(|| hold_back(shared, &phase)) {
+            tracing::warn!(%message, "the tunnel's settings were not changed");
+        }
+        tokio::select! {
+            // It fails only without a sender, and `shared` has one.
+            _ = phases.changed() => {}
+            () = shared.refresh.notified() => {}
+            () = tokio::time::sleep(REFRESH) => {}
+        }
+    }
+}
+
+/// The addresses from the last time this device was signed in.
+fn saved_addresses(state_dir: &Path) -> Option<(Ipv4Addr, Ipv6Addr)> {
+    let path = state_dir.join(addresses::FILE);
+    let read = match std::fs::read_to_string(&path) {
+        Ok(text) => addresses::from_yaml(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    };
+    read.inspect_err(|message| tracing::warn!(%message, "the last addresses are unknown"))
+        .ok()
+}
+
+/// Saves this device's addresses if they are new.
+fn save_addresses(shared: &Shared, now: (Ipv4Addr, Ipv6Addr)) {
+    if lock(&shared.applied).addresses == Some(now) {
+        return;
+    }
+    let path = shared.state_dir.join(addresses::FILE);
+    let saved = addresses::to_yaml(now).and_then(|text| {
+        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+    });
+    match saved {
+        Ok(()) => lock(&shared.applied).addresses = Some(now),
+        Err(message) => {
+            tracing::warn!(%message, "at the next start, internet traffic will not be held back");
+        }
+    }
+}
+
+/// Removes the saved addresses: the device is signed out.
+fn forget_addresses(shared: &Shared) {
+    lock(&shared.applied).addresses = None;
+    let path = shared.state_dir.join(addresses::FILE);
+    if let Err(e) = std::fs::remove_file(&path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(error = %e, "can't remove {}", path.display());
+    }
+}
+
 async fn bring_up(shared: Arc<Shared>) {
     if let Err(message) = connect(&shared).await {
         tracing::error!(%message, "the engine stopped");
         if *shared.phase.borrow() != Phase::KeyExpired {
             shared.phase.send_replace(Phase::Failed(message));
         }
+        // The exit node can still be turned off.
+        keep_holding_back(&shared).await;
     }
 }
 
 async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
     let text = |e: tailscale::Error| e.to_string();
-    sign_in(shared).await?;
+    tokio::select! {
+        signed_in = sign_in(shared) => signed_in?,
+        () = keep_holding_back(shared) => {}
+    }
     // Signed in with the new key: control has moved the node to it.
     forget_old_node_key(&shared.state_dir);
     refuse_tailnet_lock(shared).await?;
@@ -673,6 +782,11 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
     });
     tokio::spawn(log_traffic(shared.clone()));
     refresh(shared).await?;
+    let ipv4 = shared.device.ipv4_addr().await.map_err(text)?;
+    save_addresses(
+        shared,
+        (ipv4, shared.device.ipv6_addr().await.map_err(text)?),
+    );
     shared.phase.send_replace(Phase::Running);
     tokio::spawn(keep_current(shared.clone()));
     tokio::spawn(watch_exit_node(shared.clone()));
@@ -1638,3 +1752,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod hold_back_test;

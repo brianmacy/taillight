@@ -26,8 +26,11 @@ affected: they use `sendProviderMessage`.
 `taillight-client` asks the Mach service first and, when it is missing, runs Taillight's command line (`status --json`,
 in `/Applications/Taillight.app` unless given another path).
 
-- It runs it only after `codesign --verify --strict -R=<requirement>` finds it signed by the same team, the requirement
-  the Mach route used.
+- It runs it only after `codesign --verify --strict -R=<requirement>` finds it signed by the same team and with
+  Taillight's identifier.
+- On the Mach route, the extension answers only Taillight and Porthole (`ipc::READERS`), and the client talks only to
+  the extension: the team alone is not enough, because it also signs programs that have nothing to do with this. A new
+  app that asks has to be added there.
 - The answer is the same `Status`.
 - It has the same timeout, and the output is read as it comes.
 

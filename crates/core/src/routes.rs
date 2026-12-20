@@ -69,6 +69,42 @@ pub const LINK_LOCAL: [IpNet; 2] = [
     ),
 ];
 
+/// Where the networks of a home or an office are: the private ranges, the one for tests that containers use
+/// (OrbStack), and link-local.
+const LOCAL: [IpNet; 7] = [
+    v4(10, 0, 0, 0, 8),
+    v4(172, 16, 0, 0, 12),
+    v4(192, 168, 0, 0, 16),
+    v4(198, 18, 0, 0, 15),
+    LINK_LOCAL[0],
+    LINK_LOCAL[1],
+    IpNet::V6(
+        match Ipv6Net::new(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7) {
+            Ok(net) => net,
+            Err(_) => panic!("valid prefix"),
+        },
+    ),
+];
+
+const fn v4(a: u8, b: u8, c: u8, d: u8, prefix: u8) -> IpNet {
+    IpNet::V4(match Ipv4Net::new(Ipv4Addr::new(a, b, c, d), prefix) {
+        Ok(net) => net,
+        Err(_) => panic!("valid prefix"),
+    })
+}
+
+/// The parts of an interface's network that `local` lets go directly. The network says itself how large it is, so one
+/// that claims addresses of the internet would otherwise draw their traffic out of the exit node.
+fn local_parts(net: IpNet) -> impl Iterator<Item = IpNet> {
+    LOCAL.into_iter().filter_map(move |range| {
+        if range.contains(&net) {
+            Some(net)
+        } else {
+            net.contains(&range).then_some(range)
+        }
+    })
+}
+
 /// `net` without the addresses of `holes`, as the fewest networks, sorted.
 pub fn subtract(net: IpNet, holes: &[IpNet]) -> Vec<IpNet> {
     let mut out = Vec::new();
@@ -147,7 +183,8 @@ pub fn tunnel_routes(inputs: &RouteInputs) -> Routes {
         for entry in inputs.bypass {
             let nets = match entry {
                 crate::BypassEntry::Local => {
-                    let mut nets = inputs.local_networks.to_vec();
+                    let networks = inputs.local_networks.iter();
+                    let mut nets: Vec<IpNet> = networks.flat_map(|net| local_parts(*net)).collect();
                     nets.extend(LINK_LOCAL);
                     nets
                 }
@@ -370,13 +407,58 @@ mod tests {
         let routes = tunnel_routes(&RouteInputs {
             exit_node: true,
             subnet_routes: &[],
-            bypass: &[BypassEntry::Local],
-            local_networks: &nets(&["100.101.0.0/16", "100.0.0.0/8"]),
+            bypass: &[
+                BypassEntry::Local,
+                BypassEntry::Net(net("100.101.0.0/16")),
+                BypassEntry::Net(net("100.0.0.0/8")),
+            ],
+            local_networks: &nets(&["100.101.0.0/16"]),
         });
         for excluded in &routes.excluded {
             assert!(!overlaps(*excluded, IpNet::V4(TAILNET_V4)), "{excluded}");
         }
         assert!(routes.excluded.contains(&net("100.0.0.0/10")));
+    }
+
+    /// A network that hands out a netmask of its choice gets no traffic for the internet with it.
+    #[test]
+    fn a_local_network_that_claims_the_internet_gets_only_private_ranges() {
+        let excluded = |networks: &[&str]| {
+            tunnel_routes(&RouteInputs {
+                exit_node: true,
+                subnet_routes: &[],
+                bypass: &[BypassEntry::Local],
+                local_networks: &nets(networks),
+            })
+            .excluded
+        };
+        let link_local = nets(&["169.254.0.0/16", "fe80::/10"]);
+        for claimed in ["8.8.8.0/24", "0.0.0.0/2", "9.9.9.9/32", "2001:db8:1::/64"] {
+            let private = excluded(&[claimed]);
+            let beyond = |n: &&IpNet| !LOCAL.iter().any(|range| range.contains(*n));
+            assert_eq!(private.iter().find(beyond), None, "{claimed}");
+        }
+        assert_eq!(excluded(&["8.8.8.0/24", "2001:db8:1::/64"]), link_local);
+        assert_eq!(
+            excluded(&["128.0.0.0/1"]),
+            nets(&[
+                "169.254.0.0/16",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "198.18.0.0/15",
+                "fe80::/10"
+            ])
+        );
+        assert_eq!(
+            excluded(&["10.1.2.0/24", "fd12:3456:789a:1::/64", "198.19.249.0/24"]),
+            nets(&[
+                "10.1.2.0/24",
+                "169.254.0.0/16",
+                "198.19.249.0/24",
+                "fd12:3456:789a:1::/64",
+                "fe80::/10"
+            ])
+        );
     }
 
     #[test]

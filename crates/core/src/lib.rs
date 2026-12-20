@@ -1,6 +1,7 @@
 //! Taillight's core: the settings, the bypass list, and the tunnel's routes. It knows nothing
 //! about macOS, so it is tested with `cargo test` alone.
 
+pub mod addresses;
 pub mod bypass;
 pub mod dns;
 pub mod icmp;

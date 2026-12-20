@@ -21,6 +21,12 @@ pub const OLDEST: u32 = VERSION - 1;
 /// The extension's Mach service, after the team id and a dot: other apps of the team ask it for the status.
 pub const SERVICE: &str = "com.brianmacy.taillight.tunnel";
 
+/// The bundle identifier of Taillight's app, which is also its command line.
+pub const APP: &str = "com.brianmacy.taillight";
+
+/// The team's apps that may ask the service, by bundle identifier: Taillight itself and Porthole.
+pub const READERS: [&str; 2] = [APP, "io.github.brianmacy.porthole"];
+
 /// The name of the extension's Mach service for the team `team_id`.
 pub fn service_name(team_id: &str) -> String {
     format!("{team_id}.{SERVICE}")
@@ -217,6 +223,16 @@ impl Status {
     pub fn find_device(&self, name: &str) -> Option<&Device> {
         let mut devices = self.this_device.iter().chain(&self.peers);
         devices.find(|device| device.is_called(name))
+    }
+
+    /// How the settings name `device` as the exit node: by its short name, or the full one if another has the same.
+    pub fn exit_node_name(&self, device: &Device) -> String {
+        let same = |other: &&Device| other.name.eq_ignore_ascii_case(&device.name);
+        if self.peers.iter().filter(same).count() > 1 {
+            device.dns_name.clone()
+        } else {
+            device.name.clone()
+        }
     }
 
     /// Who owns `device`, if known.

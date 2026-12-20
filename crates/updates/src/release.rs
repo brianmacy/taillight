@@ -106,6 +106,8 @@ fn curl(config: &Config, running: Version, more: &[&str]) -> Result<String, Stri
         "--silent",
         "--show-error",
         "--location",
+        // Brackets and braces in an address are only characters.
+        "--globoff",
         "--proto",
         "=https,file",
         "--proto-redir",
@@ -129,6 +131,7 @@ pub(crate) fn latest(config: &Config, running: Version) -> Result<Option<Release
             "Accept: application/vnd.github+json",
             "--write-out",
             "\n%{http_code}",
+            "--url",
             &config.latest,
         ],
     )?;
@@ -158,6 +161,7 @@ pub(crate) fn download(
         &max,
         "--output",
         text(file)?,
+        "--url",
         &release.image,
     ];
     curl(config, running, &arguments)?;

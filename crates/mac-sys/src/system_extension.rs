@@ -46,10 +46,16 @@ define_class!(
         fn replace(
             &self,
             _: &OSSystemExtensionRequest,
-            _: &OSSystemExtensionProperties,
-            _: &OSSystemExtensionProperties,
+            existing: &OSSystemExtensionProperties,
+            new: &OSSystemExtensionProperties,
         ) -> OSSystemExtensionReplacementAction {
-            // The app's copy is the one to run, newer or not: it is what the app speaks to.
+            // SAFETY: only read.
+            let (existing, new) = unsafe { (existing.bundleVersion(), new.bundleVersion()) };
+            let (existing, new) = (existing.to_string(), new.to_string());
+            if is_older(&new, &existing) {
+                self.tell(Event::Failed(older(&new, &existing)));
+                return OSSystemExtensionReplacementAction::Cancel;
+            }
             OSSystemExtensionReplacementAction::Replace
         }
 
@@ -101,6 +107,27 @@ impl Watcher {
         // The receiver is gone only once `activate` gave up waiting, which it has reported.
         self.ivars().send(event).ok();
     }
+}
+
+/// Whether the build `new` is older than `installed`, as macOS counts `CFBundleVersion`: number by number. An older
+/// tunnel could have faults that were fixed since, so it never takes a newer one's place.
+pub fn is_older(new: &str, installed: &str) -> bool {
+    let numbers = |build: &str| -> Vec<u64> {
+        let mut numbers: Vec<u64> = build.split('.').map(|n| n.parse().unwrap_or(0)).collect();
+        while numbers.last() == Some(&0) {
+            numbers.pop();
+        }
+        numbers
+    };
+    numbers(new) < numbers(installed)
+}
+
+/// Why the build `new` is not installed.
+pub fn older(new: &str, installed: &str) -> String {
+    format!(
+        "this app's tunnel is of build {new}, older than the installed one of build {installed}: install a newer \
+         Taillight, or remove the app first to go back to this one"
+    )
 }
 
 /// How long macOS may take to say which extensions there are.
@@ -180,5 +207,19 @@ pub fn activate(
                 return Err(format!("macOS did not install the extension: {message}"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_are_compared_as_numbers() {
+        for (new, installed) in [("99", "126"), ("1.2", "1.10"), ("1", "1.0.1"), ("x", "1")] {
+            assert!(is_older(new, installed), "{new} {installed}");
+            assert!(!is_older(installed, new), "{installed} {new}");
+        }
+        assert!(!is_older("126", "126") && !is_older("1.0", "1"));
     }
 }

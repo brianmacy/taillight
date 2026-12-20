@@ -11,7 +11,7 @@ use taillight_core::{
 };
 use tokio::time::Instant;
 
-use crate::plan::{Peer, find_exit_node};
+use crate::plan::{Peer, find_exit_node, why_not_found};
 
 /// Missed probes in a row after which the node in use has failed.
 pub const FAILED_AFTER: u32 = 2;
@@ -320,7 +320,7 @@ impl Failover {
                     .exit_nodes
                     .iter()
                     .filter(|n| n.as_str() != AUTO && find_exit_node(peers, n).is_none())
-                    .map(|n| format!("{n} not found"));
+                    .map(|n| why_not_found(peers, n));
                 let failures = self.failures(now);
                 let reasons: Vec<String> = missing
                     .chain((!failures.is_empty()).then_some(failures))

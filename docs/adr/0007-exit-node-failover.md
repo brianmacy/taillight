@@ -52,6 +52,11 @@ the netmap stale while the data path works. It only keeps an offline node from b
 - Fail-back to a named node does not wait for quiet traffic: the user asked for that node first, and new flows recover after a
   brief reset. Only `auto` waits for quiet before moving to a better node.
 
+### Names
+
+An entry is a tailnet address, a full MagicDNS name or a short name. A short name that several devices have, as when
+another tailnet shares one, names none of them, and status says so. The menu and Settings write the full name then.
+
 ### None healthy
 
 - `block` (the default): the default routes stay in the tunnel and the engine drops what would leave through an exit node, as Go's
@@ -68,6 +73,12 @@ the netmap stale while the data path works. It only keeps an offline node from b
 
   Quitting the app still leaves the block in place: it is the point of `block`. `taillight exit-node off` from a terminal is
   the way out without the app.
+
+  **From the start (2026-12-20).** The block also holds before the tunnel has connected. The extension keeps this Mac's
+  tailnet addresses in `addresses.yaml` beside its keys while it is signed in, and with them sets the default routes
+  before macOS counts the tunnel as up. *Turn Off Exit Node* is in the menu then too. There are two exceptions:
+  - before the first sign-in, and at the first start after an update to this version, there are no addresses;
+  - while control asks for a sign-in or an admin's approval, traffic leaves directly, because that takes a browser.
 - `direct`: the tunnel's settings are set without the default routes until a node is healthy again, so traffic leaves the
   normal way. The menu says so.
 - Either way, it recovers by itself as soon as a candidate passes its checks.

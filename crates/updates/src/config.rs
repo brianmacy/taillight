@@ -48,6 +48,13 @@ impl Config {
             Ok(text) => {
                 let trial: Trial = serde_saphyr::from_str(&text)
                     .map_err(|e| format!("{}: {e}", trial.display()))?;
+                for address in [&trial.latest, &trial.downloads] {
+                    if !is_plain(address) {
+                        return Err(format!(
+                            "{address:?} is neither an https:// nor a file:/// address"
+                        ));
+                    }
+                }
                 config.latest = trial.latest;
                 config.downloads = trial.downloads;
             }
@@ -86,6 +93,18 @@ impl Config {
     }
 }
 
+/// Whether `address` is one that curl may get: no option, no other scheme or host for a file, and nothing in it that
+/// an address has to escape.
+fn is_plain(address: &str) -> bool {
+    let rest = (address.strip_prefix("https://")).or_else(|| address.strip_prefix("file://"));
+    let is_file = address.starts_with("file://");
+    rest.is_some_and(|rest| {
+        !rest.is_empty()
+            && rest.starts_with('/') == is_file
+            && rest.bytes().all(|b| b.is_ascii_graphic())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,7 +135,24 @@ mod tests {
             ("file:///a.json", "file:///b/")
         );
         assert_eq!(config.team, Config::built_in().team);
-        fs::write(&file, "latest: a\ndownloads: b\nteam: OTHER\n").unwrap();
+        for address in [
+            "-K/tmp/options",
+            "http://example.com/",
+            "file://example.com/a",
+            "https://",
+            "https:///a",
+            "https://example.com/a b",
+        ] {
+            fs::write(&file, format!("latest: {address}\ndownloads: file:///b/\n")).unwrap();
+            assert!(Config::load(&file).is_err(), "{address}");
+            fs::write(&file, format!("latest: file:///b\ndownloads: {address}\n")).unwrap();
+            assert!(Config::load(&file).is_err(), "{address}");
+        }
+        fs::write(
+            &file,
+            "latest: file:///a\ndownloads: file:///b/\nteam: OTHER\n",
+        )
+        .unwrap();
         assert!(Config::load(&file).is_err());
     }
 }

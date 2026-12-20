@@ -91,7 +91,8 @@ fn swap(trust: &Trust, staged: &Path, app: &Path, version: Version) -> Result<()
     result
 }
 
-/// What replaces `app` as root. It works with a copy that nobody but root can change after the check.
+/// What replaces `app` as root. It works with a copy that nobody but root can change after the check: the copy keeps
+/// neither the owner nor the modes and access lists that the user's files had, which no signature covers.
 fn root_command(
     trust: &Trust,
     staged: &Path,
@@ -110,6 +111,8 @@ fn root_command(
          trap 'rm -rf \"$dir\"' EXIT\n\
          ditto --noqtn {staged} \"$dir/new.app\"\n\
          chown -R root:wheel \"$dir/new.app\" 2>/dev/null || [ \"$(id -u)\" != 0 ]\n\
+         chmod -RN \"$dir/new.app\"\n\
+         chmod -R u=rwX,go=rX \"$dir/new.app\"\n\
          {check}\n\
          mv \"$app\" \"$dir/old.app\"\n\
          mv \"$dir/new.app\" \"$app\" || {{ mv \"$dir/old.app\" \"$app\"; exit 1; }}",
@@ -138,6 +141,8 @@ pub fn relaunch(app: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
     use crate::trust::{
         tests::{app, test_trust},
@@ -198,8 +203,23 @@ mod tests {
         };
         assert!(run("9.9.8-999").is_err() && run("9.9.9-998").is_err());
         assert_eq!(version_of(&installed).unwrap().build(), 1);
+        // Whoever staged it left others a way to change it.
+        let program = "Contents/MacOS/Taillight";
+        let open = fs::Permissions::from_mode(0o6777);
+        fs::set_permissions(staged.join(program), open).unwrap();
+        let list = "everyone allow write";
+        output(
+            "/bin/chmod",
+            &["+a", list, text(&staged.join(program)).unwrap()],
+        )
+        .unwrap();
         run("9.9.9-999").unwrap();
         assert_eq!(version_of(&installed).unwrap().build(), 999);
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&installed.join(program)), 0o755);
+        assert_eq!(mode(&installed), 0o755);
+        let listed = output("/bin/ls", &["-le", text(&installed.join(program)).unwrap()]).unwrap();
+        assert!(!listed.contains("allow"), "{listed}");
         fs::write(staged.join("Contents/MacOS/Taillight"), b"#!/bin/sh\n").unwrap();
         assert!(run("9.9.9-999").is_err());
         // Nothing stays behind.

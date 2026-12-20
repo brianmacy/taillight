@@ -36,16 +36,33 @@ pub struct Plan {
     pub blocking: bool,
 }
 
-/// The peer that `wanted` names, by short name, MagicDNS name or tailnet address, if it offers itself as an exit node.
+/// The peer that `wanted` names, by tailnet address, MagicDNS name or short name, if it offers itself as an exit node.
+/// A short name that several peers have, as one that another tailnet shares may, names none of them.
 pub fn find_exit_node<'a>(peers: &'a [Peer], wanted: &str) -> Option<&'a Peer> {
     let wanted = wanted.trim().trim_end_matches('.');
     let address: Option<IpAddr> = wanted.parse().ok();
-    peers.iter().find(|peer| {
+    let exact = peers.iter().find(|peer| {
         let d = &peer.device;
-        let named = d.name.eq_ignore_ascii_case(wanted) || d.dns_name.eq_ignore_ascii_case(wanted);
-        let addressed = address.is_some_and(|a| a == IpAddr::V4(d.ipv4) || a == IpAddr::V6(d.ipv6));
-        d.exit_node_option && (named || addressed)
-    })
+        d.dns_name.eq_ignore_ascii_case(wanted)
+            || address.is_some_and(|a| a == IpAddr::V4(d.ipv4) || a == IpAddr::V6(d.ipv6))
+    });
+    let mut short = with_short_name(peers, wanted);
+    exact
+        .or_else(|| short.next().filter(|_| short.next().is_none()))
+        .filter(|peer| peer.device.exit_node_option)
+}
+
+fn with_short_name<'a>(peers: &'a [Peer], name: &str) -> impl Iterator<Item = &'a Peer> {
+    (peers.iter()).filter(move |peer| peer.device.name.eq_ignore_ascii_case(name))
+}
+
+/// Why [`find_exit_node`] finds none for `wanted`.
+pub fn why_not_found(peers: &[Peer], wanted: &str) -> String {
+    if with_short_name(peers, wanted.trim()).count() > 1 {
+        format!("{wanted} is the name of several devices: use the full name")
+    } else {
+        format!("{wanted} not found")
+    }
 }
 
 /// Works out the route preferences and the tunnel's settings.
@@ -209,6 +226,23 @@ pub(crate) mod tests {
         // Not offering, or nobody.
         assert!(find_exit_node(&peers, "phone").is_none());
         assert!(find_exit_node(&peers, "100.64.0.9").is_none());
+    }
+
+    /// Such as a device that another tailnet shares.
+    #[test]
+    fn a_short_name_of_several_devices_names_none() {
+        let mut peers = peers();
+        let mut other = peer("mini", 9, true, &[]);
+        other.device.id = "id-other".into();
+        other.device.dns_name = "mini.other.ts.net".into();
+        peers.insert(0, other);
+        let find = |wanted| find_exit_node(&peers, wanted).map(|p| p.device.id.as_str());
+        assert_eq!(find("mini"), None);
+        assert!(why_not_found(&peers, "mini").contains("several devices"));
+        assert_eq!(find("mini.example.ts.net"), Some("id-mini"));
+        assert_eq!(find("mini.other.ts.net"), Some("id-other"));
+        assert_eq!(find("100.64.0.2"), Some("id-mini"));
+        assert_eq!(why_not_found(&peers, "gone"), "gone not found");
     }
 
     #[test]

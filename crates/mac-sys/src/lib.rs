@@ -17,6 +17,7 @@ pub mod off_main;
 pub mod os_log;
 mod palette;
 pub mod program;
+pub mod quarantine;
 pub mod settings_window;
 pub mod system_extension;
 pub mod traffic_window;

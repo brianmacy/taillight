@@ -86,7 +86,7 @@ fn serve(handler: Handler) {
         return;
     };
     let team = name.split('.').next().unwrap_or_default();
-    let requirement = xpc::same_team(team);
+    let requirement = xpc::one_of(team, &ipc::READERS);
     let listener = xpc::listen(&name, &requirement, move |message| {
         handler.read_only(message)
     });
@@ -117,11 +117,7 @@ fn keep_out_of_backups(folder: &Path) {
 }
 
 impl TunnelHandler for Handler {
-    fn start(
-        &self,
-        tunnel: Tunnel,
-        options: StartOptions,
-    ) -> Result<Option<TunnelSettings>, String> {
+    fn start(&self, tunnel: Tunnel, options: StartOptions) -> Result<(), String> {
         // An old one first: two would share the keys and the UDP port.
         self.stop();
         let folder = state_dir()?;
@@ -132,8 +128,7 @@ impl TunnelHandler for Handler {
             &folder,
         )?;
         *self.engine.write().unwrap_or_else(PoisonError::into_inner) = Some(engine);
-        // The engine sets the real settings once the device is signed in.
-        Ok(None)
+        Ok(())
     }
 
     fn stop(&self) {

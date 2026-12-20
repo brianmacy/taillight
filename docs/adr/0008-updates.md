@@ -28,10 +28,12 @@ checking on by default, installing on a click by default. Taillight follows it s
      and so does `taillight update install`.
    - It swaps the new app into `/Applications` in one step and relaunches it. At its start the app compares its build with
      the extension's that macOS runs. If they differ, it disconnects, has macOS replace the extension, and connects again
-     if it was connected. That also covers an app that was replaced by hand.
+     if it was connected. That also covers an app that was replaced by hand. An older build never replaces a newer
+     extension: to go back, remove the app first, which removes the extension.
    - The tunnel restarts once, a cut of some seconds. There is no tunnel meanwhile, so internet traffic leaves directly,
      also with an exit node and `when_no_exit_node: block`. Settings says so before the click.
-   - If the user can't write to `/Applications`, macOS asks for an administrator's password.
+   - If the user can't write to `/Applications`, macOS asks for an administrator's password. The copy then belongs to
+     root, and modes and access lists of the user's files are not kept.
 4. **Settings.**
    - `check_for_updates: true` and `install_updates: false` in `settings.yaml`; a company can set both among its
      defaults (ADR 0010). The tunnel never sees them, because an older one would refuse keys it does not know.
@@ -46,7 +48,8 @@ checking on by default, installing on a click by default. Taillight follows it s
    - the swap works on a copy in a temporary folder.
 
    The whole path, with a notarized disk image in a folder instead of GitHub, is tried with `package/test-update.sh`. The
-   file it writes can change only the two addresses, never who signs releases.
+   file it writes can change only the two addresses, never who signs releases. They have to start with `https://` or
+   `file:///`.
 
 ## Open for the owner
 

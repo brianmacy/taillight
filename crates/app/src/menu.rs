@@ -197,7 +197,8 @@ impl MenuHandler for AppMenu {
     fn state(&self) -> MenuState {
         let turning = lock(&self.turning).to;
         let tunnel = tunnel().while_turning(turning);
-        let blocking = matches!(&tunnel, Tunnel::Up(status) if status.blocking);
+        // Not while it starts, when that is how it should be.
+        let blocking = matches!(&tunnel, Tunnel::Up(status) if status.blocking && status.state == State::Running);
         let was_blocking = std::mem::replace(&mut *lock(&self.blocking), blocking);
         if blocking && !was_blocking {
             notification::post(
@@ -385,7 +386,7 @@ fn exit_node_menu(status: &Status) -> MenuEntry {
             ..item(
                 &device.name,
                 &detail,
-                MenuAction::ExitNode(vec![device.name.clone()]),
+                MenuAction::ExitNode(vec![status.exit_node_name(device)]),
             )
         }));
     }
@@ -514,15 +515,20 @@ fn up_header(status: &Status) -> Header {
     header
 }
 
+/// The way to the internet while it is blocked.
+fn way_out() -> MenuEntry {
+    MenuEntry::Item(item(
+        "Turn Off Exit Node",
+        "",
+        MenuAction::ExitNode(Vec::new()),
+    ))
+}
+
 /// The entries while this Mac is on the network.
 fn running_entries(status: &Status) -> Vec<MenuEntry> {
     let mut entries = Vec::new();
     if status.blocking {
-        entries.push(MenuEntry::Item(item(
-            "Turn Off Exit Node",
-            "",
-            MenuAction::ExitNode(Vec::new()),
-        )));
+        entries.push(way_out());
         entries.push(MenuEntry::Separator);
     }
     if let Some(me) = &status.this_device {
@@ -599,6 +605,8 @@ pub fn menu_state(tunnel: Tunnel, notice: Option<&str>) -> MenuState {
                 State::NeedsLogin => {
                     vec![MenuEntry::Item(item("Sign In…", "", MenuAction::SignIn))]
                 }
+                // Before it has connected, or when it could not.
+                _ if status.blocking => vec![way_out()],
                 _ => Vec::new(),
             };
             let icon = match status.state {
@@ -981,6 +989,40 @@ mod tests {
                 MenuAction::ExitNode(Vec::new())
             ))
         );
+    }
+
+    #[test]
+    fn the_way_out_is_there_before_it_has_connected() {
+        for state in [State::Starting, State::Stopped] {
+            let menu = up(Status {
+                state,
+                blocking: true,
+                ..Status::default()
+            });
+            assert_eq!(menu.entries[0], way_out(), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn two_exit_nodes_of_one_name_are_chosen_by_their_full_names() {
+        let node = |id: &str, tailnet: &str| Device {
+            id: id.into(),
+            name: "attic".into(),
+            dns_name: format!("attic.{tailnet}.ts.net"),
+            exit_node_option: true,
+            online: true,
+            ..Device::default()
+        };
+        let status = running(vec![node("1", "example"), node("2", "other")]);
+        let MenuEntry::Submenu { entries, .. } = exit_node_menu(&status) else {
+            panic!("a submenu")
+        };
+        for name in ["attic.example.ts.net", "attic.other.ts.net"] {
+            let wanted = MenuAction::ExitNode(vec![name.into()]);
+            let chosen =
+                |entry: &MenuEntry| matches!(entry, MenuEntry::Item(it) if it.action == wanted);
+            assert!(entries.iter().any(chosen), "{name}");
+        }
     }
 
     #[test]

@@ -53,14 +53,10 @@ pub struct StartOptions {
 
 /// The engine's side of the tunnel. Set once per process, by [`run`].
 pub trait TunnelHandler: Send + Sync + 'static {
-    /// Starts the engine and returns the tunnel's first network settings, or `None` for settings that carry nothing
-    /// yet (no addresses, routes or DNS). `tunnel` stays valid until [`stop`](Self::stop), for writing packets and
-    /// changing the settings later.
-    fn start(
-        &self,
-        tunnel: Tunnel,
-        options: StartOptions,
-    ) -> Result<Option<TunnelSettings>, String>;
+    /// Starts the engine. The tunnel's network settings carry nothing yet (no addresses, routes or DNS) when this is
+    /// called. `tunnel` stays valid until [`stop`](Self::stop), for writing packets and changing the settings, also
+    /// before this returns: macOS counts the tunnel as up only then.
+    fn start(&self, tunnel: Tunnel, options: StartOptions) -> Result<(), String>;
     /// Stops the engine. The tunnel is gone once this returns.
     fn stop(&self);
     /// Answers a message from the app (see `taillight_core::ipc`).
@@ -255,10 +251,9 @@ fn family(packet: &[u8]) -> Option<i32> {
 
 fn start(tunnel: &Tunnel, options: StartOptions) -> Result<(), String> {
     let handler = HANDLER.get().ok_or("the tunnel has no engine")?;
-    match handler.start(tunnel.clone(), options)? {
-        Some(settings) => tunnel.set_settings(&settings)?,
-        None => tunnel.apply(&bare_settings())?,
-    }
+    // First, or they could replace what the engine sets.
+    tunnel.apply(&bare_settings())?;
+    handler.start(tunnel.clone(), options)?;
     READING.store(true, Ordering::SeqCst);
     read_next(tunnel.clone());
     Ok(())

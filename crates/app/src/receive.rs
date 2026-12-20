@@ -17,7 +17,7 @@ use taillight_core::{
     ipc::{InboxFile, Request, Response, State},
     taildrop,
 };
-use taillight_mac_sys::{notification, vpn::VpnStatus};
+use taillight_mac_sys::{notification, quarantine, vpn::VpnStatus};
 
 use crate::{menu::log_failure, run};
 
@@ -184,6 +184,8 @@ fn save(
             return Err(format!("{name}: the tunnel gave nothing more"));
         }
     }
+    // Before it has its name: whoever opens it gets macOS's check of what came from elsewhere.
+    quarantine::set(partial.path())?;
     partial.as_file().sync_all().map_err(|e| e.to_string())?;
     // Another file may take the name meanwhile; then the next free one is tried.
     loop {
@@ -238,6 +240,12 @@ mod tests {
         .unwrap();
         assert_ne!(path, folder.path().join("a.txt"));
         assert_eq!(std::fs::read(&path).unwrap(), body);
+        let marks = std::process::Command::new("/usr/bin/xattr")
+            .arg(&path)
+            .output()
+            .unwrap();
+        let marks = String::from_utf8(marks.stdout).unwrap();
+        assert!(marks.contains("com.apple.quarantine"), "{marks}");
         assert_eq!(
             std::fs::read(folder.path().join("a.txt")).unwrap(),
             b"older"

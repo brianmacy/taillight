@@ -199,7 +199,7 @@ fn exit_choices(settings: &Settings, tunnel: &Tunnel) -> Vec<ExitChoice> {
         choices.extend(offering.iter().map(|d| {
             let offline = if d.online { "" } else { " (offline)" };
             let title = format!("{}{offline}", d.name);
-            choice(&title, vec![d.name.clone()], d.online)
+            choice(&title, vec![status.exit_node_name(d)], d.online)
         }));
     }
     if !choices.iter().any(|choice| choice.chosen) {

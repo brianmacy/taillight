@@ -260,6 +260,10 @@ fn replace_extension() -> Result<(), String> {
         return Ok(());
     };
     match system_extension::installed_build(TUNNEL_ID)? {
+        // Before disconnecting for nothing: macOS is told to keep the newer one.
+        Some(installed) if system_extension::is_older(&build, &installed) => {
+            return Err(system_extension::older(&build, &installed));
+        }
         Some(installed) if installed != build => {}
         _ => return Ok(()),
     }

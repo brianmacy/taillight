@@ -210,9 +210,15 @@ fn serve(
 }
 
 /// A code signing requirement met only by programs that Apple's Developer ID or App Store signing says are
-/// the team's.
-pub fn same_team(team_id: &str) -> String {
-    format!("anchor apple generic and certificate leaf[subject.OU] = \"{team_id}\"")
+/// the team's, and that have one of these bundle identifiers.
+pub fn one_of(team_id: &str, identifiers: &[&str]) -> String {
+    let identifiers: Vec<String> = (identifiers.iter())
+        .map(|it| format!("identifier \"{it}\""))
+        .collect();
+    format!(
+        "anchor apple generic and certificate leaf[subject.OU] = \"{team_id}\" and ({})",
+        identifiers.join(" or ")
+    )
 }
 
 /// Serves the Mach service `name`, which must be in the process's Info.plist (for a system extension,
@@ -395,12 +401,28 @@ mod tests {
     }
 
     #[test]
+    fn the_requirement_is_one_that_macos_reads() {
+        let requirement = one_of("0000000000", &["com.example.a", "com.example.b"]);
+        let read = std::process::Command::new("/usr/bin/csreq")
+            .arg(format!("-r={requirement}"))
+            .arg("-t")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&read.stdout).into_owned();
+        assert!(read.status.success(), "{read:?}");
+        assert!(
+            said.contains("com.example.a") && said.contains(" or "),
+            "{said}"
+        );
+    }
+
+    #[test]
     fn a_missing_service_is_unavailable_at_once() {
         let patience = Duration::from_secs(5);
         let start = std::time::Instant::now();
         let answer = ask(
             "com.example.no-such-service",
-            &same_team("0000000000"),
+            &one_of("0000000000", &["com.example.service"]),
             b"x",
             patience,
         );

@@ -9,7 +9,7 @@ reasons are in [ADR 0010](adr/0010-company-defaults.md).
 
    | Name | Example | |
    |---|---|---|
-   | `bypass` | `["local", "17.0.0.0/8"]` | goes directly while an exit node is on; replaces Taillight's list |
+   | `bypass` | `["local", "17.0.0.0/8"]` | goes directly while an exit node is on; replaces Taillight's list. `local` covers only private ranges: an office with public addresses needs its range here too |
    | `bypass_add`, `bypass_remove` | `["203.0.113.0/24"]` | changes Taillight's list instead |
    | `exit_nodes` | `["auto"]` | exit nodes in order; `auto` is any that works, `[]` is none |
    | `when_no_exit_node` | `"block"` | `block` or `direct`, while no exit node works |
