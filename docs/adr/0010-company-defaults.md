@@ -26,6 +26,8 @@ There are three layers. Each sets only some settings, and the upper one wins:
 - **The settings file holds only what the user changed** (`version: 2`), so new company defaults reach everyone who did not change
   that setting. In a file from an earlier version, which held every setting, a value equal to Taillight's default counts as not
   changed by the user.
+- **Going back to the company's value** undoes the user's change: who turns the exit node off and on again follows the company as
+  before.
 - **The bypass list** of the company replaces Taillight's. What the user adds and removes is kept as `bypass_add` and
   `bypass_remove`, over whatever list lies below. The company can use these two names as well, to change Taillight's list instead
   of replacing it.

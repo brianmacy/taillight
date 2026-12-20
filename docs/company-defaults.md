@@ -20,6 +20,22 @@ reasons are in [ADR 0010](adr/0010-company-defaults.md).
 4. Give each `PayloadUUID` a new value from `uuidgen`.
 5. Upload the file to your MDM as a custom configuration profile and assign it.
 
+With `exit_nodes` set to `["auto"]`, decide `when_no_exit_node` as well. Taillight's own default is `block`: while no exit node
+works, or none is shared with that person, their internet traffic stops. `direct` lets it go out without one.
+
+## Changing it later
+
+Edit the document in the profile and assign it again. Each Mac takes it within a minute of getting the profile.
+
+| You change | What happens |
+|---|---|
+| take `17.0.0.0/8` off `bypass` | it goes through the exit node again, except for people who added it themselves |
+| add a range to `bypass` | it goes directly for everyone, except for people who removed it themselves |
+| `exit_nodes` or another single setting | everyone gets it, except for people who chose something else |
+| remove the profile | Taillight's own defaults count again, with each person's changes over them |
+
+## Trying it
+
 Check it on one Mac:
 
 ```bash

@@ -37,7 +37,7 @@
                             <key>mcx_preference_settings</key>
                             <dict>
                                 <key>Defaults</key>
-                                <string>{ "bypass": ["local", "17.0.0.0/8"] }</string>
+                                <string>{ "bypass": ["local", "17.0.0.0/8"], "exit_nodes": ["auto"] }</string>
                             </dict>
                         </dict>
                     </array>

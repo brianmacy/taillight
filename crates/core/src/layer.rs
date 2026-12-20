@@ -153,43 +153,31 @@ impl Layer {
         }
     }
 
-    /// This layer with what the user changed between `before` and `after`, over `below`. What did not change
-    /// is not written down, so it goes on following the layers below.
+    /// This layer with what the user changed between `before` and `after`, over `below`. What did not change,
+    /// or is as below again, is not written down, so it follows the layers below.
     pub fn changed(&self, below: &Settings, before: &Settings, after: &Settings) -> Layer {
-        fn set<T: Clone + PartialEq>(own: &mut Option<T>, before: &T, after: &T) {
+        // What is as below again is no longer a choice of the user's.
+        fn set<T: Clone + PartialEq>(own: &mut Option<T>, below: &T, before: &T, after: &T) {
             if before != after {
-                *own = Some(after.clone());
+                *own = (after != below).then(|| after.clone());
             }
         }
         let mut own = self.clone();
-        set(&mut own.exit_nodes, &before.exit_nodes, &after.exit_nodes);
-        set(
-            &mut own.when_no_exit_node,
-            &before.when_no_exit_node,
-            &after.when_no_exit_node,
+        macro_rules! set {
+            ($($name:ident),*) => {
+                $(set(&mut own.$name, &below.$name, &before.$name, &after.$name);)*
+            };
+        }
+        set!(
+            exit_nodes,
+            when_no_exit_node,
+            auto_switch,
+            accept_routes,
+            accept_dns,
+            taildrop_folder,
+            exit_node_resolvers,
+            debug_log
         );
-        set(
-            &mut own.auto_switch,
-            &before.auto_switch,
-            &after.auto_switch,
-        );
-        set(
-            &mut own.accept_routes,
-            &before.accept_routes,
-            &after.accept_routes,
-        );
-        set(&mut own.accept_dns, &before.accept_dns, &after.accept_dns);
-        set(
-            &mut own.taildrop_folder,
-            &before.taildrop_folder,
-            &after.taildrop_folder,
-        );
-        set(
-            &mut own.exit_node_resolvers,
-            &before.exit_node_resolvers,
-            &after.exit_node_resolvers,
-        );
-        set(&mut own.debug_log, &before.debug_log, &after.debug_log);
         let only_in = |a: &Settings, b: &Settings| -> Vec<BypassEntry> {
             let only = a.bypass.iter().filter(|entry| !b.bypass.contains(entry));
             only.copied().collect()
@@ -571,6 +559,19 @@ mod tests {
             s.bypass.pop();
         });
         assert_eq!(gone, Layer::default());
+    }
+
+    #[test]
+    fn going_back_to_the_companys_choice_follows_it_again() {
+        let first = layer("exit_nodes: [auto]\nbypass: [local, 17.0.0.0/8]\n");
+        let (_, off) = change(Some(&first), &Layer::default(), |s| s.exit_nodes.clear());
+        let (_, back) = change(Some(&first), &off, |s| s.exit_nodes = vec![AUTO.into()]);
+        assert_eq!(back, Layer::default());
+        // The company no longer lets a range go directly, adds another, and names an exit node.
+        let then = layer("exit_nodes: [office, auto]\nbypass: [local, 192.0.2.0/24]\n");
+        let (settings, ..) = merged(Some(&then), &back);
+        assert_eq!(settings.exit_nodes, ["office", AUTO]);
+        assert_eq!(settings.bypass, [BypassEntry::Local, entry("192.0.2.0/24")]);
     }
 
     #[test]
