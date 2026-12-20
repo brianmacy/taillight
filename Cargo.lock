@@ -2472,7 +2472,7 @@ dependencies = [
 
 [[package]]
 name = "taillight-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "serde_json",
@@ -2486,7 +2486,7 @@ dependencies = [
 
 [[package]]
 name = "taillight-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "taillight-core",
@@ -2497,7 +2497,7 @@ dependencies = [
 
 [[package]]
 name = "taillight-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ipnet",
  "serde",
@@ -2510,7 +2510,7 @@ dependencies = [
 
 [[package]]
 name = "taillight-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "bytes",
@@ -2535,7 +2535,7 @@ dependencies = [
 
 [[package]]
 name = "taillight-mac-sys"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "block2",
  "cc",
@@ -2557,7 +2557,7 @@ dependencies = [
 
 [[package]]
 name = "taillight-taildrop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2571,7 +2571,7 @@ dependencies = [
 
 [[package]]
 name = "taillight-tunnel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ipnet",
  "taillight-core",
@@ -2582,7 +2582,7 @@ dependencies = [
 
 [[package]]
 name = "taillight-updates"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-rs",
  "rustix",
