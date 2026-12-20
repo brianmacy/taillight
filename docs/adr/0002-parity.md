@@ -34,7 +34,7 @@ MacBook has switched, before the mini does. **No** rows are left out; each says 
 | **Network changes** (Wi-Fi ↔ hotspot ↔ Ethernet) | must | link monitor, rebind of a dead socket, repair of one blocked peer (`rebind-blocked-socket`, 2b) | routes and `local` set again on change | 6 |
 | **Automatic macOS updates** | must | n/a | system extensions and VPN configurations survive updates; on-demand reconnects after the restart. Checked in the soak | 8 |
 | Taildrop, send and receive | should | none: no peer API | fork `peerapi-taildrop` | 9 |
-| App updates | should | n/a | Porthole's update design ([its ADR 0016](https://github.com/brianmacy/porthole/blob/main/docs/adr/0016-app-updates.md)) | 10 |
+| App updates | should | n/a | built, no release published yet (ADR 0008); from Porthole's update design ([its ADR 0016](https://github.com/brianmacy/porthole/blob/main/docs/adr/0016-app-updates.md)) | 10 |
 | Tailnet Lock | no, unless the tailnet turns it on | not checked | none; the soak checks the tailnet does not use it | |
 | Several accounts or tailnets | no | | one tailnet | |
 | Mullvad exit nodes | no | | | |

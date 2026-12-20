@@ -51,7 +51,7 @@ stapled: drag Taillight to Applications, open it, and choose *Install* in its me
 
 With no arguments `Taillight` is the menu bar app; it turns *Open at Login* on at its first start, so macOS opens it when you log in; after that only you change it, in Settings or with `taillight login-item on|off`. The menu bar icon is a firefly: it glows while connected, is crossed out while not, and is a red sign beside *Blocked* while Taillight blocks the internet.
 
-The menu starts with the state and a switch that connects and disconnects; a click, Return or Space turns it. Below it a small graph shows the last minute's traffic, received upwards and sent downwards, with the current rates beside it; a click on it opens the traffic window. It counts everything this Mac sends and receives over Wi-Fi and Ethernet, with and without an exit node, so the two compare; traffic with the local network counts too, and through an exit node the tunnel's own overhead adds about 5%. *This Device* copies this Mac's addresses and names. *Exit Node* offers *Off*, *Automatic* and each device that can be one, with how it is doing. *(auto)* beside the one in use means that Taillight picked it. *Devices* lists the others in groups, each with the same things to copy and *Send File…* if it takes files. *Show Traffic* opens the graph. *Settings…* has two tabs. *General* has Open at Login, subnet routes, the account and *Sign Out…*. *Exit Nodes* has the exit node, whether Taillight may move to a better one, what happens while none works, and the bypass list (*Skip the Exit Node*); what counts only with an exit node is disabled without one. While no exit node works and Taillight blocks the internet, Notification Center says so once, and *Turn Off Exit Node* comes first in the menu. The menu says when this Mac's sign-in expires within two weeks; *Sign In…* signs in again once it has. When something fails, the menu says what to do, and the system log says why (category `menu`).
+The menu starts with the state and a switch that connects and disconnects; a click, Return or Space turns it. Below it a small graph shows the last minute's traffic, received upwards and sent downwards, with the current rates beside it; a click on it opens the traffic window. It counts everything this Mac sends and receives over Wi-Fi and Ethernet, with and without an exit node, so the two compare; traffic with the local network counts too, and through an exit node the tunnel's own overhead adds about 5%. *This Device* copies this Mac's addresses and names. *Exit Node* offers *Off*, *Automatic* and each device that can be one, with how it is doing. *(auto)* beside the one in use means that Taillight picked it. *Devices* lists the others in groups, each with the same things to copy and *Send File…* if it takes files. *Show Traffic* opens the graph. *Check for Updates…* looks for a new version, and reads *Update to …* once one is ready. *Settings…* has three tabs. *General* has Open at Login, subnet routes, the account and *Sign Out…*. *Exit Nodes* has the exit node, whether Taillight may move to a better one, what happens while none works, and the bypass list (*Skip the Exit Node*); what counts only with an exit node is disabled without one. *Updates* says whether there is a new version, installs it, and has the switches for checking once a day and for installing by itself. While no exit node works and Taillight blocks the internet, Notification Center says so once, and *Turn Off Exit Node* comes first in the menu. The menu says when this Mac's sign-in expires within two weeks; *Sign In…* signs in again once it has. When something fails, the menu says what to do, and the system log says why (category `menu`).
 
 With a command it is the command line, for example
 `/Applications/Taillight.app/Contents/MacOS/Taillight status`:
@@ -79,11 +79,19 @@ defaults           the defaults your company set with MDM, or why they are not u
 login-item on|off  open the menu bar app at login
 file cp FILE... DEVICE  send files to one of your devices (Taildrop)
 file targets       the devices files can be sent to now
+update check       look for a new version of Taillight, and download it
+update install     install it: Taillight opens again and the connection drops for a few seconds
 version            this build's version
 ```
 
 Settings live in `~/Library/Application Support/Taillight/settings.yaml`, which holds only what you changed; the rest comes from
 your company's defaults, if it set any ([how](docs/company-defaults.md)), and from [config/defaults.yaml](config/defaults.yaml).
+
+**Updates.** Taillight asks GitHub once a day for its latest release ([how](docs/adr/0008-updates.md)), and uses a download
+only if it is signed by this project's developer and notarized by Apple. It installs one when you say so, or by itself with
+`install_updates: true`, then only while no exit node is chosen. The connection drops for some seconds, and internet traffic
+leaves directly meanwhile. A copy you built yourself does not update itself. To try an update without publishing one, see
+[`package/test-update.sh`](package/test-update.sh).
 
 **Taildrop.** While the menu bar app runs and Taillight is connected, your own devices can send files to this Mac: they land
 in `taildrop_folder` (`~/Downloads` unless set; `""` takes none) under their own name, or `name (1).ext` if it is taken, and

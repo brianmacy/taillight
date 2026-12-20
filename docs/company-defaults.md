@@ -15,6 +15,11 @@ reasons are in [ADR 0010](adr/0010-company-defaults.md).
    | `when_no_exit_node` | `"block"` | `block` or `direct`, while no exit node works |
    | `auto_switch` | `"when_idle"` | `when_idle` or `never`: whether `auto` moves to a better one |
    | `accept_routes` | `true` | use other devices' subnet routes |
+   | `check_for_updates` | `true` | look for a new version of Taillight once a day |
+   | `install_updates` | `false` | install it by itself while no exit node is chosen |
+
+   To decide about updates for everyone, so that people can't change it, set `SUEnableAutomaticChecks` and
+   `SUAutomaticallyUpdate` to true or false beside `Defaults`.
 
 3. Replace `TEAM_ID` with the team that signed your Taillight: `codesign -dv /Applications/Taillight.app 2>&1 | grep Team`.
 4. Give each `PayloadUUID` a new value from `uuidgen`.
