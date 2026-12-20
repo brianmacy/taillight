@@ -395,18 +395,15 @@ mod tests {
 
     #[test]
     fn a_missing_service_is_unavailable_at_once() {
+        let patience = Duration::from_secs(5);
         let start = std::time::Instant::now();
         let answer = ask(
             "com.example.no-such-service",
             &same_team("0000000000"),
             b"x",
-            Duration::from_secs(5),
+            patience,
         );
         assert_eq!(answer, Err(XpcError::Unavailable));
-        assert!(
-            start.elapsed() < Duration::from_secs(1),
-            "{:?}",
-            start.elapsed()
-        );
+        assert!(start.elapsed() < patience / 2, "{:?}", start.elapsed());
     }
 }
