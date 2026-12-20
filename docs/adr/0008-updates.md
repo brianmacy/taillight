@@ -1,7 +1,7 @@
 # ADR 0008: Updates
 
 **Status: accepted (2026-12-20) and built.** Phase 10. The code is `crates/updates` and `crates/app/src/updates.rs`; the
-notarized disk image comes from `package/build.sh --release`. No release is published yet.
+notarized disk image comes from `package/build.sh --release`. The first release is 0.1.0.
 
 ## Context
 
@@ -50,6 +50,5 @@ checking on by default, installing on a click by default. Taillight follows it s
 
 ## Open for the owner
 
-- Publishing the first release. The repository is public now, so the app needs no token.
 - Whether to share the updater with Porthole as one crate. Proposed: not yet, because the two differ (a service there,
   a system extension here). Copy the checks, and merge them if a third app ever needs them.

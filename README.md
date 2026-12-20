@@ -3,9 +3,10 @@
 A macOS app for a Tailscale network, written in Rust on [our fork of tailscale-rs](https://github.com/brianmacy/tailscale-rs).
 It is meant to replace Tailscale's own macOS app on the owner's Macs. It is not made by or affiliated with Tailscale.
 
-**Status:** phases 0–4 and most of phase 5 of the [plan](docs/plan.md) are built (2026-12-16): the engine on the tailscale-rs
-fork, the tunnel, the CLI, the menu with exit nodes, the bypass list, and DNS (MagicDNS, split DNS, DNS through the exit node).
-Nothing has run on a tailnet yet: first light needs a notarized build, see [ADR 0001](docs/adr/0001-packet-tunnel-system-extension.md).
+**Status:** in daily use on the owner's MacBook. [Download the latest release](https://github.com/brianmacy/taillight/releases/latest)
+for Apple silicon Macs with macOS 26 or newer. Quit and remove Tailscale's own app first, because the two conflict; then drag
+Taillight to Applications, open it, and choose *Install* in its menu. What is still missing is in the
+[list of capabilities](docs/adr/0002-parity.md).
 
 ## What it adds
 
