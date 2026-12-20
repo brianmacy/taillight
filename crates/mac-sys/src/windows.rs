@@ -104,11 +104,14 @@ pub(crate) fn open(main: MainThreadMarker, window: &NSWindow) {
         made.get_or_init(|| app.setMainMenu(Some(&main_menu(main))));
     });
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-    app.activate();
     if window.isMiniaturized() {
         window.deminiaturize(None);
     }
-    window.makeKeyAndOrderFront(None);
+    // First the window, also in front of the app that is active: macOS refuses to bring an app to the front that has a
+    // Dock icon and no window on the screen.
+    window.orderFrontRegardless();
+    window.makeKeyWindow();
+    app.activate();
 }
 
 /// An item of a menu: its title, action and key.
