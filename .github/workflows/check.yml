@@ -1,0 +1,62 @@
+# Every change has to pass this. Nothing here has secrets, and the workflow can only read the repository.
+name: Check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  rules:
+    name: Rules (format, licenses, advisories, scripts)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tools
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-deny
+      - name: Format
+        run: cargo fmt --all --check
+      # Exceptions are in deny.toml.
+      - name: cargo deny
+        run: cargo deny check advisories licenses bans sources
+      - name: Scripts
+        run: shellcheck --severity=warning package/*.sh
+
+  build:
+    name: Build and test (macOS)
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup component add clippy
+          rustc --version
+          sw_vers
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked
+      # Ad hoc signed: the bundle is checked, and macOS would not run its extension.
+      - name: Bundle
+        run: package/build.sh
