@@ -49,6 +49,10 @@ impl Os for Mac {
         Ok(Vec::new())
     }
 
+    fn counters(&self) -> Result<taillight_core::traffic::Counters, String> {
+        Ok(Default::default())
+    }
+
     fn host_name(&self) -> Option<String> {
         Some("test-mac".into())
     }

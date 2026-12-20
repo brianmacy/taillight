@@ -87,7 +87,7 @@ const BOTTOM: f64 = 24.0;
 const SIZE: NSSize = NSSize::new(600.0, 460.0);
 const LEAST: NSSize = NSSize::new(480.0, 360.0);
 /// The table's lines, from the top.
-const TABLE: [Line; 3] = [Line::Received, Line::Sent, Line::Total];
+const TABLE: [Line; 4] = [Line::Received, Line::Sent, Line::Total, Line::ExitNode];
 /// The keys that move the moment: the arrows, and Escape, which lets go of it.
 const KEY_LEFT: u16 = 123;
 const KEY_RIGHT: u16 = 124;
@@ -348,7 +348,7 @@ struct Ui {
     chart: Retained<ChartView>,
     spans: Retained<NSSegmentedControl>,
     /// Now, average and peak of each line of [`TABLE`].
-    figures: [[Retained<NSTextField>; 3]; 3],
+    figures: [[Retained<NSTextField>; 3]; 4],
     /// Beside the route, while that is a warning.
     triangle: Retained<NSImageView>,
     route: Retained<NSTextField>,
@@ -480,7 +480,7 @@ impl Swatch {
 }
 
 /// The table of figures: a heading, then each line of [`TABLE`] with its swatch.
-fn table(main: MainThreadMarker) -> (Retained<NSGridView>, [[Retained<NSTextField>; 3]; 3]) {
+fn table(main: MainThreadMarker) -> (Retained<NSGridView>, [[Retained<NSTextField>; 3]; 4]) {
     let heading = |text: &str| -> Retained<NSView> {
         let heading = label(main, text, DETAIL, Weight::Regular);
         heading.setTextColor(Some(&NSColor::secondaryLabelColor()));

@@ -15,7 +15,7 @@ usage: taillight <command>
   up                 connect, and stay connected (at boot, after a drop) until down
   down               disconnect, and stay so
   status [--json]    this Mac, the other devices and the exit node
-  traffic [--json]   the last minute's traffic in Mbit/s, all and through the exit node: now, average and peak
+  traffic [--json]   this Mac's traffic of the last minute in Mbit/s, and through the exit node: now, average and peak
   login              sign in: opens the sign-in page in the browser (also after this Mac's key expired)
   logout             sign out: control expires this Mac's key, and Taillight disconnects
   exit-node NAME...  send everything through the first healthy one of NAME... (names, MagicDNS names,

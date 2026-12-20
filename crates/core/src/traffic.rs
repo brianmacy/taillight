@@ -1,7 +1,10 @@
 //! The traffic of the last hour, one sample a second, for the traffic window and `taillight traffic`
 //! (plan, task 6.1).
+//!
+//! It counts everything this Mac sends and receives over its network, the tunnel's packets among it, so that
+//! figures with and without an exit node compare.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -13,9 +16,9 @@ pub const KEPT: usize = 3600;
 pub struct Sample {
     /// The end of the second, in seconds since the epoch.
     pub at: u64,
-    /// Bytes this Mac sent into the tunnel.
+    /// Bytes this Mac sent over its network; into the tunnel, if macOS did not say.
     pub sent_bytes: u64,
-    /// Bytes the tunnel gave this Mac.
+    /// Bytes this Mac received over its network; from the tunnel, if macOS did not say.
     pub received_bytes: u64,
     /// Packets this Mac sent into the tunnel.
     pub sent_packets: u64,
@@ -25,6 +28,28 @@ pub struct Sample {
     /// exit node. Absent from an older extension's answer.
     #[serde(default)]
     pub exit_node_bytes: u64,
+}
+
+/// The bytes that each of the Mac's network interfaces sent and received, by its name. macOS counts in 32 bits
+/// and starts again at zero.
+pub type Counters = HashMap<String, (u32, u32)>;
+
+/// The bytes sent and received between two readings. An interface that is in only one of them counts as idle.
+pub fn between(before: &Counters, after: &Counters) -> (u64, u64) {
+    // More than half the range is no second's traffic: the interface was made anew.
+    let grown = |before: u32, after: u32| match after.wrapping_sub(before) {
+        bytes if bytes > u32::MAX / 2 => 0,
+        bytes => u64::from(bytes),
+    };
+    after
+        .iter()
+        .filter_map(|(name, after)| Some((before.get(name)?, after)))
+        .fold((0, 0), |(sent, received), (before, after)| {
+            (
+                sent + grown(before.0, after.0),
+                received + grown(before.1, after.1),
+            )
+        })
 }
 
 /// The last [`KEPT`] samples, oldest first.
@@ -214,6 +239,22 @@ mod tests {
             received_bytes: (received * 1e6 / 8.0) as u64,
             ..Sample::default()
         }
+    }
+
+    #[test]
+    fn counters_are_compared_by_interface() {
+        let reading = |list: &[(&str, u32, u32)]| -> Counters {
+            let entry =
+                |(name, sent, received): &(&str, u32, u32)| (name.to_string(), (*sent, *received));
+            list.iter().map(entry).collect()
+        };
+        let before = reading(&[("en0", 100, 1000), ("en5", 7, 7)]);
+        // One more appeared, and one went.
+        let after = reading(&[("en0", 150, 3000), ("en8", 900, 900)]);
+        assert_eq!(between(&before, &after), (50, 2000));
+        // Past the end of 32 bits, and started again from zero.
+        let before = reading(&[("en0", u32::MAX - 9, 1_000_000)]);
+        assert_eq!(between(&before, &reading(&[("en0", 10, 0)])), (20, 0));
     }
 
     #[test]

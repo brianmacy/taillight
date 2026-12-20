@@ -11,6 +11,7 @@ use std::{
 use ipnet::IpNet;
 use taillight_core::{
     ipc::{self, Request, Response},
+    traffic::Counters,
     tunnel_settings::TunnelSettings,
 };
 use taillight_engine::{Engine, Os};
@@ -37,6 +38,10 @@ impl Os for MacOs {
 
     fn local_networks(&self) -> Result<Vec<IpNet>, String> {
         interfaces::local_networks().map_err(|e| e.to_string())
+    }
+
+    fn counters(&self) -> Result<Counters, String> {
+        interfaces::counters().map_err(|e| e.to_string())
     }
 
     fn host_name(&self) -> Option<String> {

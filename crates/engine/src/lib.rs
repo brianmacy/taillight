@@ -98,6 +98,8 @@ pub trait Os: Send + Sync + 'static {
     fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), String>;
     /// The Mac's own networks, for `local` in the bypass list.
     fn local_networks(&self) -> Result<Vec<IpNet>, String>;
+    /// What the Mac's network interfaces have sent and received, for the traffic's graph.
+    fn counters(&self) -> Result<taillight_core::traffic::Counters, String>;
     /// The name the device registers with, as Tailscale's own app names it.
     fn host_name(&self) -> Option<String>;
 }
@@ -755,16 +757,28 @@ async fn log_traffic(shared: Arc<Shared>) {
     let (mut minute, mut seconds) = ((0u64, 0u64, 0u64, 0u64), 0);
     let mut every = tokio::time::interval(TRAFFIC_LOG);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut before: Result<_, String> = Err(String::new());
     loop {
         every.tick().await;
         let (to_mac, from_mac) = (shared.traffic.to_mac.take(), shared.traffic.from_mac.take());
+        let counters = shared.os.counters();
+        if let Err(why) = &counters
+            && before.as_ref().err() != Some(why)
+        {
+            tracing::warn!("the graph shows only the tunnel's traffic: {why}");
+        }
+        let (sent_bytes, received_bytes) = match (&before, &counters) {
+            (Ok(before), Ok(now)) => taillight_core::traffic::between(before, now),
+            _ => (from_mac.bytes, to_mac.bytes),
+        };
+        before = counters;
         let at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         lock(&shared.history).push(taillight_core::traffic::Sample {
             at,
-            sent_bytes: from_mac.bytes,
-            received_bytes: to_mac.bytes,
+            sent_bytes,
+            received_bytes,
             sent_packets: from_mac.packets,
             received_packets: to_mac.packets,
             exit_node_bytes: from_mac.exit_node_bytes + to_mac.exit_node_bytes,
