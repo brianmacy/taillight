@@ -1,5 +1,6 @@
 //! Every macOS call. The only crate with unsafe code, behind functions that are safe to call.
 
+pub mod backups;
 pub mod company;
 pub mod dates;
 mod firefly;

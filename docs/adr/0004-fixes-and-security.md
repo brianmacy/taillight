@@ -29,9 +29,10 @@ the day plus them.
 |---|---|---|
 | Capability version 152 claims features that are not there (M6) | port Retry-After (capability versions 137 and 147), the one that changes how control treats us. 152 itself is needed for the post-quantum handshake | fork `retry-after`, phase 7 (done 2026-12-18, build 74) |
 | No node-key renewal; device approval looks like a rejected key (M9) | fork `login-states` | phase 7 (done 2026-12-18, build 74) |
-| Tailnet Lock is not enforced (M8) | not built. The soak checks that the tailnet does not use it; if it ever does, Taillight must refuse to start rather than ignore it | phase 8 |
+| Tailnet Lock is not enforced (M8) | signatures are not checked. Since 2026-12-20 Taillight refuses a tailnet that has it on, also when it is turned on later: it disconnects and says why, and what was blocked stays blocked. Checking signatures would need the fork to have the whole of it | refusing: done; checking: not planned |
 | After an idle spell, the first direct path waited up to 5 s on DERP again (3 of 6 trials with build 47 on `.14`, 0 of 3 with our `path-sooner` on build 36) | `.15` takes the direct path from the first pong, as Go: 0.02 s in the fork's tests; a restarted peer is back in 0.2 s, not 112 s | `.15`, build 51: on the MacBook, after 62 s idle, 9 of 9 trials direct in 0 to 0.25 s (2026-12-16) |
-| The flood limit counts single IPv6 addresses | as wireguard-go; left | |
+| The flood limit counts single IPv6 addresses | a /64 network counts as one sender | `.23` |
+| What a peer, or control, can make the node do: pings to addresses that a peer names, queues that one peer fills, addresses that pile up, a control server that stops halfway | each has a limit; see the fork's CHANGELOG | `.23` |
 
 ## Added by the app
 
@@ -39,9 +40,9 @@ the day plus them.
 |---|---|---|
 | **Local control interface** | a LocalAPI that local programs reach | no control from outside. The menu and the CLI reach the tunnel through `sendProviderMessage`, which macOS allows only to our signed app. Other apps of the same Developer ID team (Porthole) may only *read* the status, over the extension's Mach service: both ends check the other's code signature, and every other request is refused |
 | **The extension** | not sandboxed (as far as we know) | sandboxed: network and its own container only, see [ADR 0001](0001-packet-tunnel-system-extension.md#signing-and-entitlements) |
-| **The node's keys** | the Keychain | a file of mode 0600 in the extension's container, owned by root, written in one step (fork `atomic-key-file`). On a Mac with FileVault it is encrypted at rest. Moving it into the Keychain is a later change, see below |
+| **The node's keys** | the Keychain | a file of mode 0600 in the extension's container, owned by root, written in one step (fork `atomic-key-file`). On a Mac with FileVault it is encrypted at rest, and Time Machine leaves it out. Moving it into the Keychain is a later change, see below |
 | **Telemetry** | logs and metrics to Tailscale | none: no log upload, no posture, no metrics |
-| **Logs** | its own files | `os_log` under `com.brianmacy.taillight`. No keys, no auth URLs with tokens, no packet contents. Addresses of peers at debug level only |
+| **Logs** | its own files | `os_log` under `com.brianmacy.taillight`. No keys, no auth URLs with tokens, no packet contents. No names of files or of who sent them. Addresses of peers at debug level only |
 | **Code** | Go and Swift | Rust; `unsafe` only in `mac-sys`, each block with `// SAFETY:` |
 | **Dependencies** | | `cargo deny check` and `cargo audit` before each release, as Porthole. Not set up yet: with CI, phase 10 |
 | **Replies from beyond the tailnet** | let in: Go's filter keeps the UDP flows this node sent and lets in TCP other than a first SYN and ICMP replies and errors | the same, from the fork's `return-traffic` (build 59; in `.16` with gap-design's additions: fragments, ICMPv6 "packet too big" and "parameter problem", SCTP); checked live with two exit nodes in build 61; before it, the fork's filter dropped every reply through an exit node or subnet router, because control's rules name only tailnet sources |

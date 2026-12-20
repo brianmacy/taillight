@@ -216,17 +216,18 @@ pub fn same_team(team_id: &str) -> String {
 }
 
 /// Serves the Mach service `name`, which must be in the process's Info.plist (for a system extension,
-/// `NetworkExtension.NEMachServiceName`). Peers must meet the code signing `requirement`.
+/// `NetworkExtension.NEMachServiceName`). Peers must meet the code signing `requirement`. `None` if macOS gives
+/// no listener.
 pub fn listen(
     name: &str,
     requirement: &str,
     answer: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static,
-) -> Listener {
-    let name = CString::new(name).unwrap_or_default();
-    // SAFETY: a C string XPC copies; a listener comes back.
+) -> Option<Listener> {
+    let name = CString::new(name).ok()?;
+    // SAFETY: a C string XPC copies; a listener comes back, or nothing.
     let listener =
         unsafe { xpc_connection_create_mach_service(name.as_ptr(), ptr::null_mut(), LISTENER) };
-    serve(listener, Some(requirement), answer)
+    (!listener.is_null()).then(|| serve(listener, Some(requirement), answer))
 }
 
 /// Sends `message` on a resumed `connection` and waits up to `timeout` for the answer; then cancels it.

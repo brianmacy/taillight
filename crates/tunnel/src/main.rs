@@ -4,7 +4,7 @@ mod log;
 
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock, PoisonError, RwLock},
 };
 
@@ -16,7 +16,7 @@ use taillight_core::{
 };
 use taillight_engine::{Engine, Os};
 use taillight_mac_sys::{
-    host, interfaces,
+    backups, host, interfaces,
     tunnel::{self, StartOptions, Tunnel, TunnelHandler},
     xpc,
 };
@@ -87,11 +87,17 @@ fn serve(handler: Handler) {
     };
     let team = name.split('.').next().unwrap_or_default();
     let requirement = xpc::same_team(team);
-    SERVICE.get_or_init(|| {
-        xpc::listen(&name, &requirement, move |message| {
-            handler.read_only(message)
-        })
+    let listener = xpc::listen(&name, &requirement, move |message| {
+        handler.read_only(message)
     });
+    let Some(listener) = listener else {
+        tracing::error!(
+            service = name,
+            "macOS gave no listener: other apps can't ask for the status"
+        );
+        return;
+    };
+    SERVICE.get_or_init(|| listener);
     tracing::info!(service = name, "serving the status to the team's apps");
 }
 
@@ -100,25 +106,32 @@ fn state_dir() -> Result<PathBuf, String> {
     Ok(PathBuf::from(home).join(STATE_DIR))
 }
 
+/// Whoever has a copy of the node's keys is this device for the tailnet. Without this the tunnel works all the same.
+fn keep_out_of_backups(folder: &Path) {
+    let kept = std::fs::create_dir_all(folder)
+        .map_err(|e| format!("{}: {e}", folder.display()))
+        .and_then(|()| backups::exclude(folder));
+    if let Err(e) = kept {
+        tracing::warn!("the keys may be in Time Machine's backups: {e}");
+    }
+}
+
 impl TunnelHandler for Handler {
     fn start(
         &self,
         tunnel: Tunnel,
         options: StartOptions,
     ) -> Result<Option<TunnelSettings>, String> {
+        // An old one first: two would share the keys and the UDP port.
+        self.stop();
+        let folder = state_dir()?;
+        keep_out_of_backups(&folder);
         let engine = Engine::start(
             Arc::new(MacOs(tunnel)),
             options.settings_yaml.as_deref(),
-            &state_dir()?,
+            &folder,
         )?;
-        let old = self
-            .engine
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(engine);
-        if let Some(old) = old {
-            old.stop();
-        }
+        *self.engine.write().unwrap_or_else(PoisonError::into_inner) = Some(engine);
         // The engine sets the real settings once the device is signed in.
         Ok(None)
     }
@@ -166,8 +179,15 @@ impl TunnelHandler for Handler {
     }
 
     fn packets_from_os(&self, packets: Vec<Vec<u8>>) {
-        if let Some(engine) = &*self.engine.read().unwrap_or_else(PoisonError::into_inner) {
-            engine.packets_from_os(packets);
+        // Without this a panic would end the extension, and what was blocked would leave directly until macOS
+        // starts it again. This way only these packets are lost; the panic is in the system log.
+        let passed = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(engine) = &*self.engine.read().unwrap_or_else(PoisonError::into_inner) {
+                engine.packets_from_os(packets);
+            }
+        }));
+        if passed.is_err() {
+            tracing::error!("packets from macOS were dropped after a panic");
         }
     }
 }

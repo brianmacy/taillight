@@ -40,6 +40,10 @@ const STRANGERS: usize = 4;
 /// How long a sender may take over a request's head, and between two parts of a file.
 const HEAD_WAIT: Duration = Duration::from_secs(15);
 const BODY_WAIT: Duration = Duration::from_secs(60);
+/// How long a whole file may take. [`BODY_WAIT`] alone would let a sender trickle for good.
+const FILE_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+/// How much is stored before the room is looked at again: other files and programs fill the disk meanwhile.
+const ROOM_FOR: u64 = 64 << 20;
 
 /// A file that arrived whole.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,15 +60,15 @@ pub struct Received {
 pub type Senders = dyn Fn(IpAddr) -> Option<String> + Send + Sync;
 /// Told of each file that arrived.
 pub type OnReceived = dyn Fn(Received) + Send + Sync;
-/// Whether there is room for one more file.
-pub type HasRoom = dyn Fn() -> bool + Send + Sync;
+/// How many more bytes may be stored now, or why no file may come at all.
+pub type Room = dyn Fn() -> Result<u64, String> + Send + Sync;
 
 /// What the server needs for each request.
 struct Server {
     folder: PathBuf,
     senders: Arc<Senders>,
     received: Arc<OnReceived>,
-    has_room: Arc<HasRoom>,
+    room: Arc<Room>,
 }
 
 /// Takes files on `listener` into `folder` until the task is dropped.
@@ -79,7 +83,7 @@ pub async fn serve(
         let listener = listener.clone();
         async move { listener.accept().await.map_err(|e| e.to_string()) }
     };
-    serve_from(accept, folder, senders, received, Arc::new(|| true))
+    serve_from(accept, folder, senders, received, Arc::new(|| Ok(u64::MAX)))
         .await
         .map_err(std::io::Error::other)
 }
@@ -92,7 +96,7 @@ pub async fn serve_from<S, F, A>(
     folder: PathBuf,
     senders: Arc<Senders>,
     received: Arc<OnReceived>,
-    has_room: Arc<HasRoom>,
+    room: Arc<Room>,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -103,7 +107,7 @@ where
         folder,
         senders,
         received,
-        has_room,
+        room,
     });
     let (known, strangers) = (
         Arc::new(Semaphore::new(CONNECTIONS)),
@@ -154,10 +158,6 @@ impl Server {
         match *request.method() {
             // Nothing to resume: no partial file is kept.
             Method::GET => answer(StatusCode::OK, "[]"),
-            Method::PUT if !(self.has_room)() => answer(
-                StatusCode::INSUFFICIENT_STORAGE,
-                "too many files wait to be taken",
-            ),
             Method::PUT => match self.take(&name, request.into_body()).await {
                 Ok((path, bytes)) => {
                     (self.received)(Received {
@@ -167,7 +167,8 @@ impl Server {
                     });
                     answer(StatusCode::OK, "{}")
                 }
-                Err(e) => answer(StatusCode::INTERNAL_SERVER_ERROR, &e),
+                Err(Refused::NoRoom(why)) => answer(StatusCode::INSUFFICIENT_STORAGE, &why),
+                Err(Refused::Failed(e)) => answer(StatusCode::INTERNAL_SERVER_ERROR, &e),
             },
             _ => answer(StatusCode::METHOD_NOT_ALLOWED, "only PUT"),
         }
@@ -175,14 +176,25 @@ impl Server {
 
     /// Writes the body to a partial file and gives it its name once it is whole. A body that ends
     /// early drops the partial file.
-    async fn take(&self, name: &str, mut body: Incoming) -> Result<(PathBuf, u64), String> {
+    async fn take(&self, name: &str, body: Incoming) -> Result<(PathBuf, u64), Refused> {
+        // Before anything is stored, if the sender says how much it is.
+        let announced = hyper::body::Body::size_hint(&body).lower();
+        if announced > (self.room)().map_err(Refused::NoRoom)? {
+            return Err(Refused::no_room());
+        }
+        tokio::time::timeout(FILE_WAIT, self.store(name, body))
+            .await
+            .map_err(|_| "the file took too long".to_string())?
+    }
+
+    async fn store(&self, name: &str, mut body: Incoming) -> Result<(PathBuf, u64), Refused> {
         let partial = tempfile::Builder::new()
             .prefix(&format!(".{name}."))
             .suffix(taildrop::PARTIAL)
             .tempfile_in(&self.folder)
             .map_err(|e| format!("{}: {e}", self.folder.display()))?;
         let mut file = tokio::fs::File::from_std(partial.reopen().map_err(|e| e.to_string())?);
-        let mut bytes = 0;
+        let (mut bytes, mut room) = (0, 0);
         loop {
             let frame = tokio::time::timeout(BODY_WAIT, body.frame())
                 .await
@@ -190,8 +202,13 @@ impl Server {
             let Some(frame) = frame else { break };
             let frame = frame.map_err(|e| format!("the sender stopped: {e}"))?;
             if let Ok(data) = frame.into_data() {
+                let length = data.len() as u64;
+                if length > room {
+                    room = (self.room)().map_err(Refused::NoRoom)?.min(ROOM_FOR);
+                }
+                room = room.checked_sub(length).ok_or_else(Refused::no_room)?;
                 file.write_all(&data).await.map_err(|e| e.to_string())?;
-                bytes += data.len() as u64;
+                bytes += length;
             }
         }
         file.sync_all().await.map_err(|e| e.to_string())?;
@@ -202,9 +219,27 @@ impl Server {
             match partial.persist_noclobber(&path) {
                 Ok(_) => return Ok((path, bytes)),
                 Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => partial = e.file,
-                Err(e) => return Err(format!("{}: {}", path.display(), e.error)),
+                Err(e) => return Err(format!("{}: {}", path.display(), e.error).into()),
             }
         }
+    }
+}
+
+/// Why a file was not kept.
+enum Refused {
+    NoRoom(String),
+    Failed(String),
+}
+
+impl Refused {
+    fn no_room() -> Self {
+        Self::NoRoom("there is not enough room for the file".into())
+    }
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
     }
 }
 
@@ -291,8 +326,8 @@ fn unescape(escaped: &str) -> Option<String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
+            let digit = |at: usize| (*bytes.get(at)? as char).to_digit(16);
+            out.push((digit(i + 1)? << 4 | digit(i + 2)?) as u8);
             i += 3;
         } else {
             out.push(bytes[i]);
@@ -337,6 +372,39 @@ mod tests {
         assert_eq!(read.expect("it was closed").unwrap(), 0);
     }
 
+    /// A sender that does not say how much it sends is stopped where the room ends, and nothing is kept.
+    #[tokio::test]
+    async fn a_file_larger_than_the_room_is_stopped() {
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let address = listener.local_addr().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let accept = move || {
+            let listener = listener.clone();
+            async move { listener.accept().await.map_err(|e| e.to_string()) }
+        };
+        // From the last to the first: what is left when a file is announced, and as it is stored.
+        let left = Mutex::new(vec![3, 1, 3, 3]);
+        tokio::spawn(serve_from(
+            accept,
+            folder.path().to_owned(),
+            Arc::new(|_| Some("phone".to_string())),
+            Arc::new(|_| panic!("nothing may arrive")),
+            Arc::new(move || Ok(left.lock().unwrap().pop().unwrap())),
+        ));
+        for request in [
+            "Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n",
+            "Content-Length: 4\r\n\r\nabcd",
+        ] {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let request = format!("PUT /v0/put/a.txt HTTP/1.1\r\nHost: x\r\n{request}");
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut answer = vec![0; 512];
+            let n = stream.read(&mut answer).await.unwrap();
+            assert!(answer[..n].starts_with(b"HTTP/1.1 507"), "{request}");
+            assert!(files(folder.path()).is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn a_file_without_room_is_refused() {
         let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
@@ -351,7 +419,7 @@ mod tests {
             folder.path().to_owned(),
             Arc::new(|_| Some("phone".to_string())),
             Arc::new(|_| panic!("nothing may arrive")),
-            Arc::new(|| false),
+            Arc::new(|| Err("too many files wait to be taken".into())),
         ));
         let mut stream = TcpStream::connect(address).await.unwrap();
         stream
@@ -381,6 +449,7 @@ mod tests {
         assert_eq!(escape("a b"), "a%20b");
         assert_eq!(unescape("%FF"), None);
         assert_eq!(unescape("%4"), None);
+        assert_eq!(unescape("%+F"), None);
     }
 
     #[tokio::test]

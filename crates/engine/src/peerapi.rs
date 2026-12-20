@@ -13,7 +13,7 @@ use std::{
 };
 
 use taillight_core::{ipc::InboxFile, taildrop};
-use taillight_taildrop::{HasRoom, OnReceived, Received, Senders};
+use taillight_taildrop::{OnReceived, Received, Room, Senders};
 use tokio::task::JoinHandle;
 use ts_netstack_smoltcp::netsock::CreateSocket;
 
@@ -25,6 +25,10 @@ pub const CHUNK: usize = 256 * 1024;
 const TCP_BUFFER: usize = 512 * 1024;
 /// How many files may wait: the status names them all, and must fit in a message.
 const MOST_WAITING: usize = 500;
+/// How large all files that wait, and those still coming, may be together.
+const MOST_BYTES: u64 = 100 << 30;
+/// How much of the disk stays free: macOS itself gets into trouble on a full one.
+const KEEP_FREE: u64 = 10 << 30;
 /// How long files are taken after the app last asked for them: it asks every few seconds.
 const WANTED_FOR: Duration = Duration::from_secs(30);
 
@@ -79,15 +83,20 @@ impl PeerApi {
                 let inbox = inbox.clone();
                 move |file: Received| arrived(&inbox, file)
             });
-            let has_room: Arc<HasRoom> = Arc::new({
-                let inbox = inbox.clone();
-                move || lock(&inbox).len() < MOST_WAITING
+            let room: Arc<Room> = Arc::new({
+                let (inbox, folder) = (inbox.clone(), folder.clone());
+                move || {
+                    if lock(&inbox).len() >= MOST_WAITING {
+                        return Err("too many files wait to be taken".into());
+                    }
+                    let sizes = sizes(&folder).map_err(|e| format!("the folder's size: {e}"))?;
+                    Ok(room(sizes))
+                }
             });
             let (folder, senders) = (folder.clone(), senders.clone());
             tasks.push(tokio::spawn(async move {
                 if let Err(e) =
-                    taillight_taildrop::serve_from(accept, folder, senders, received, has_room)
-                        .await
+                    taillight_taildrop::serve_from(accept, folder, senders, received, room).await
                 {
                     tracing::warn!(error = %e, "the PeerAPI stopped");
                 }
@@ -145,7 +154,7 @@ impl PeerApi {
         file.take(CHUNK as u64)
             .read_to_end(&mut data)
             .map_err(|e| format!("{name}: {e}"))?;
-        let end = offset + data.len() as u64 >= size;
+        let end = offset.saturating_add(data.len() as u64) >= size;
         Ok((data, end))
     }
 
@@ -175,6 +184,27 @@ impl Drop for PeerApi {
     }
 }
 
+/// The bytes in `folder`, with those of files still coming, and the bytes free on its disk.
+fn sizes(folder: &Path) -> std::io::Result<(u64, u64)> {
+    let mut used = 0;
+    for entry in std::fs::read_dir(folder)? {
+        match entry?.metadata() {
+            Ok(meta) => used += meta.len(),
+            // Taken or given up meanwhile.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let disk = rustix::fs::statvfs(folder)?;
+    Ok((used, disk.f_bavail.saturating_mul(disk.f_frsize)))
+}
+
+/// How many more bytes may be stored.
+fn room((used, free): (u64, u64)) -> u64 {
+    let of_ours = MOST_BYTES.saturating_sub(used);
+    of_ours.min(free.saturating_sub(KEEP_FREE))
+}
+
 /// Notes a file that arrived whole.
 fn arrived(inbox: &Mutex<Vec<InboxFile>>, file: Received) {
     let name = file
@@ -182,7 +212,8 @@ fn arrived(inbox: &Mutex<Vec<InboxFile>>, file: Received) {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    tracing::info!(%name, sender = %file.sender, bytes = file.bytes, "a file arrived");
+    // Not its name nor who sent it: programs and support files can read the log.
+    tracing::info!(bytes = file.bytes, "a file arrived");
     lock(inbox).push(InboxFile {
         name,
         sender: file.sender,
@@ -202,13 +233,13 @@ fn waiting(folder: &Path) -> Result<Vec<InboxFile>, String> {
             let name = entry.file_name().into_string().ok()?;
             if name.starts_with('.') && name.ends_with(taildrop::PARTIAL) {
                 if let Err(error) = std::fs::remove_file(entry.path()) {
-                    tracing::warn!(%name, %error, "a partial file was not removed");
+                    tracing::warn!(%error, "a partial file was not removed");
                 }
                 return None;
             }
             let meta = entry
                 .metadata()
-                .inspect_err(|error| tracing::warn!(%name, %error, "a file can't be read"))
+                .inspect_err(|error| tracing::warn!(%error, "a file can't be read"))
                 .ok()?;
             let whole = meta.is_file() && taildrop::valid_name(&name).is_ok();
             whole.then(|| {
@@ -399,5 +430,21 @@ mod tests {
         v6[42..44].copy_from_slice(&PORT.to_be_bytes());
         assert_eq!(tcp_ends(&v6).unwrap().1, SocketAddr::from((me6, PORT)));
         assert_eq!(tcp_ends(&[0x45, 0]), None, "too short");
+    }
+
+    #[test]
+    fn files_never_fill_the_disk() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(room((0, 500 * GB)), MOST_BYTES);
+        assert_eq!(room((MOST_BYTES - GB, 500 * GB)), GB);
+        assert_eq!(room((0, KEEP_FREE + GB)), GB);
+        assert_eq!(room((0, GB)), 0);
+        assert_eq!(room((MOST_BYTES + GB, 500 * GB)), 0);
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join(".a.partial"), [0; 5]).unwrap();
+        std::fs::write(folder.path().join("b"), [0; 7]).unwrap();
+        let (used, free) = sizes(folder.path()).unwrap();
+        assert_eq!(used, 12);
+        assert!(free > 0);
     }
 }

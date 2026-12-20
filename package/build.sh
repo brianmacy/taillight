@@ -39,6 +39,10 @@ fi
 VERSION=$(sed -nE '/^\[workspace.package\]/,/^\[/s/^version = "(.*)"/\1/p' Cargo.toml)
 
 cargo build ${FLAGS[@]+"${FLAGS[@]}"} --locked -p taillight-app -p taillight-tunnel
+# deny.toml leaves out an advisory that is only about Intel.
+for program in taillight taillight-tunnel; do
+    [[ $(lipo -archs "target/$PROFILE/$program") == arm64 ]] || { echo "$program is not for Apple silicon alone" >&2; exit 1; }
+done
 rm -rf "$APP" "$ENTITLEMENTS"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$EXT/Contents/MacOS" "$ENTITLEMENTS"
 cp "target/$PROFILE/taillight" "$APP/Contents/MacOS/Taillight"

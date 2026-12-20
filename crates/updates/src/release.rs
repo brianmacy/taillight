@@ -1,6 +1,6 @@
 //! What GitHub says about the latest release, and getting its disk image.
 
-use std::{fs, path::Path};
+use std::{fs, io::Read, path::Path};
 
 use serde::Deserialize;
 
@@ -166,13 +166,23 @@ pub(crate) fn download(
 
 /// Only catches a broken download: whoever could change the image could change GitHub's answer too.
 fn check_download(release: &Release, file: &Path) -> Result<(), String> {
-    let bytes = fs::read(file).map_err(at(file))?;
-    must(
-        bytes.len() as u64 == release.size,
-        "the download is incomplete",
-    )?;
-    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes);
-    let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let mut image = fs::File::open(file).map_err(at(file))?;
+    let size = image.metadata().map_err(at(file))?.len();
+    must(size == release.size, "the download is incomplete")?;
+    let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        match image.read(&mut buffer).map_err(at(file))? {
+            0 => break,
+            count => digest.update(&buffer[..count]),
+        }
+    }
+    let hex: String = digest
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     must(hex == release.sha256, "the download is damaged")
 }
 

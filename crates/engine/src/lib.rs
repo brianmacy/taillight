@@ -53,6 +53,9 @@ const TAILDROP_FOLDER: &str = "taildrop";
 const PEERAPI_PORTS: std::ops::Range<u16> = 20000..40000;
 /// Why a device whose node key has expired is not connected.
 const KEY_EXPIRED: &str = "this Mac's key has expired: sign in again";
+/// Why nothing is connected in a tailnet with Tailnet Lock (ADR 0004).
+const TAILNET_LOCK: &str = "this tailnet uses Tailnet Lock, which Taillight can't check yet, \
+    so it doesn't connect: use Tailscale's own app";
 /// How often the peers are read again; the fork has no netmap watch yet.
 const REFRESH: Duration = Duration::from_secs(5);
 /// How long a login request waits for the engine to reach control.
@@ -616,6 +619,7 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
     sign_in(shared).await?;
     // Signed in with the new key: control has moved the node to it.
     forget_old_node_key(&shared.state_dir);
+    refuse_tailnet_lock(shared).await?;
     let PacketTunnel {
         sender,
         mut receiver,
@@ -876,12 +880,32 @@ async fn follow_auth(shared: &Arc<Shared>) -> tailscale::Error {
     }
 }
 
+/// Stops the device if the tailnet uses Tailnet Lock: without checking its signatures, a control server that was
+/// broken into could add devices, which is what the tailnet's owner wants to rule out.
+async fn refuse_tailnet_lock(shared: &Shared) -> Result<(), String> {
+    let locked = shared.device.tailnet_lock().await;
+    if locked.map_err(|e| e.to_string())? != Some(true) {
+        return Ok(());
+    }
+    lock(&shared.sender).take();
+    if !shared.device.shutdown(Some(STOP_TIMEOUT)).await {
+        tracing::warn!("the device did not stop in time");
+    }
+    Err(TAILNET_LOCK.into())
+}
+
 /// Refreshes every few seconds and after each change of the settings.
 async fn keep_current(shared: Arc<Shared>) {
     loop {
         tokio::select! {
             () = shared.refresh.notified() => {}
             () = tokio::time::sleep(REFRESH) => {}
+        }
+        if let Err(message) = refuse_tailnet_lock(&shared).await {
+            // The tunnel's routes stay, so that nothing leaves another way than was asked for.
+            tracing::error!(%message, "the engine stopped");
+            shared.phase.send_replace(Phase::Failed(message));
+            return;
         }
         if let Err(message) = stop_unwanted_taildrop(&shared).await {
             tracing::warn!(%message, "Taildrop was not stopped");
