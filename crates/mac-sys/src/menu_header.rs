@@ -43,7 +43,7 @@ const INSET: f64 = 2.0;
 const GRAPH_GAP: f64 = 5.0;
 const GRAPH: f64 = 16.0;
 const GRAPH_SECONDS: u64 = 60;
-const RATES: f64 = 182.0;
+const RATES: f64 = 146.0;
 /// The least top of the graph's scale in Mbit/s, so that a trickle does not look like a flood.
 const LEAST_PEAK: f64 = 1.0;
 
@@ -369,7 +369,7 @@ impl HeaderView {
     pub(crate) fn show_traffic(&self, samples: Vec<Sample>, now: u64) {
         let parts = self.ivars();
         let figures = rates(&samples, now).map_or_else(String::new, |(received, sent)| {
-            format!("Received {received}  Sent {sent} Mbit/s")
+            format!("Rx {received}  Tx {sent} Mbit/s")
         });
         parts.rates.setStringValue(&NSString::from_str(&figures));
         parts.traffic.replace((samples, now));
