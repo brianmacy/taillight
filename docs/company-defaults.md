@@ -24,6 +24,8 @@ reasons are in [ADR 0010](adr/0010-company-defaults.md).
 3. Replace `TEAM_ID` with the team that signed your Taillight: `codesign -dv /Applications/Taillight.app 2>&1 | grep Team`.
 4. Give each `PayloadUUID` a new value from `uuidgen`.
 5. Upload the file to your MDM as a custom configuration profile and assign it.
+   In Mosyle: *Management > Manage macOS > Management Profiles > Certificates / Custom Profiles*, then add a profile with the
+   file and choose its devices. Assign it before the app, so that nobody is asked to approve the extension.
 
 With `exit_nodes` set to `["auto"]`, decide `when_no_exit_node` as well. Taillight's own default is `block`: while no exit node
 works, or none is shared with that person, their internet traffic stops. `direct` lets it go out without one.
