@@ -378,6 +378,7 @@ hysteresis from fixed series of pings (a brief better score never moves it; 30 a
   domain, the split-DNS domains (`Routes`) and the reverse zones `64.100.in-addr.arpa` … and `0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa`;
   everything else stays with the Mac's own resolvers. All names (`""`) only when the tailnet sets global resolvers
   ("override local DNS") or an exit node is on, so DNS goes where the traffic goes. Search domains: the tailnet's `Domains`.
+  They are match domains too, also next to `""`: macOS searches only those for ordinary queries, so short names need them.
 - **Answers.** Names of the tailnet (self, peers, `ExtraRecords`): A, AAAA, and PTR for their addresses; NXDOMAIN for other names
   in the tailnet's domain. Split-DNS domains and everything else are forwarded: to the route's or the global resolvers, or, with an
   exit node and no global resolvers, to the exit node's DNS (task 5.4). A route with no resolvers (`Routes` value empty or nil)

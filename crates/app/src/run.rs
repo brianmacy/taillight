@@ -211,7 +211,15 @@ pub(crate) fn ask(manager: &Manager, request: &Request) -> Result<Response, Stri
 }
 
 pub(crate) fn ask_status(manager: &Manager) -> Result<Status, String> {
-    match ask(manager, &Request::Status)? {
+    let answer = ask(manager, &Request::Status).or_else(|error| {
+        if manager.status() != VpnStatus::Connected {
+            return Err(error);
+        }
+        // macOS at times drops a message that crosses one of the app's.
+        std::thread::sleep(Duration::from_millis(200));
+        ask(manager, &Request::Status)
+    });
+    match answer? {
         Response::Status(status) => Ok(*status),
         Response::Error { message } => Err(message),
         other => Err(format!("unexpected answer: {other:?}")),

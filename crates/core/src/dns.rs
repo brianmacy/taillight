@@ -111,8 +111,14 @@ impl TailnetDns {
     /// What macOS is told: ask MagicDNS's addresses for the tailnet's domains, or for every name.
     /// `None` if there is nothing for the tunnel to answer.
     pub fn settings(&self, exit_node: bool, exit_node_resolvers: &[IpAddr]) -> Option<DnsSettings> {
+        let search_domains: Vec<String> =
+            self.search_domains.iter().map(|d| normalize(d)).collect();
         let match_domains = if self.takes_all_names(exit_node, exit_node_resolvers) {
-            vec![String::new()]
+            // macOS searches the tunnel's search domains only for queries bound to its interface. Match
+            // domains it searches for all, so that short names resolve, but `""` names none.
+            let mut domains = vec![String::new()];
+            domains.extend(search_domains.iter().cloned());
+            domains
         } else {
             let mut domains: Vec<String> = self.routes.keys().map(|d| normalize(d)).collect();
             domains.extend(self.magic_domains());
@@ -126,7 +132,7 @@ impl TailnetDns {
         Some(DnsSettings {
             servers: vec![MAGIC_DNS_V4.into(), MAGIC_DNS_V6.into()],
             match_domains,
-            search_domains: self.search_domains.iter().map(|d| normalize(d)).collect(),
+            search_domains,
         })
     }
 
@@ -219,10 +225,10 @@ mod tests {
     #[test]
     fn an_exit_node_takes_every_name() {
         let settings = tailnet().settings(true, &QUAD9).unwrap();
-        assert_eq!(settings.match_domains, [""]);
+        assert_eq!(settings.match_domains, ["", "example.ts.net"]);
         // With nowhere to send them, they stay with the Mac's own resolvers.
         let settings = tailnet().settings(true, &[]).unwrap();
-        assert_ne!(settings.match_domains, [""]);
+        assert!(!settings.match_domains.contains(&String::new()));
     }
 
     #[test]
@@ -231,7 +237,10 @@ mod tests {
             resolvers: vec![resolver("1.1.1.1:53")],
             ..tailnet()
         };
-        assert_eq!(dns.settings(false, &[]).unwrap().match_domains, [""]);
+        assert_eq!(
+            dns.settings(false, &[]).unwrap().match_domains,
+            ["", "example.ts.net"]
+        );
     }
 
     #[test]
@@ -246,7 +255,10 @@ mod tests {
             resolvers: vec![https.clone()],
             ..tailnet()
         };
-        assert_eq!(dns.settings(false, &[]).unwrap().match_domains, [""]);
+        assert_eq!(
+            dns.settings(false, &[]).unwrap().match_domains,
+            ["", "example.ts.net"]
+        );
         assert_eq!(
             dns.upstream("www.apple.com", false, &[]),
             Upstream::Resolvers(&[https])
