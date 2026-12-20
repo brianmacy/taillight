@@ -28,6 +28,7 @@ Taillight to Applications, open it, and choose *Install* in its menu. What is st
 | [0006](docs/adr/0006-speed.md) | Speed against the official app |
 | [0007](docs/adr/0007-exit-node-failover.md) | Exit nodes in order of preference, `auto`, and fail-over |
 | [0010](docs/adr/0010-company-defaults.md) | Company defaults from MDM |
+| [0011](docs/adr/0011-message-versions.md) | Apps and tunnels of neighbouring versions understand each other |
 
 ## Building
 

@@ -105,19 +105,22 @@ impl Client {
 
     /// Taillight's status: its state, this Mac, the other devices and their users.
     pub fn status(&self) -> Result<Status, Error> {
-        let request = ipc::encode(&Request::Status);
-        let answer = match &self.target {
+        let answer = ipc::ask(&Request::Status, |message| match &self.target {
             Target::Service {
-                name,
-                requirement,
-                cli,
-            } => match xpc::ask(name, requirement, &request, self.timeout) {
-                Err(XpcError::Unavailable) => return ask_cli(cli, requirement, self.timeout),
-                other => other,
+                name, requirement, ..
+            } => Ok(xpc::ask(name, requirement, message, self.timeout)?),
+            Target::Endpoint(endpoint) => Ok(endpoint.ask(message, self.timeout)?),
+        });
+        if let (
+            Err(Error::Unavailable),
+            Target::Service {
+                requirement, cli, ..
             },
-            Target::Endpoint(endpoint) => endpoint.ask(&request, self.timeout),
-        }?;
-        match ipc::decode(&answer)? {
+        ) = (&answer, &self.target)
+        {
+            return ask_cli(cli, requirement, self.timeout);
+        }
+        match answer? {
             Response::Status(status) => Ok(*status),
             Response::Error { message } => Err(Error::Refused(message)),
             other => Err(Error::Unreadable(format!("not a status: {other:?}"))),
@@ -241,7 +244,7 @@ pub mod testing {
                         message: e.to_string(),
                     },
                 };
-                ipc::encode(&response)
+                ipc::answer(message, &response)
             }))
         }
 

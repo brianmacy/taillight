@@ -328,7 +328,7 @@ impl Engine {
                 }
             }
         };
-        ipc::encode(&response)
+        ipc::answer(message, &response)
     }
 
     fn answer(&self, request: Request) -> Response {

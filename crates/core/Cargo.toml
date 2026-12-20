@@ -19,3 +19,5 @@ thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# The last release that speaks the message version before ours: see `ipc::VERSION`.
+previous = { package = "taillight-core", git = "https://github.com/brianmacy/taillight", tag = "client-0.1.0" }

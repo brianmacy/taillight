@@ -345,8 +345,7 @@ pub(crate) fn installed() -> Result<Manager, String> {
 }
 
 pub(crate) fn ask(manager: &Manager, request: &Request) -> Result<Response, String> {
-    let answer = manager.send(&ipc::encode(request))?;
-    ipc::decode(&answer).map_err(|e| e.to_string())
+    ipc::ask(request, |message| manager.send(message))
 }
 
 /// Asks for something that changes nothing, so it can be asked again.

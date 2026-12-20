@@ -5,9 +5,18 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-/// The version of these messages. A side refuses a message of another version, so an app and a
-/// tunnel of different builds fail clearly instead of misreading each other.
+/// The version of these messages. The tunnel and the apps that ask it, such as Porthole, are updated at different
+/// times, so each side also reads the version before, [`OLDEST`], and an answer has the version of its question.
+///
+/// When something changes (ADR 0011):
+/// - Only a change that the version before can't read raises this: a request taken out, a field taken out or with
+///   another meaning, a new value of [`State`]. Then `answer` has to say it in the old way to an old question.
+/// - A new field does not: it gets `#[serde(default)]`, and old readers skip it.
+/// - The tests talk to the real code of the version before.
 pub const VERSION: u32 = 3;
+
+/// The oldest version that is still read and answered.
+pub const OLDEST: u32 = VERSION - 1;
 
 /// The extension's Mach service, after the team id and a dot: other apps of the team ask it for the status.
 pub const SERVICE: &str = "com.brianmacy.taillight.tunnel";
@@ -314,20 +323,55 @@ pub enum IpcError {
     /// Larger than [`MAX_MESSAGE`].
     #[error("the message has {0} bytes; at most {MAX_MESSAGE} are read")]
     TooLarge(usize),
-    /// From a build that speaks another version.
-    #[error("the message is of version {0}, this build speaks {VERSION}; update the app")]
+    /// From a build that speaks a version this one does not.
+    #[error(
+        "the message is of version {0}, this build reads {OLDEST} to {VERSION}; update the older app"
+    )]
     Version(u32),
     /// Not a message of the expected shape.
     #[error("the message can't be read: {0}")]
     Malformed(String),
 }
 
-/// Writes a message.
+impl From<IpcError> for String {
+    fn from(e: IpcError) -> String {
+        e.to_string()
+    }
+}
+
+/// Writes a message in the newest version.
 pub fn encode<T: Serialize>(body: &T) -> Vec<u8> {
-    let envelope = Envelope {
-        version: VERSION,
-        body,
+    encode_as(VERSION, body)
+}
+
+/// Writes the answer to the message `question`, in its version if this build speaks it.
+pub fn answer(question: &[u8], response: &Response) -> Vec<u8> {
+    let version = version(question).ok().filter(|v| is_read(*v));
+    encode_as(version.unwrap_or(VERSION), response)
+}
+
+/// Sends `request` with `send` and reads the answer. A side that refuses it because it only speaks the version before
+/// is asked again in that.
+pub fn ask<E: From<IpcError>>(
+    request: &Request,
+    mut send: impl FnMut(&[u8]) -> Result<Vec<u8>, E>,
+) -> Result<Response, E> {
+    let first = send(&encode(request))?;
+    let theirs = version(&first)?;
+    let answer = if theirs < VERSION && is_read(theirs) {
+        send(&encode_as(theirs, request))?
+    } else {
+        first
     };
+    Ok(decode(&answer)?)
+}
+
+fn is_read(version: u32) -> bool {
+    (OLDEST..=VERSION).contains(&version)
+}
+
+fn encode_as<T: Serialize>(version: u32, body: &T) -> Vec<u8> {
+    let envelope = Envelope { version, body };
     match serde_json::to_vec(&envelope) {
         Ok(bytes) => bytes,
         // Our types have string keys and no maps of other keys, so this does not happen.
@@ -335,8 +379,8 @@ pub fn encode<T: Serialize>(body: &T) -> Vec<u8> {
     }
 }
 
-/// Reads a message, checking its size and version first.
-pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, IpcError> {
+/// The version of a message, after checking its size.
+fn version(bytes: &[u8]) -> Result<u32, IpcError> {
     if bytes.len() > MAX_MESSAGE {
         return Err(IpcError::TooLarge(bytes.len()));
     }
@@ -346,7 +390,13 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, IpcError> {
     }
     let VersionOnly { version } =
         serde_json::from_slice(bytes).map_err(|e| IpcError::Malformed(e.to_string()))?;
-    if version != VERSION {
+    Ok(version)
+}
+
+/// Reads a message, checking its size and version first.
+pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, IpcError> {
+    let version = version(bytes)?;
+    if !is_read(version) {
         return Err(IpcError::Version(version));
     }
     let envelope: Envelope<T> =
@@ -491,13 +541,130 @@ mod tests {
     }
 
     #[test]
-    fn another_version_is_refused() {
-        let other = VERSION + 1;
-        let bytes = format!(r#"{{"version": {other}, "request": "status"}}"#);
+    fn versions_that_are_not_read_are_refused() {
+        for other in [OLDEST - 1, VERSION + 1] {
+            let bytes = format!(r#"{{"version": {other}, "request": "status"}}"#);
+            assert!(matches!(
+                decode::<Request>(bytes.as_bytes()),
+                Err(IpcError::Version(v)) if v == other
+            ));
+            // The refusal is in a version that this build speaks.
+            let refusal = answer(bytes.as_bytes(), &Response::Ok);
+            assert_eq!(version(&refusal).unwrap(), VERSION);
+        }
+    }
+
+    /// A status with everything in it that this version can say.
+    fn full_status() -> Status {
+        Status {
+            state: State::Running,
+            this_device: Some(device("macbook")),
+            peers: vec![device("mini")],
+            exit_node: Some("mini".into()),
+            exit_node_id: Some("nmini".into()),
+            exit_candidates: vec![ExitCandidate {
+                id: "nmini".into(),
+                automatic: true,
+                ..Default::default()
+            }],
+            users: vec![User {
+                id: 7,
+                login_name: "me@example.com".into(),
+                display_name: "Me".into(),
+            }],
+            magic_dns_suffix: "example.ts.net".into(),
+            inbox: vec![InboxFile {
+                name: "a.txt".into(),
+                sender: "phone".into(),
+                bytes: 3,
+            }],
+            dns_unusable: true,
+            ..Status::default()
+        }
+    }
+
+    #[test]
+    fn the_previous_version_is_what_the_tests_talk_to() {
+        assert_eq!(previous::ipc::VERSION, OLDEST);
+    }
+
+    #[test]
+    fn an_app_of_the_previous_version_reads_our_answers() {
+        use previous::ipc as old;
+        let question = old::encode(&old::Request::Status);
+        assert_eq!(decode::<Request>(&question).unwrap(), Request::Status);
+        let bytes = answer(&question, &Response::Status(Box::new(full_status())));
+        let Ok(old::Response::Status(read)) = old::decode(&bytes) else {
+            panic!("{:?}", old::decode::<old::Response>(&bytes))
+        };
+        assert_eq!(read.state, old::State::Running);
+        assert_eq!(read.peers[0].name, "mini");
+        assert_eq!(read.this_device.unwrap().name, "macbook");
+        assert_eq!(read.users[0].login_name, "me@example.com");
+        // Also why there is none.
+        let why = Response::Error {
+            message: "no engine".into(),
+        };
         assert!(matches!(
-            decode::<Request>(bytes.as_bytes()),
-            Err(IpcError::Version(v)) if v == other
+            old::decode(&answer(&question, &why)).unwrap(),
+            old::Response::Error { message } if message == "no engine"
         ));
+        // Every state.
+        for state in [
+            State::NoState,
+            State::NeedsLogin,
+            State::NeedsMachineAuth,
+            State::Starting,
+            State::Running,
+            State::Stopped,
+        ] {
+            let status = Status {
+                state,
+                ..full_status()
+            };
+            let bytes = answer(&question, &Response::Status(Box::new(status)));
+            assert!(old::decode::<old::Response>(&bytes).is_ok(), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn we_read_a_tunnel_of_the_previous_version() {
+        use previous::ipc as old;
+        let mut asked = 0;
+        let response = ask::<IpcError>(&Request::Status, |question| {
+            asked += 1;
+            // As that version's tunnel does it.
+            let response = match old::decode::<old::Request>(question) {
+                Ok(old::Request::Status) => old::Response::Status(Box::new(old::Status {
+                    state: old::State::Running,
+                    peers: vec![old::Device {
+                        name: "mini".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })),
+                Ok(other) => panic!("{other:?}"),
+                Err(e) => old::Response::Error {
+                    message: e.to_string(),
+                },
+            };
+            Ok(old::encode(&response))
+        });
+        let Response::Status(status) = response.unwrap() else {
+            panic!("no status")
+        };
+        assert_eq!((status.state, asked), (State::Running, 2));
+        assert_eq!(status.peers[0].name, "mini");
+    }
+
+    #[test]
+    fn our_own_version_is_asked_once() {
+        let mut asked = 0;
+        let response = ask::<IpcError>(&Request::Login, |question| {
+            asked += 1;
+            Ok(answer(question, &Response::Ok))
+        });
+        assert_eq!((response.unwrap(), asked), (Response::Ok, 1));
     }
 
     #[test]

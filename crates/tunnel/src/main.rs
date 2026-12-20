@@ -61,14 +61,18 @@ impl Handler {
     fn read_only(&self, message: &[u8]) -> Vec<u8> {
         match ipc::decode::<Request>(message) {
             Ok(request) if request.reads_only() => self.message(message.to_vec()),
-            Ok(request) => ipc::encode(&Response::Error {
-                message: format!("`{}` is for the Taillight app only", request.name()),
-            }),
-            Err(e) => ipc::encode(&Response::Error {
-                message: e.to_string(),
-            }),
+            Ok(request) => refuse(
+                message,
+                format!("`{}` is for the Taillight app only", request.name()),
+            ),
+            Err(e) => refuse(message, e.to_string()),
         }
     }
+}
+
+/// The answer to `question` that says why there is no other.
+fn refuse(question: &[u8], why: String) -> Vec<u8> {
+    ipc::answer(question, &Response::Error { message: why })
 }
 
 /// The Mach service, for the life of the process.
@@ -135,15 +139,17 @@ impl TunnelHandler for Handler {
         let answer = catch_unwind(AssertUnwindSafe(|| {
             match &*self.engine.read().unwrap_or_else(PoisonError::into_inner) {
                 Some(engine) => engine.message(&message),
-                None => ipc::encode(&Response::Error {
-                    message: "the tunnel has no engine: it was stopped or did not start".into(),
-                }),
+                None => refuse(
+                    &message,
+                    "the tunnel has no engine: it was stopped or did not start".into(),
+                ),
             }
         }));
         answer.unwrap_or_else(|_| {
-            ipc::encode(&Response::Error {
-                message: "the tunnel failed while answering; see the system log".into(),
-            })
+            refuse(
+                &message,
+                "the tunnel failed while answering; see the system log".into(),
+            )
         })
     }
 

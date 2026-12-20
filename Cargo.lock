@@ -2476,7 +2476,7 @@ version = "0.1.1"
 dependencies = [
  "base64",
  "serde_json",
- "taillight-core",
+ "taillight-core 0.1.1",
  "taillight-mac-sys",
  "taillight-taildrop",
  "taillight-updates",
@@ -2489,9 +2489,22 @@ name = "taillight-client"
 version = "0.1.1"
 dependencies = [
  "serde_json",
- "taillight-core",
+ "taillight-core 0.1.1",
  "taillight-mac-sys",
  "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "taillight-core"
+version = "0.1.0"
+source = "git+https://github.com/brianmacy/taillight?tag=client-0.1.0#ce0a7795ca31f81166530049c37f6e949e91f529"
+dependencies = [
+ "ipnet",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "simple-dns",
  "thiserror",
 ]
 
@@ -2504,6 +2517,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "simple-dns",
+ "taillight-core 0.1.0",
  "tempfile",
  "thiserror",
 ]
@@ -2520,7 +2534,7 @@ dependencies = [
  "ipnet",
  "serde_json",
  "simple-dns",
- "taillight-core",
+ "taillight-core 0.1.1",
  "taillight-taildrop",
  "tailscale",
  "tempfile",
@@ -2551,7 +2565,7 @@ dependencies = [
  "objc2-service-management",
  "objc2-system-extensions",
  "objc2-user-notifications",
- "taillight-core",
+ "taillight-core 0.1.1",
  "thiserror",
 ]
 
@@ -2564,7 +2578,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "taillight-core",
+ "taillight-core 0.1.1",
  "tempfile",
  "tokio",
 ]
@@ -2574,7 +2588,7 @@ name = "taillight-tunnel"
 version = "0.1.1"
 dependencies = [
  "ipnet",
- "taillight-core",
+ "taillight-core 0.1.1",
  "taillight-engine",
  "taillight-mac-sys",
  "tracing",
