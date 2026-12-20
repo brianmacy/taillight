@@ -309,16 +309,20 @@ pub(crate) fn ask(manager: &Manager, request: &Request) -> Result<Response, Stri
     ipc::decode(&answer).map_err(|e| e.to_string())
 }
 
-pub(crate) fn ask_status(manager: &Manager) -> Result<Status, String> {
-    let answer = ask(manager, &Request::Status).or_else(|error| {
+/// Asks for something that changes nothing, so it can be asked again.
+fn ask_twice(manager: &Manager, request: &Request) -> Result<Response, String> {
+    ask(manager, request).or_else(|error| {
         if manager.status() != VpnStatus::Connected {
             return Err(error);
         }
         // macOS at times drops a message that crosses one of the app's.
         std::thread::sleep(Duration::from_millis(200));
-        ask(manager, &Request::Status)
-    });
-    match answer? {
+        ask(manager, request)
+    })
+}
+
+pub(crate) fn ask_status(manager: &Manager) -> Result<Status, String> {
+    match ask_twice(manager, &Request::Status)? {
         Response::Status(status) => Ok(*status),
         Response::Error { message } => Err(message),
         other => Err(format!("unexpected answer: {other:?}")),
@@ -327,7 +331,7 @@ pub(crate) fn ask_status(manager: &Manager) -> Result<Status, String> {
 
 /// The traffic's samples after `since`, in seconds since the epoch.
 pub(crate) fn ask_traffic(manager: &Manager, since: u64) -> Result<Vec<Sample>, String> {
-    match ask(manager, &Request::Traffic { since })? {
+    match ask_twice(manager, &Request::Traffic { since })? {
         Response::Traffic { samples } => Ok(samples),
         Response::Error { message } => Err(message),
         other => Err(format!("unexpected answer: {other:?}")),
