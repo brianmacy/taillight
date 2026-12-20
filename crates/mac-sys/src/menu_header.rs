@@ -285,13 +285,14 @@ fn draw_traffic(frame: NSRect, samples: &[Sample], now: u64, highlighted: bool) 
         NSRectFill(NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)));
     };
     let white = NSColor::selectedMenuItemTextColor();
-    let (up, down, line) = if highlighted {
-        (white.clone(), white.clone(), white)
+    let (up, down) = if highlighted {
+        // Both are white, and the gap between them keeps them apart.
+        (white.clone(), white)
     } else {
-        (BLUE.color(), YELLOW.color(), NSColor::separatorColor())
+        NSColor::separatorColor().setFill();
+        fill(frame.origin.x, zero, frame.size.width, 1.0);
+        (BLUE.color(), YELLOW.color())
     };
-    line.setFill();
-    fill(frame.origin.x, zero, frame.size.width, 1.0);
     let step = frame.size.width / GRAPH_SECONDS as f64;
     for sample in samples {
         let age = now.saturating_sub(sample.at);
