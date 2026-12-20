@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PayloadType</key>
+    <string>Configuration</string>
+    <key>PayloadVersion</key>
+    <integer>1</integer>
+    <key>PayloadIdentifier</key>
+    <string>com.example.taillight</string>
+    <key>PayloadUUID</key>
+    <string>00000000-0000-4000-8000-000000000001</string>
+    <key>PayloadDisplayName</key>
+    <string>Taillight</string>
+    <key>PayloadScope</key>
+    <string>System</string>
+    <key>PayloadContent</key>
+    <array>
+        <dict>
+            <key>PayloadType</key>
+            <string>com.apple.ManagedClient.preferences</string>
+            <key>PayloadVersion</key>
+            <integer>1</integer>
+            <key>PayloadIdentifier</key>
+            <string>com.example.taillight.defaults</string>
+            <key>PayloadUUID</key>
+            <string>00000000-0000-4000-8000-000000000002</string>
+            <key>PayloadDisplayName</key>
+            <string>Taillight's defaults</string>
+            <key>PayloadContent</key>
+            <dict>
+                <key>com.brianmacy.taillight</key>
+                <dict>
+                    <key>Forced</key>
+                    <array>
+                        <dict>
+                            <key>mcx_preference_settings</key>
+                            <dict>
+                                <key>Defaults</key>
+                                <string>{ "bypass": ["local", "17.0.0.0/8"] }</string>
+                            </dict>
+                        </dict>
+                    </array>
+                </dict>
+            </dict>
+        </dict>
+        <dict>
+            <key>PayloadType</key>
+            <string>com.apple.system-extension-policy</string>
+            <key>PayloadVersion</key>
+            <integer>1</integer>
+            <key>PayloadIdentifier</key>
+            <string>com.example.taillight.extension</string>
+            <key>PayloadUUID</key>
+            <string>00000000-0000-4000-8000-000000000003</string>
+            <key>PayloadDisplayName</key>
+            <string>Taillight's system extension</string>
+            <key>AllowedSystemExtensions</key>
+            <dict>
+                <key>TEAM_ID</key>
+                <array>
+                    <string>com.brianmacy.taillight.tunnel</string>
+                </array>
+            </dict>
+        </dict>
+    </array>
+</dict>
+</plist>

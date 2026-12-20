@@ -6,10 +6,11 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
+        atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use objc2::{
@@ -42,6 +43,12 @@ pub use crate::{firefly::Icon, menu_header::Header};
 
 /// How often the menu asks for the state.
 const REFRESH: Duration = Duration::from_secs(2);
+/// And while it is open, when it also shows the traffic of each second.
+const REFRESH_OPEN: Duration = Duration::from_secs(1);
+/// The seconds of traffic that the menu asks for.
+const TRAFFIC: u64 = 60;
+/// Whether the menu is open.
+static OPEN: AtomicBool = AtomicBool::new(false);
 
 /// What the menu shows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -174,11 +181,16 @@ define_class!(
         #[unsafe(method(menuWillOpen:))]
         fn menu_will_open(&self, _menu: &NSMenu) {
             self.ivars().open.set(true);
+            OPEN.store(true, Ordering::Relaxed);
+            // For the traffic, at once. Without a receiver the app is quitting.
+            let _ = self.ivars().changed.send(());
         }
 
         #[unsafe(method(menuDidClose:))]
         fn menu_did_close(&self, _menu: &NSMenu) {
             self.ivars().open.set(false);
+            OPEN.store(false, Ordering::Relaxed);
+            self.ivars().header.fit();
             // Nothing says so otherwise, and it would open highlighted the next time.
             self.ivars().header.highlight(false);
         }
@@ -279,14 +291,31 @@ pub fn run(handler: impl MenuHandler) -> ! {
     thread::spawn(move || {
         loop {
             let state = handler.state();
+            let running = state.header.graph;
             on_main(move |main| show(main, &state));
+            let open = OPEN.load(Ordering::Relaxed);
+            if open && running {
+                show_traffic(&*handler);
+            }
             // Sooner when something changed; several changes at once are one.
-            let _ = changes.recv_timeout(REFRESH);
+            let _ = changes.recv_timeout(if open { REFRESH_OPEN } else { REFRESH });
             while changes.try_recv().is_ok() {}
         }
     });
     app.run();
     std::process::exit(0)
+}
+
+/// Asks for the last minute's traffic and puts it into the menu.
+pub(crate) fn show_traffic(handler: &dyn MenuHandler) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    // After a question that got lost the last answer stays; its figures go once they are old.
+    let Ok(samples) = handler.samples(now.saturating_sub(TRAFFIC)) else {
+        return;
+    };
+    on_main(move |_| with_ui(|ui| ui.header.show_traffic(samples, now)));
 }
 
 /// Puts the item into the menu bar, with an empty menu that copies to `pasteboard`. What is received says that the state changed.
@@ -300,7 +329,7 @@ pub(crate) fn start(
         .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let (changed, changes) = channel();
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
-    let header = HeaderView::new(main, |on| {
+    let turn = |on| {
         with_ui(|ui| {
             ui.target.perform(if on {
                 MenuAction::Connect
@@ -308,7 +337,12 @@ pub(crate) fn start(
                 MenuAction::Disconnect
             });
         });
-    });
+    };
+    let open_traffic = || {
+        with_ui(|ui| ui.menu.cancelTracking());
+        on_main(|_| with_ui(|ui| ui.target.perform(MenuAction::Traffic)));
+    };
+    let header = HeaderView::new(main, turn, open_traffic);
     let target = Target::new(
         main,
         Clicks {
@@ -381,7 +415,8 @@ pub(crate) fn show(main: MainThreadMarker, state: &MenuState) {
             button.setTitle(&NSString::from_str(title));
         }
         // An open menu measures a view again only when its item comes back, which also ends the highlight.
-        if ui.header.show(&state.header) && ui.target.ivars().open.get() {
+        let open = ui.target.ivars().open.get();
+        if ui.header.show(&state.header, open) && open {
             ui.header_item.setHidden(true);
             ui.header_item.setHidden(false);
             ui.header.highlight(false);

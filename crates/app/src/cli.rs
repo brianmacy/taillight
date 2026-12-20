@@ -28,7 +28,8 @@ usage: taillight <command>
   bypass remove ENTRY
   bypass reload      apply the settings file after editing it by hand
   routes on|off      use other devices' subnet routes
-  dns on|off         use the tailnet's DNS settings
+  dns on|off         use the tailnet's DNS settings and MagicDNS; off only to find a fault
+  defaults           the defaults your company set with MDM, or why they are not used
   login-item on|off  open the menu bar app at login
   file cp FILE... DEVICE  send files to one of your devices (Taildrop)
   file targets       the devices files can be sent to
@@ -67,6 +68,8 @@ pub enum Command {
     Routes(bool),
     /// Use the tailnet's DNS settings, or not.
     Dns(bool),
+    /// Show the company's defaults.
+    Defaults,
     /// Open the menu bar app at login, or not.
     LoginItem(bool),
     /// Send files to a device.
@@ -135,6 +138,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             Ok(Command::Routes(on_off(word) == Some(true)))
         }
         ["dns", word] if on_off(word).is_some() => Ok(Command::Dns(on_off(word) == Some(true))),
+        ["defaults"] => Ok(Command::Defaults),
         ["login-item", word] if on_off(word).is_some() => {
             Ok(Command::LoginItem(on_off(word) == Some(true)))
         }

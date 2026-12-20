@@ -26,6 +26,7 @@ Nothing has run on a tailnet yet: first light needs a notarized build, see [ADR 
 | [0005](docs/adr/0005-rollout.md) | The MacBook first, the mini last |
 | [0006](docs/adr/0006-speed.md) | Speed against the official app |
 | [0007](docs/adr/0007-exit-node-failover.md) | Exit nodes in order of preference, `auto`, and fail-over |
+| [0010](docs/adr/0010-company-defaults.md) | Company defaults from MDM |
 
 ## Building
 
@@ -50,7 +51,7 @@ stapled: drag Taillight to Applications, open it, and choose *Install* in its me
 
 With no arguments `Taillight` is the menu bar app; it turns *Open at Login* on at its first start, so macOS opens it when you log in; after that only you change it, in Settings or with `taillight login-item on|off`. The menu bar icon is a firefly: it glows while connected, is crossed out while not, and is a red sign beside *Blocked* while Taillight blocks the internet.
 
-The menu starts with the state and a switch that connects and disconnects; a click, Return or Space turns it. *This Device* copies this Mac's addresses and names. *Exit Node* offers *Off*, *Automatic* and each device that can be one, with how it is doing. *(auto)* beside the one in use means that Taillight picked it. *Devices* lists the others in groups, each with the same things to copy and *Send File…* if it takes files. *Show Traffic* opens the graph. *Settings…* has Open at Login, the network's DNS, subnet routes, the bypass list (*Skip the Exit Node*), the account and *Sign Out…*. While no exit node works and Taillight blocks the internet, Notification Center says so once, and *Turn Off Exit Node* comes first in the menu. The menu says when this Mac's sign-in expires within two weeks; *Sign In…* signs in again once it has. When something fails, the menu says what to do, and the system log says why (category `menu`).
+The menu starts with the state and a switch that connects and disconnects; a click, Return or Space turns it. Below it a small graph shows the last minute's traffic, received upwards and sent downwards, with the current rates beside it; a click on it opens the traffic window. *This Device* copies this Mac's addresses and names. *Exit Node* offers *Off*, *Automatic* and each device that can be one, with how it is doing. *(auto)* beside the one in use means that Taillight picked it. *Devices* lists the others in groups, each with the same things to copy and *Send File…* if it takes files. *Show Traffic* opens the graph. *Settings…* has two tabs. *General* has Open at Login, subnet routes, the account and *Sign Out…*. *Exit Nodes* has the exit node, whether Taillight may move to a better one, what happens while none works, and the bypass list (*Skip the Exit Node*); what counts only with an exit node is disabled without one. While no exit node works and Taillight blocks the internet, Notification Center says so once, and *Turn Off Exit Node* comes first in the menu. The menu says when this Mac's sign-in expires within two weeks; *Sign In…* signs in again once it has. When something fails, the menu says what to do, and the system log says why (category `menu`).
 
 With a command it is the command line, for example
 `/Applications/Taillight.app/Contents/MacOS/Taillight status`:
@@ -73,14 +74,16 @@ bypass add ENTRY   add a network (17.0.0.0/8, 2620:149::/32) or `local`
 bypass remove ENTRY
 bypass reload      apply the settings file after editing it by hand
 routes on|off      use other devices' subnet routes
-dns on|off         use the tailnet's DNS settings and MagicDNS
+dns on|off         use the tailnet's DNS settings and MagicDNS; off only to find a fault
+defaults           the defaults your company set with MDM, or why they are not used
 login-item on|off  open the menu bar app at login
 file cp FILE... DEVICE  send files to one of your devices (Taildrop)
 file targets       the devices files can be sent to now
 version            this build's version
 ```
 
-Settings live in `~/Library/Application Support/Taillight/settings.yaml`; see [config/defaults.yaml](config/defaults.yaml).
+Settings live in `~/Library/Application Support/Taillight/settings.yaml`, which holds only what you changed; the rest comes from
+your company's defaults, if it set any ([how](docs/company-defaults.md)), and from [config/defaults.yaml](config/defaults.yaml).
 
 **Taildrop.** While the menu bar app runs and Taillight is connected, your own devices can send files to this Mac: they land
 in `taildrop_folder` (`~/Downloads` unless set; `""` takes none) under their own name, or `name (1).ext` if it is taken, and

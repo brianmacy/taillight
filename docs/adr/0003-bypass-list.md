@@ -5,10 +5,11 @@
 ## Decision
 
 While an exit node is on, traffic to the addresses on the **bypass list** goes out directly, not through the exit node. The list
-holds IPv4 and IPv6 CIDRs and the word `local`. It is stored in `settings.yaml` and edited in the app or with the CLI.
+holds IPv4 and IPv6 CIDRs and the word `local`. It is edited in the app or with the CLI. These are the defaults; `settings.yaml` holds
+what the user changed, and a company can set its own defaults ([ADR 0010](0010-company-defaults.md)).
 
 ```yaml
-# ~/Library/Application Support/Taillight/settings.yaml
+# config/defaults.yaml
 exit_nodes: []           # names or tailnet addresses, tried in order; auto for any other; ADR 0007
 when_no_exit_node: block # block or direct, while none of them is healthy
 auto_switch: when_idle   # when_idle or never: auto moves to a clearly better node
@@ -60,10 +61,10 @@ could send traffic out that the owner meant to keep in, or the other way round.
 
 ## Editing
 
-- **App:** *Settings → Bypass* shows the list with a field to add an entry, and checks it while typing. *Restore Apple ranges* adds
-  any of the four that are missing.
+- **App:** *Settings → Exit Nodes → Skip the Exit Node* shows the list; each entry is edited in place and checked when it is entered.
 - **CLI:** `taillight bypass list`, `taillight bypass add 17.0.0.0/8`, `taillight bypass remove 17.0.0.0/8`.
-- **The file** may be edited by hand. The app reads it again at start, and with `taillight bypass reload`.
+- **The file** (`~/Library/Application Support/Taillight/settings.yaml`) may be edited by hand. The app reads it again at start, and
+  with `taillight bypass reload`.
 - Every change is written to the YAML file in one step (a new file, then renamed), then into the VPN configuration, then sent to
   the tunnel, which sets its routes again. Connections already open are not interrupted.
 

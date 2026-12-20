@@ -1,0 +1,33 @@
+# Setting Taillight up for a company
+
+An MDM can give everyone's Taillight its defaults and approve its system extension. People can still change every setting. The
+reasons are in [ADR 0010](adr/0010-company-defaults.md).
+
+1. Copy [company-defaults.example.mobileconfig](company-defaults.example.mobileconfig).
+2. Change the document under `Defaults`. It is YAML or JSON, with the names of [config/defaults.yaml](../config/defaults.yaml), and
+   needs only what you want to set:
+
+   | Name | Example | |
+   |---|---|---|
+   | `bypass` | `["local", "17.0.0.0/8"]` | goes directly while an exit node is on; replaces Taillight's list |
+   | `bypass_add`, `bypass_remove` | `["203.0.113.0/24"]` | changes Taillight's list instead |
+   | `exit_nodes` | `["auto"]` | exit nodes in order; `auto` is any that works, `[]` is none |
+   | `when_no_exit_node` | `"block"` | `block` or `direct`, while no exit node works |
+   | `auto_switch` | `"when_idle"` | `when_idle` or `never`: whether `auto` moves to a better one |
+   | `accept_routes` | `true` | use other devices' subnet routes |
+
+3. Replace `TEAM_ID` with the team that signed your Taillight: `codesign -dv /Applications/Taillight.app 2>&1 | grep Team`.
+4. Give each `PayloadUUID` a new value from `uuidgen`.
+5. Upload the file to your MDM as a custom configuration profile and assign it.
+
+Check it on one Mac:
+
+```bash
+/Applications/Taillight.app/Contents/MacOS/Taillight defaults
+```
+
+It prints the company's defaults, or why they are not used. Taillight takes a changed profile within a minute while its menu bar
+app runs. Each person still signs in.
+
+macOS accepts the part that approves the system extension only from an MDM. To try the defaults on a Mac without one, delete that
+part from your copy, open the file and install it in System Settings.

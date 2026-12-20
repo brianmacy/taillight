@@ -22,7 +22,7 @@ use objc2_foundation::{
 use crate::{
     firefly,
     menu_bar::{self, Icon, MenuEntry, MenuHandler, MenuState},
-    settings_window::{self, SettingsView},
+    settings_window::{self, Page, SettingsView},
     traffic_window,
     views::{MARGIN, TEXT, Weight, fill, label, on_main, stack},
     windows,
@@ -63,8 +63,8 @@ pub enum Shot {
     Menu(MenuState, Vec<Key>),
     /// The menu bar icon in each state, beside its name, in colour and as a template image.
     Icons,
-    /// The Settings window with this in it, after adding this entry to the list.
-    Settings(SettingsView, Option<String>),
+    /// This page of the Settings window with this in it, after adding this entry to the list.
+    Settings(SettingsView, Page, Option<String>),
     /// The question before signing out, over the Settings window with this in it.
     SignOut(SettingsView),
     /// The traffic window while the menu is in this state, reading out the moment this many seconds ago.
@@ -168,6 +168,9 @@ pub fn on_screen(
                         if !is_menu_open() {
                             return false;
                         }
+                        menu_bar::show_traffic(&*handler);
+                        // That the menu opened is no key's doing.
+                        while changes.try_recv().is_ok() {}
                         for key in &keys {
                             let key = *key;
                             let before = place();
@@ -205,13 +208,13 @@ pub fn on_screen(
                     thread::sleep(SETTLE);
                     and_wait(move |main| capture_front(main, &path));
                 }
-                Shot::Settings(view, add) => {
+                Shot::Settings(view, page, add) => {
                     let (source, path) = (handler.clone(), file(""));
                     and_wait(|main| {
                         settings_window::open(main, source, std::sync::mpsc::channel().0);
                     });
                     thread::sleep(SETTLE);
-                    and_wait(|_| settings_window::look_at(view));
+                    and_wait(move |_| settings_window::look_at(view, page));
                     if let Some(entry) = add {
                         and_wait(|_| settings_window::add_to_list(entry));
                     }
@@ -225,7 +228,7 @@ pub fn on_screen(
                     });
                     thread::sleep(SETTLE);
                     and_wait(|_| {
-                        settings_window::look_at(view);
+                        settings_window::look_at(view, Page::General);
                         settings_window::ask_to_sign_out();
                     });
                     // The sheet fades in after its window has dimmed.

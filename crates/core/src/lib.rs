@@ -5,6 +5,7 @@ pub mod bypass;
 pub mod dns;
 pub mod icmp;
 pub mod ipc;
+pub mod layer;
 pub mod login_offer;
 pub mod magic_dns;
 pub mod renew;

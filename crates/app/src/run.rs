@@ -3,6 +3,7 @@
 use std::{
     io,
     path::PathBuf,
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
@@ -10,13 +11,12 @@ use std::{
 use taillight_core::{
     Settings,
     ipc::{self, Request, Response, State, Status},
-    login_offer,
-    settings::LoadError,
-    taildrop,
+    layer::{self, Layer},
+    login_offer, taildrop,
     traffic::Sample,
 };
 use taillight_mac_sys::{
-    login_item,
+    company, login_item,
     system_extension::{self, Activation},
     vpn::{Manager, TUNNEL_ID, VpnStatus},
 };
@@ -24,6 +24,7 @@ use taillight_mac_sys::{
 use crate::{
     cli::{self, BypassCommand, Command},
     edit,
+    menu::{lock, log_failure},
 };
 
 /// The settings file, under the user's home.
@@ -36,6 +37,11 @@ pub(crate) const CONNECT_WAIT: Duration = Duration::from_secs(30);
 const LOGIN_WAIT: Duration = Duration::from_secs(10 * 60);
 /// How often to look again while waiting.
 const POLL: Duration = Duration::from_millis(500);
+/// How often the app looks for new company defaults.
+const FOLLOW: Duration = Duration::from_secs(60);
+
+/// Held while the settings are read, changed and written, so that two changes don't undo each other.
+pub(crate) static CHANGING: Mutex<()> = Mutex::new(());
 
 /// Runs `command` and returns the exit code, having printed any error.
 pub fn run(command: Command) -> i32 {
@@ -103,6 +109,23 @@ fn execute(command: Command) -> Result<(), String> {
             println!("Tailnet DNS {}", if on { "on" } else { "off" });
             Ok(())
         }
+        Command::Defaults => {
+            match company_text()? {
+                None => println!("No company defaults"),
+                Some(text) => {
+                    let (company, notices) = Layer::from_yaml(&text)
+                        .map_err(|e| format!("the company defaults are not used: {e}"))?;
+                    if let (.., Some(why)) = layer::merged(Some(&company), &own_layer()?) {
+                        return Err(format!("the company defaults are not used: {why}"));
+                    }
+                    print!("{}", company.to_yaml());
+                    for notice in notices {
+                        println!("# {notice}");
+                    }
+                }
+            }
+            Ok(())
+        }
         Command::LoginItem(on) => {
             login_item::set(on)?;
             println!("Open at Login {}", if on { "on" } else { "off" });
@@ -142,13 +165,86 @@ fn settings_path() -> Result<PathBuf, String> {
     Ok(PathBuf::from(home).join(SETTINGS_FILE))
 }
 
-/// The settings file, or the defaults if there is none yet.
-pub(crate) fn load_settings() -> Result<Settings, String> {
+/// What the user changed.
+fn own_layer() -> Result<Layer, String> {
     let path = settings_path()?;
-    match Settings::load(&path) {
-        Ok((settings, _)) => Ok(settings),
-        Err(LoadError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::defaults()),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+    Layer::load_own(&path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn company_text() -> Result<Option<String>, String> {
+    company::defaults().map_err(|e| format!("the company defaults can't be read: {e}"))
+}
+
+/// The company's defaults, if there are any.
+fn company_layer() -> Result<Option<Layer>, String> {
+    company_text()?
+        .map(|text| Layer::from_yaml(&text).map(|(layer, _)| layer))
+        .transpose()
+        .map_err(|e| e.to_string())
+}
+
+/// Logs why the company's defaults are not used, if that is new.
+fn not_used(why: Option<String>) {
+    static LAST: Mutex<Option<String>> = Mutex::new(None);
+    let mut last = lock(&LAST);
+    if *last != why
+        && let Some(why) = &why
+    {
+        log_failure("the company defaults are not used", why);
+    }
+    *last = why;
+}
+
+/// The settings, and those that they would be without the user's changes. With a mistake in the company's
+/// defaults none of them are used.
+fn settings_over_company(own: &Layer) -> (Settings, Settings) {
+    let (company, unread) = match company_layer() {
+        Ok(company) => (company, None),
+        Err(why) => (None, Some(why)),
+    };
+    let (settings, below, too_long) = layer::merged(company.as_ref(), own);
+    not_used(unread.or(too_long.map(|why| why.to_string())));
+    (settings, below)
+}
+
+/// The settings: what the user changed, over the company's defaults and Taillight's.
+pub(crate) fn load_settings() -> Result<Settings, String> {
+    Ok(settings_over_company(&own_layer()?).0)
+}
+
+/// Applies the company's defaults when they change, for as long as the app runs.
+pub(crate) fn follow_company() {
+    thread::spawn(|| {
+        // At the start too: they may have changed, or gone, while the app did not run.
+        let (mut applied, mut problem) = (None, None);
+        loop {
+            let company = Some(company_text());
+            if company != applied {
+                let failed = send_if_new().err();
+                if failed.is_none() {
+                    applied = company;
+                } else if failed != problem
+                    && let Some(why) = &failed
+                {
+                    log_failure("the company defaults were not applied", why);
+                }
+                problem = failed;
+            }
+            thread::sleep(FOLLOW);
+        }
+    });
+}
+
+/// Has the tunnel use the settings, if it does not yet. Before the installation there is no tunnel, and
+/// the installation takes the settings as they are then.
+fn send_if_new() -> Result<(), String> {
+    let _changing = lock(&CHANGING);
+    let settings = load_settings()?;
+    match Manager::load()? {
+        Some(manager) if manager.settings_yaml().as_deref() != Some(&settings.to_yaml()) => {
+            send(&settings)
+        }
+        _ => Ok(()),
     }
 }
 
@@ -190,13 +286,16 @@ pub(crate) fn offer_login() -> Result<(), String> {
     std::fs::write(&path, login_offer::to_yaml()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Writes down what the user changed.
 fn save_settings(settings: &Settings) -> Result<(), String> {
     let path = settings_path()?;
+    let own = own_layer()?;
+    let (before, below) = settings_over_company(&own);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    settings
-        .save(&path)
+    own.changed(&below, &before, settings)
+        .save_own(&path)
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -422,10 +521,15 @@ fn login() -> Result<(), String> {
     Ok(())
 }
 
-/// Checks the settings, writes the file, saves them into the VPN configuration and sends them to the tunnel if it is up.
+/// Checks the settings, writes down what changed, and has the tunnel use them.
 pub(crate) fn apply(settings: &Settings) -> Result<(), String> {
     let settings = edit::checked(settings)?;
     save_settings(&settings)?;
+    send(&settings)
+}
+
+/// Saves the settings into the VPN configuration and sends them to the tunnel if it is up.
+fn send(settings: &Settings) -> Result<(), String> {
     if let Some(manager) = Manager::load()? {
         let yaml = settings.to_yaml();
         manager.save(&yaml)?;

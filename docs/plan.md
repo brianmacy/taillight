@@ -70,7 +70,8 @@ Phases 1 and 2 do not depend on each other. Phase 3 needs both. Phase 5 needs ph
 | `config/defaults.yaml` | the settings of a new install (ADR 0003's example) |
 | `crates/core/Cargo.toml` | package `taillight-core` |
 | `crates/core/src/lib.rs` | module list, re-exports |
-| `crates/core/src/settings.rs` | `Settings`, YAML load/validate/save |
+| `crates/core/src/settings.rs` | `Settings`, as the tunnel gets them |
+| `crates/core/src/layer.rs` | `Layer`: what the user, the company or Taillight sets; YAML load/validate/save (ADR 0010) |
 | `crates/core/src/bypass.rs` | `BypassEntry`, parsing one entry |
 | `crates/core/src/routes.rs` | tailnet ranges, CIDR subtraction, `tunnel_routes` |
 

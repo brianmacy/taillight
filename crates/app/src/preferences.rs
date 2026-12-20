@@ -3,10 +3,11 @@
 use taillight_core::{
     Settings,
     ipc::{State, Status},
+    settings::{AUTO, AutoSwitch, WhenNoExitNode},
 };
 use taillight_mac_sys::{
     login_item,
-    settings_window::{Question, SettingsChange, SettingsSource, SettingsView},
+    settings_window::{ExitChoice, Question, SettingsChange, SettingsSource, SettingsView},
 };
 
 use crate::{
@@ -26,7 +27,7 @@ impl SettingsSource for AppMenu {
     }
 
     fn change(&self, change: SettingsChange) -> Result<Option<String>, String> {
-        let _changing = lock(&self.changing);
+        let _changing = lock(&run::CHANGING);
         // A sentence for people; why it failed goes to the system log.
         let or_say = |words: &'static str| {
             move |why: String| {
@@ -62,16 +63,38 @@ pub(crate) fn changed(
 ) -> Result<(Settings, Option<String>), String> {
     let settings = settings.clone();
     Ok(match change {
-        SettingsChange::Dns(accept_dns) => (
+        SettingsChange::Routes(accept_routes) => (
             Settings {
-                accept_dns,
+                accept_routes,
                 ..settings
             },
             None,
         ),
-        SettingsChange::Routes(accept_routes) => (
+        SettingsChange::ExitNodes(exit_nodes) => (
             Settings {
-                accept_routes,
+                exit_nodes,
+                ..settings
+            },
+            None,
+        ),
+        SettingsChange::MoveToBetter(on) => (
+            Settings {
+                auto_switch: if on {
+                    AutoSwitch::WhenIdle
+                } else {
+                    AutoSwitch::Never
+                },
+                ..settings
+            },
+            None,
+        ),
+        SettingsChange::BlockWithout(on) => (
+            Settings {
+                when_no_exit_node: if on {
+                    WhenNoExitNode::Block
+                } else {
+                    WhenNoExitNode::Direct
+                },
                 ..settings
             },
             None,
@@ -88,13 +111,63 @@ pub fn view(settings: &Settings, open_at_login: bool, tunnel: &Tunnel) -> Settin
     let (account, account_detail, sign_out) = account(tunnel);
     SettingsView {
         open_at_login,
-        dns: settings.accept_dns,
         routes: settings.accept_routes,
+        exit_nodes: exit_choices(settings, tunnel),
+        exit_node_wanted: settings.wants_exit_node(),
+        exit_node_detail: exit_node_detail(&settings.exit_nodes),
+        move_to_better: settings.auto_switch == AutoSwitch::WhenIdle,
+        can_move: settings.exit_nodes.iter().any(|name| name == AUTO),
+        block_without: settings.when_no_exit_node == WhenNoExitNode::Block,
         bypass: settings.bypass.iter().map(ToString::to_string).collect(),
         account,
         account_detail,
         sign_out,
     }
+}
+
+/// What these exit nodes do with internet traffic.
+fn exit_node_detail(exit_nodes: &[String]) -> String {
+    match exit_nodes {
+        [] => {
+            "Internet traffic leaves directly. The settings below count once you choose one.".into()
+        }
+        [auto] if auto == AUTO => {
+            "Taillight picks the device that internet traffic leaves through.".into()
+        }
+        [one] => format!("Internet traffic leaves through {one}."),
+        _ => "Internet traffic leaves through the first of these that works.".into(),
+    }
+}
+
+/// What can be chosen as the exit node: as in the menu, and what the settings say if that is something else.
+fn exit_choices(settings: &Settings, tunnel: &Tunnel) -> Vec<ExitChoice> {
+    let chosen = &settings.exit_nodes;
+    let choice = |title: &str, wanted: Vec<String>, enabled| ExitChoice {
+        title: title.into(),
+        chosen: wanted == *chosen,
+        wanted,
+        enabled,
+    };
+    let mut choices = vec![
+        choice("Off", Vec::new(), true),
+        choice("Automatic", vec![AUTO.into()], true),
+    ];
+    if let Tunnel::Up(status) = tunnel {
+        let mut offering: Vec<_> = status.peers.iter().filter(|d| d.exit_node_option).collect();
+        offering.sort_by_key(|d| (!d.online, d.name.to_lowercase()));
+        choices.extend(offering.iter().map(|d| {
+            let offline = if d.online { "" } else { " (offline)" };
+            let title = format!("{}{offline}", d.name);
+            choice(&title, vec![d.name.clone()], d.online)
+        }));
+    }
+    if !choices.iter().any(|choice| choice.chosen) {
+        let names: Vec<&str> = (chosen.iter())
+            .map(|name| if name == AUTO { "automatic" } else { name })
+            .collect();
+        choices.push(choice(&names.join(", then "), chosen.clone(), true));
+    }
+    choices
 }
 
 /// The account, a sentence about it, and the question before signing out, if that can be done now.
@@ -190,11 +263,61 @@ mod tests {
             true,
             &Tunnel::Up(Box::new(running())),
         );
-        assert!(shown.open_at_login && shown.dns && shown.routes);
+        assert!(shown.open_at_login && shown.routes);
         assert_eq!(shown.bypass[..2], ["local", "17.0.0.0/8"]);
         assert_eq!(shown.account, "pat@example.com");
         assert_eq!(shown.account_detail, "This Mac is macbook on your network.");
         assert_eq!(shown.sign_out.unwrap().title, "Sign out pat@example.com?");
+    }
+
+    #[test]
+    fn exit_nodes_are_offered_and_the_chosen_one_is_marked() {
+        let exit = |name: &str, online| Device {
+            name: name.into(),
+            online,
+            exit_node_option: true,
+            ..Device::default()
+        };
+        let tunnel = Tunnel::Up(Box::new(Status {
+            peers: vec![exit("attic", false), exit("nas", true)],
+            ..running()
+        }));
+        let shown = |names: &[&str], tunnel: &Tunnel| {
+            let settings = Settings {
+                exit_nodes: names.iter().map(ToString::to_string).collect(),
+                ..Settings::defaults()
+            };
+            let view = view(&settings, true, tunnel);
+            let chosen: Vec<_> = view.exit_nodes.iter().filter(|c| c.chosen).collect();
+            assert_eq!(chosen.len(), 1, "{names:?}");
+            (chosen[0].title.clone(), view)
+        };
+        let (title, off) = shown(&[], &tunnel);
+        assert_eq!(title, "Off");
+        assert!(!off.exit_node_wanted && !off.can_move && off.move_to_better);
+        let titles: Vec<_> = off
+            .exit_nodes
+            .iter()
+            .map(|c| (&*c.title, c.enabled))
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                ("Off", true),
+                ("Automatic", true),
+                ("nas", true),
+                ("attic (offline)", false)
+            ]
+        );
+        let (title, automatic) = shown(&["auto"], &tunnel);
+        assert_eq!(title, "Automatic");
+        assert!(automatic.can_move && automatic.move_to_better);
+        let (title, one) = shown(&["nas"], &tunnel);
+        assert_eq!(title, "nas");
+        assert!(one.exit_node_wanted && !one.can_move);
+        assert_eq!(one.exit_node_detail, "Internet traffic leaves through nas.");
+        assert_eq!(shown(&["nas"], &Tunnel::Down).0, "nas");
+        assert_eq!(shown(&["nas", "auto"], &tunnel).0, "nas, then automatic");
     }
 
     #[test]
@@ -243,11 +366,19 @@ mod tests {
         let start = Settings::defaults();
         let change = |change| changed(&start, change).unwrap().0;
         assert_eq!(
-            change(SettingsChange::Dns(false)),
+            change(SettingsChange::ExitNodes(vec!["nas".into()])),
             Settings {
-                accept_dns: false,
+                exit_nodes: vec!["nas".into()],
                 ..start.clone()
             }
+        );
+        assert_eq!(
+            change(SettingsChange::MoveToBetter(false)).auto_switch,
+            AutoSwitch::Never
+        );
+        assert_eq!(
+            change(SettingsChange::BlockWithout(false)).when_no_exit_node,
+            WhenNoExitNode::Direct
         );
         assert_eq!(
             change(SettingsChange::Routes(false)),

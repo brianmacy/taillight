@@ -1,4 +1,5 @@
-//! The menu's first item: the state in words and the switch that connects and disconnects.
+//! The menu's first item: the state in words, the switch that connects and disconnects, and a line with the
+//! last minute's traffic.
 //! A menu gives a view of its own no keys, no highlight and no name for VoiceOver, so the view has all
 //! three itself.
 
@@ -12,11 +13,18 @@ use objc2_app_kit::{
     NSAccessibility, NSAccessibilityCheckBoxRole, NSAccessibilityPostNotification,
     NSAccessibilityStaticTextRole, NSAccessibilitySwitchSubrole,
     NSAccessibilityValueChangedNotification, NSAutoresizingMaskOptions, NSBezierPath, NSColor,
-    NSEvent, NSImageView, NSTextField, NSView,
+    NSEvent, NSFont, NSFontWeightRegular, NSImageView, NSRectFill, NSTextAlignment, NSTextField,
+    NSView,
 };
 use objc2_foundation::{NSArray, NSNumber, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 
-use crate::views::{TEXT, Weight, detail, label, triangle};
+use taillight_core::traffic::{Line, Sample};
+
+use crate::{
+    palette::{BLUE, YELLOW, YELLOW_LINE},
+    traffic_window::rate,
+    views::{DETAIL, TEXT, Weight, detail, label, triangle},
+};
 
 /// The header's width before the menu widens it, and the room around what is in it.
 const WIDTH: f64 = 300.0;
@@ -28,6 +36,16 @@ const LINE: f64 = 20.0;
 const GAP: f64 = 2.0;
 /// The height of one line of the sentence.
 const DETAIL_LINE: f64 = 14.0;
+
+/// How far a text field's words start from its edge.
+const INSET: f64 = 2.0;
+/// The traffic's line: the room above it, its height, the seconds it shows, and the room for the figures.
+const GRAPH_GAP: f64 = 5.0;
+const GRAPH: f64 = 16.0;
+const GRAPH_SECONDS: u64 = 60;
+const RATES: f64 = 134.0;
+/// The least top of the graph's scale in Mbit/s, so that a trickle does not look like a flood.
+const LEAST_PEAK: f64 = 1.0;
 
 /// The highlight's distance from the menu's edge, and its corners, as the menu's own.
 const HIGHLIGHT_INSET: f64 = 5.0;
@@ -53,6 +71,8 @@ pub struct Header {
     pub alert: bool,
     /// The switch, on or off; `None` for a state in which there is nothing to connect.
     pub switch: Option<bool>,
+    /// Whether the last minute's traffic shows below.
+    pub graph: bool,
     /// The switch's name for VoiceOver, which reads it as "Connected, switch, on".
     pub switch_name: String,
 }
@@ -77,10 +97,15 @@ pub(crate) struct Parts {
     title: Retained<NSTextField>,
     triangle: Retained<NSImageView>,
     detail: Retained<NSTextField>,
+    rates: Retained<NSTextField>,
     shown: RefCell<Header>,
+    /// The traffic, and until when.
+    traffic: RefCell<(Vec<Sample>, u64)>,
     highlighted: Cell<bool>,
     /// Called with the switch's new value.
     turn: Box<dyn Fn(bool)>,
+    /// Called when the traffic is clicked.
+    open_traffic: Box<dyn Fn()>,
 }
 
 define_class!(
@@ -127,6 +152,10 @@ define_class!(
             if let Some(on) = self.ivars().shown.borrow().switch {
                 draw_switch(self.switch_frame(), on, highlighted);
             }
+            if self.ivars().shown.borrow().graph {
+                let (samples, now) = &*self.ivars().traffic.borrow();
+                draw_traffic(self.graph_frame(), samples, *now, highlighted);
+            }
         }
 
         /// A click anywhere is for the header, not for the switch in it.
@@ -151,8 +180,14 @@ define_class!(
         }
 
         #[unsafe(method(mouseUp:))]
-        fn mouse_up(&self, _event: &NSEvent) {
-            self.turn_over();
+        fn mouse_up(&self, event: &NSEvent) {
+            let point = self.convertPoint_fromView(event.locationInWindow(), None);
+            // A click on the graph is not meant for the switch.
+            if self.ivars().shown.borrow().graph && point.y >= self.graph_top() {
+                (self.ivars().open_traffic)();
+            } else {
+                self.turn_over();
+            }
         }
 
         #[unsafe(method(keyDown:))]
@@ -224,22 +259,101 @@ fn draw_switch(frame: NSRect, on: bool, highlighted: bool) {
     rounded(body, place.size.height / 2.0).fill();
 }
 
+/// How high the bars of a second's received and sent traffic are, of `height` for both together, for
+/// peaks of `received` and `sent` Mbit/s. Both have one scale, as in the traffic window.
+fn bars(sample: &Sample, received: f64, sent: f64, height: f64) -> (f64, f64) {
+    let scale = height / (received + sent).max(LEAST_PEAK);
+    (
+        sample.mbits(Line::Received) * scale,
+        sample.mbits(Line::Sent) * scale,
+    )
+}
+
+/// Draws the last minute up to `now`, newest at the right: received upwards, sent downwards.
+fn draw_traffic(frame: NSRect, samples: &[Sample], now: u64, highlighted: bool) {
+    let peak = |line| samples.iter().map(|s| s.mbits(line)).fold(0.0, f64::max);
+    let (received, sent) = (peak(Line::Received), peak(Line::Sent));
+    // One point is the line between the two.
+    let height = frame.size.height - 1.0;
+    let zero = if received + sent > 0.0 {
+        height * received / (received + sent)
+    } else {
+        height
+    };
+    let zero = (frame.origin.y + zero).round();
+    let fill = |x: f64, y: f64, width: f64, height: f64| {
+        NSRectFill(NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)));
+    };
+    let white = NSColor::selectedMenuItemTextColor();
+    let (up, down, line) = if highlighted {
+        (white.clone(), white.clone(), white)
+    } else {
+        (BLUE.color(), YELLOW.color(), NSColor::separatorColor())
+    };
+    line.setFill();
+    fill(frame.origin.x, zero, frame.size.width, 1.0);
+    let step = frame.size.width / GRAPH_SECONDS as f64;
+    for sample in samples {
+        let age = now.saturating_sub(sample.at);
+        if age >= GRAPH_SECONDS {
+            continue;
+        }
+        let x = frame.origin.x + frame.size.width - (age + 1) as f64 * step;
+        let (above, below) = bars(sample, received, sent, height);
+        up.setFill();
+        fill(x, zero - above, step, above);
+        down.setFill();
+        fill(x, zero + 1.0, step, below);
+        // Yellow alone can't be seen on a light menu.
+        if !highlighted && below >= 0.5 {
+            YELLOW_LINE.color().setFill();
+            fill(x, zero + 1.0 + below - 0.5, step, 0.5);
+        }
+    }
+}
+
+/// The newest second's rates; `None` without one from the last few seconds.
+fn rates(samples: &[Sample], now: u64) -> Option<(String, String)> {
+    let newest = samples.last().filter(|s| now.saturating_sub(s.at) <= 3)?;
+    Some((
+        rate(newest.mbits(Line::Received)),
+        rate(newest.mbits(Line::Sent)),
+    ))
+}
+
 impl HeaderView {
-    /// An empty header. `turn` is called with the switch's new value when the user turns it over.
-    pub(crate) fn new(main: MainThreadMarker, turn: impl Fn(bool) + 'static) -> Retained<Self> {
+    /// An empty header. `turn` is called with the switch's new value when the user turns it over, and
+    /// `open_traffic` when they click the traffic.
+    pub(crate) fn new(
+        main: MainThreadMarker,
+        turn: impl Fn(bool) + 'static,
+        open_traffic: impl Fn() + 'static,
+    ) -> Retained<Self> {
         let this = Self::alloc(main).set_ivars(Parts {
             title: label(main, "", TEXT, Weight::Semibold),
             triangle: triangle(main),
             detail: detail(main, "", WIDTH - 2.0 * SIDE),
+            rates: label(main, "", DETAIL, Weight::Regular),
             shown: RefCell::default(),
+            traffic: RefCell::default(),
             highlighted: Cell::new(false),
             turn: Box::new(turn),
+            open_traffic: Box::new(open_traffic),
         });
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, LINE));
         // SAFETY: NSView's designated initializer, on a fresh object.
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         let parts = view.ivars();
-        let children: [&NSView; 3] = [&parts.title, &parts.triangle, &parts.detail];
+        // Figures of one width, at the right, so that they stand still as they change.
+        // SAFETY: AppKit's constant.
+        let figures =
+            unsafe { NSFont::monospacedDigitSystemFontOfSize_weight(DETAIL, NSFontWeightRegular) };
+        parts.rates.setFont(Some(&figures));
+        parts.rates.setAlignment(NSTextAlignment::Right);
+        parts
+            .rates
+            .setTextColor(Some(&NSColor::secondaryLabelColor()));
+        let children: [&NSView; 4] = [&parts.title, &parts.triangle, &parts.detail, &parts.rates];
         for child in children {
             view.addSubview(child);
             child.setAccessibilityElement(false);
@@ -251,8 +365,27 @@ impl HeaderView {
         view
     }
 
-    /// Shows `header`, and says whether that changed the height.
-    pub(crate) fn show(&self, header: &Header) -> bool {
+    /// Shows the last minute's traffic up to `now`, in seconds since the epoch.
+    pub(crate) fn show_traffic(&self, samples: Vec<Sample>, now: u64) {
+        let parts = self.ivars();
+        let figures = rates(&samples, now).map_or_else(String::new, |(received, sent)| {
+            format!("↓ {received}  ↑ {sent} Mbit/s")
+        });
+        parts.rates.setStringValue(&NSString::from_str(&figures));
+        parts.traffic.replace((samples, now));
+        self.name_for_voice_over(&parts.shown.borrow());
+        self.setNeedsDisplay(true);
+    }
+
+    /// Takes the height that what it shows needs, once the menu is closed.
+    pub(crate) fn fit(&self) {
+        let width = self.frame().size.width;
+        self.setFrameSize(NSSize::new(width, self.height()));
+    }
+
+    /// Shows `header`, and says whether that changed the height. In an `open` menu it never gets lower:
+    /// the menu would jump, and lose its highlight.
+    pub(crate) fn show(&self, header: &Header, open: bool) -> bool {
         let parts = self.ivars();
         let before = parts.shown.replace(header.clone());
         if before == *header {
@@ -271,7 +404,13 @@ impl HeaderView {
             .detail
             .setStringValue(&NSString::from_str(&lines.join("\n")));
         self.name_for_voice_over(header);
-        let (size, height) = (self.frame().size, self.height());
+        parts.rates.setHidden(!header.graph);
+        let size = self.frame().size;
+        let height = if open {
+            self.height().max(size.height)
+        } else {
+            self.height()
+        };
         self.setFrameSize(NSSize::new(size.width.max(WIDTH), height));
         self.place();
         if before.switch != header.switch {
@@ -293,7 +432,16 @@ impl HeaderView {
                 NSAccessibilityStaticTextRole,
             )
         };
-        let help = NSString::from_str(&header.help());
+        let mut help = header.help();
+        let (samples, now) = &*self.ivars().traffic.borrow();
+        if header.graph
+            && let Some((received, sent)) = rates(samples, *now)
+        {
+            help.push_str(&format!(
+                ". Receiving {received} and sending {sent} megabits per second"
+            ));
+        }
+        let help = NSString::from_str(&help);
         if let Some(on) = header.switch {
             self.setAccessibilityRole(Some(checkbox));
             self.setAccessibilitySubrole(Some(switch));
@@ -325,6 +473,7 @@ impl HeaderView {
         };
         parts.title.setTextColor(Some(&title));
         parts.detail.setTextColor(Some(&detail));
+        parts.rates.setTextColor(Some(&detail));
         // For Return and Space.
         if on && let Some(window) = self.window() {
             window.makeFirstResponder(Some(self));
@@ -349,8 +498,25 @@ impl HeaderView {
         fits.height.max(DETAIL_LINE)
     }
 
+    /// Where the traffic's line starts.
+    fn graph_top(&self) -> f64 {
+        TOP + LINE + GAP + self.detail_height() + GRAPH_GAP
+    }
+
+    fn graph_frame(&self) -> NSRect {
+        let width = self.bounds().size.width - 2.0 * SIDE - RATES - INSET;
+        NSRect::new(
+            NSPoint::new(SIDE + INSET, self.graph_top()),
+            NSSize::new(width, GRAPH),
+        )
+    }
+
     fn height(&self) -> f64 {
-        TOP + LINE + GAP + self.detail_height() + BOTTOM
+        if self.ivars().shown.borrow().graph {
+            self.graph_top() + GRAPH + BOTTOM
+        } else {
+            TOP + LINE + GAP + self.detail_height() + BOTTOM
+        }
     }
 
     fn switch_frame(&self) -> NSRect {
@@ -377,5 +543,46 @@ impl HeaderView {
             NSPoint::new(SIDE, TOP + LINE + GAP),
             NSSize::new(width - 2.0 * SIDE, self.detail_height()),
         ));
+        parts.rates.sizeToFit();
+        let tall = parts.rates.frame().size.height;
+        parts.rates.setFrame(NSRect::new(
+            NSPoint::new(
+                width - SIDE - RATES,
+                (self.graph_top() + (GRAPH - tall) / 2.0).round(),
+            ),
+            NSSize::new(RATES, tall),
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn second(at: u64, received: u64, sent: u64) -> Sample {
+        Sample {
+            at,
+            received_bytes: received,
+            sent_bytes: sent,
+            ..Sample::default()
+        }
+    }
+
+    #[test]
+    fn the_bars_share_one_scale_and_fit() {
+        // 8 Mbit/s received and 2 sent at their peaks.
+        let (above, below) = bars(&second(0, 1_000_000, 250_000), 8.0, 2.0, 15.0);
+        assert!((above - 12.0).abs() < 1e-9 && (below - 3.0).abs() < 1e-9);
+        // A trickle stays low.
+        let (above, _) = bars(&second(0, 1250, 0), 0.01, 0.0, 15.0);
+        assert!(above < 0.2);
+    }
+
+    #[test]
+    fn only_a_new_second_counts_as_now() {
+        let samples = [second(100, 1_000_000, 12_500)];
+        assert_eq!(rates(&samples, 101), Some(("8.00".into(), "0.10".into())));
+        assert_eq!(rates(&samples, 110), None);
+        assert_eq!(rates(&[], 110), None);
     }
 }

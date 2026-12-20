@@ -25,6 +25,7 @@ fn main() -> ExitCode {
             );
         }
         receive::start();
+        run::follow_company();
         taillight_mac_sys::menu_bar::run(menu);
     }
     #[cfg(debug_assertions)]

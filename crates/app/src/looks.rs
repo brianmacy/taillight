@@ -16,7 +16,7 @@ use taillight_core::{
 use taillight_mac_sys::{
     looks::{self, DOWN, Key, Look, RETURN, RIGHT, SPACE, Shot},
     menu_bar::{MenuAction, MenuHandler, MenuState},
-    settings_window::{SettingsChange, SettingsSource, SettingsView},
+    settings_window::{Page, SettingsChange, SettingsSource, SettingsView},
     traffic_window::TrafficSource,
 };
 
@@ -132,7 +132,7 @@ impl TrafficSource for SampleApp {
 
 impl SettingsSource for SampleApp {
     fn settings(&self) -> Result<SettingsView, String> {
-        Ok(settings_view(up(connected())))
+        Ok(exit_settings(&["auto"]))
     }
 
     /// Says what the app would, and keeps nothing.
@@ -167,6 +167,15 @@ fn up(status: Status) -> Tunnel {
 
 fn settings_view(tunnel: Tunnel) -> SettingsView {
     preferences::view(&Settings::defaults(), true, &tunnel)
+}
+
+/// With these exit nodes in the settings.
+fn exit_settings(names: &[&str]) -> SettingsView {
+    let settings = Settings {
+        exit_nodes: names.iter().map(ToString::to_string).collect(),
+        ..Settings::defaults()
+    };
+    preferences::view(&settings, true, &up(connected()))
 }
 
 /// Connected, with exit nodes that do well and badly, and `wanted` in the settings.
@@ -336,29 +345,43 @@ pub fn run(folder: PathBuf, args: &[String]) -> ExitCode {
             ("icons", Shot::Icons),
             (
                 "settings",
-                Shot::Settings(settings_view(up(self::connected())), None),
+                Shot::Settings(settings_view(up(self::connected())), Page::General, None),
+            ),
+            (
+                "settings-exit-nodes",
+                Shot::Settings(exit_settings(&["auto"]), Page::ExitNodes, None),
+            ),
+            (
+                "settings-exit-nodes-one",
+                Shot::Settings(exit_settings(&["home-nas"]), Page::ExitNodes, None),
+            ),
+            (
+                "settings-exit-nodes-off",
+                Shot::Settings(exit_settings(&[]), Page::ExitNodes, None),
             ),
             (
                 "settings-refused",
                 Shot::Settings(
-                    settings_view(up(self::connected())),
+                    exit_settings(&["auto"]),
+                    Page::ExitNodes,
                     Some("17.0.0.0/8".into()),
                 ),
             ),
             (
                 "settings-corrected",
                 Shot::Settings(
-                    settings_view(up(self::connected())),
+                    exit_settings(&["auto"]),
+                    Page::ExitNodes,
                     Some("192.168.7.9/24".into()),
                 ),
             ),
             (
                 "settings-signed-out",
-                Shot::Settings(settings_view(up(not_signed_in)), None),
+                Shot::Settings(settings_view(up(not_signed_in)), Page::General, None),
             ),
             (
                 "settings-not-connected",
-                Shot::Settings(settings_view(Tunnel::Down), None),
+                Shot::Settings(settings_view(Tunnel::Down), Page::General, None),
             ),
             (
                 "sign-out",

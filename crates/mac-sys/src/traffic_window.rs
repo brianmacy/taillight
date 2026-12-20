@@ -970,7 +970,7 @@ fn tick(mbits: f64) -> String {
 }
 
 /// A rate as the window shows it, with three digits.
-fn rate(mbits: f64) -> String {
+pub(crate) fn rate(mbits: f64) -> String {
     // From where the next form rounds to one more digit.
     if mbits < 9.995 {
         format!("{mbits:.2}")

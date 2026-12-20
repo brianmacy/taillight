@@ -41,8 +41,6 @@ pub struct AppMenu {
     no_figures: Mutex<Option<String>>,
     /// Which way the switch is being turned, until that is done.
     turning: Mutex<Turning>,
-    /// Held while the settings are read, changed and written, so that two changes don't undo each other.
-    pub(crate) changing: Mutex<()>,
 }
 
 /// The switch being turned. Only the last turn counts: the user may turn it back before the first is done.
@@ -246,7 +244,7 @@ impl MenuHandler for AppMenu {
                 result
             }
             MenuAction::ExitNode(name) => {
-                let _changing = lock(&self.changing);
+                let _changing = lock(&run::CHANGING);
                 run::load_settings()
                     .and_then(|settings| {
                         run::apply(&taillight_core::Settings {
@@ -487,6 +485,7 @@ fn up_header(status: &Status) -> Header {
         },
         State::Running => Header {
             switch_name: CONNECTED.into(),
+            graph: true,
             ..header("Connected", &route(status), on)
         },
         State::NeedsLogin => header("Signed out", "Sign in to reach your devices", on),
