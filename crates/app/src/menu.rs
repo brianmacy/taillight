@@ -708,11 +708,12 @@ fn copy_entries(device: &Device) -> Vec<MenuEntry> {
     let (ipv4, ipv6) = (device.ipv4, device.ipv6);
     let address = (ipv4 != Ipv4Addr::UNSPECIFIED).then(|| ipv4.to_string());
     let long = (ipv6 != Ipv6Addr::UNSPECIFIED).then(|| ipv6.to_string());
+    let (name, full) = (device.name.clone(), device.dns_name.clone());
     let rows = [
         ("Copy Address", address.clone(), address),
         ("Copy IPv6 Address", long, Some(shortened(ipv6))),
-        ("Copy Name", Some(device.name.clone()), None),
-        ("Copy Full Name", Some(device.dns_name.clone()), None),
+        ("Copy Name", Some(name.clone()), Some(name)),
+        ("Copy Full Name", Some(full.clone()), Some(full)),
     ];
     rows.into_iter()
         .filter_map(|(title, text, detail)| {
@@ -968,15 +969,15 @@ mod tests {
             name: "macbook".into(),
             ..Device::default()
         };
-        assert_eq!(lines(&copy_entries(&new)), ["Copy Name"]);
+        assert_eq!(lines(&copy_entries(&new)), ["Copy Name macbook"]);
         let this = up(running(vec![])).entries;
         assert_eq!(
             lines(submenu(&this, "This Device")),
             [
                 "Copy Address 100.64.0.1",
                 "Copy IPv6 Address fd7a:…:6c01",
-                "Copy Name",
-                "Copy Full Name"
+                "Copy Name macbook",
+                "Copy Full Name macbook.example.ts.net"
             ]
         );
     }
@@ -1056,10 +1057,10 @@ mod tests {
                     "fd7a:…:6c05",
                     MenuAction::Copy("fd7a:115c:a1e0::12:6c05".into())
                 )),
-                MenuEntry::Item(item("Copy Name", "", MenuAction::Copy("phone".into()))),
+                MenuEntry::Item(item("Copy Name", "phone", MenuAction::Copy("phone".into()))),
                 MenuEntry::Item(item(
                     "Copy Full Name",
-                    "",
+                    "phone.example.ts.net",
                     MenuAction::Copy("phone.example.ts.net".into())
                 )),
                 MenuEntry::Separator,
