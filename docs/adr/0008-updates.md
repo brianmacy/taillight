@@ -13,7 +13,7 @@ checking on by default, installing on a click by default. Taillight follows it s
 ## Decision
 
 1. **Checking.** On by default: once a day, and now with *Check for Updates…* in the menu or `taillight update check`. A
-   check that failed is made again after an hour. It asks GitHub's "latest release" of `brianmacy/taillight` over HTTPS,
+   check that failed is made again after an hour. It never takes away an update that is ready. It asks GitHub's "latest release" of `brianmacy/taillight` over HTTPS,
    outgoing only. Until one is published it says "No published releases yet". The address, the interval and the size
    limit are in `config/updates.yaml`. A release has the tag `v1.2.3` and one disk image `Taillight-1.2.3-456.dmg`, with
    the build that `build.sh` gave it; the build decides what is newer.
