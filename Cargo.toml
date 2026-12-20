@@ -23,20 +23,20 @@ taillight-mac-sys = { version = "0.1.0", path = "crates/mac-sys" }
 taillight-engine = { version = "0.1.0", path = "crates/engine" }
 taillight-client = { version = "0.1.0", path = "crates/client" }
 taillight-taildrop = { version = "0.1.0", path = "crates/taildrop" }
-# The fork, branch app-next, beside this repository until pushing it is approved; then a git tag.
+# The fork, at a released tag.
 # Post-quantum only, the fork's default since `.14`: the classical WireGuard handshake is not in the program
 # (ADR 0004). No crate may turn on the fork's `classical-fallback`; the engine's test `post_quantum` fails to
 # build if one does.
-tailscale = { path = "../tsr-app-fork" }
+tailscale = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.21" }
 # For that test only: two WireGuard endpoints of the fork.
-ts_tunnel = { path = "../tsr-app-fork/crates/net/protocol/ts_tunnel" }
-ts_keys = { path = "../tsr-app-fork/crates/utils/ts_keys" }
-ts_packet = { path = "../tsr-app-fork/crates/utils/ts_packet" }
+ts_tunnel = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.21" }
+ts_keys = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.21" }
+ts_packet = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.21" }
 # The fork's userspace TCP/IP stack: Taildrop's PeerAPI runs on it inside the tunnel, so no socket of macOS listens.
-ts_netstack_smoltcp = { path = "../tsr-app-fork/crates/net/overlay/ts_netstack_smoltcp", features = ["tokio"] }
+ts_netstack_smoltcp = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.21", features = ["tokio"] }
 
 # TLS with the roots the fork trusts, for DNS over HTTPS.
-ts_tls_util = { path = "../tsr-app-fork/crates/utils/ts_tls_util" }
+ts_tls_util = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.21" }
 
 base64 = "0.23"
 block2 = "0.6.2"
