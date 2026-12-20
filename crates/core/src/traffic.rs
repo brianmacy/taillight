@@ -172,13 +172,6 @@ pub fn axis(received: f64, sent: f64) -> Axis {
     }
 }
 
-/// The share of these samples' traffic that went through the exit node, in percent; `None` if none did.
-pub fn exit_share(samples: &[Sample]) -> Option<u32> {
-    let total = stats(samples, Line::Total).average;
-    let exit = stats(samples, Line::ExitNode).average;
-    (exit > 0.0 && total > 0.0).then(|| ((exit / total * 100.0).round() as u32).clamp(1, 100))
-}
-
 /// Where a line's samples go in a graph `width` × `height` points, the origin bottom left: `now` at the
 /// right edge, `span` seconds before it at the left, `top` Mbit/s at the top.
 pub fn points(
@@ -333,20 +326,6 @@ mod tests {
             let Axis { step, up, .. } = axis(peak, 0.0);
             assert!(step * f64::from(up) >= peak, "{peak}");
         }
-    }
-
-    #[test]
-    fn the_exit_nodes_share_is_of_all_traffic() {
-        let sample = |received_bytes, exit_node_bytes| Sample {
-            received_bytes,
-            exit_node_bytes,
-            ..Sample::default()
-        };
-        assert_eq!(exit_share(&[]), None);
-        assert_eq!(exit_share(&[sample(100, 0)]), None);
-        assert_eq!(exit_share(&[sample(100, 100), sample(100, 24)]), Some(62));
-        // A little is not none.
-        assert_eq!(exit_share(&[sample(100_000, 1)]), Some(1));
     }
 
     #[test]

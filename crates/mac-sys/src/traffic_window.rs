@@ -28,16 +28,14 @@ use objc2_foundation::{
     NSArray, NSAttributedStringKey, NSDictionary, NSObjectProtocol, NSPoint, NSRect, NSSize,
     NSString, ns_string,
 };
-use taillight_core::traffic::{
-    KEPT, Line, Sample, axis, exit_share, points, sample_at, stats, window,
-};
+use taillight_core::traffic::{KEPT, Line, Sample, axis, points, sample_at, stats, window};
 
 use crate::{
     menu_header::Header,
     palette::{BLUE, Token, YELLOW, YELLOW_LINE},
     views::{
-        DETAIL, MARGIN, TEXT, Weight, detail, fill, font, label, on_main, same_width, separator,
-        spacer, stack, triangle,
+        DETAIL, MARGIN, TEXT, Weight, fill, font, label, on_main, same_width, separator, spacer,
+        stack, triangle,
     },
     windows::{self, Watch},
 };
@@ -352,8 +350,6 @@ struct Ui {
     /// Beside the route, while that is a warning.
     triangle: Retained<NSImageView>,
     route: Retained<NSTextField>,
-    share: Retained<NSTextField>,
-    /// Whether the refresher runs: set while the window is open.
     /// Whether the thread that asks for samples runs; each has its own.
     running: RefCell<Arc<AtomicBool>>,
 }
@@ -375,15 +371,6 @@ impl Ui {
                 figure.setStringValue(&NSString::from_str(&rate(value)));
             }
         }
-        let share = exit_share(shown).map(|share| {
-            format!(
-                "{share}% of the traffic in the last {} went through an exit node.",
-                SPANS[chart.span].words
-            )
-        });
-        self.share.setHidden(share.is_none());
-        self.share
-            .setStringValue(&NSString::from_str(&share.unwrap_or_default()));
         ROUTE.with(|route| {
             let route = route.borrow();
             self.triangle.setHidden(!route.alert);
@@ -584,9 +571,7 @@ fn build(main: MainThreadMarker) -> Ui {
     top.setAlignment(objc2_app_kit::NSLayoutAttribute::Top);
     let triangle = triangle(main);
     let route = label(main, "", TEXT, Weight::Regular);
-    let share = detail(main, "", LEAST.width - 100.0);
-    let route_row = stack(main, Orientation::Horizontal, 6.0, &[&triangle, &route]);
-    let foot = stack(main, Orientation::Vertical, 2.0, &[&route_row, &share]);
+    let foot = stack(main, Orientation::Horizontal, 6.0, &[&triangle, &route]);
     let line = separator(main);
     let all = stack(
         main,
@@ -610,7 +595,6 @@ fn build(main: MainThreadMarker) -> Ui {
         figures,
         triangle,
         route,
-        share,
         running: RefCell::default(),
     }
 }
