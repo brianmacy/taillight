@@ -4,9 +4,25 @@ use std::time::Instant;
 
 use super::*;
 
-/// macOS, as far as the engine sees it: keeps the settings it was given, unless told to refuse them.
+/// macOS, as far as the engine sees it: keeps the settings it was given, unless told to refuse them, and has a Keychain
+/// that works or, with the third field, one that can't be read or written.
 #[derive(Default)]
-struct Mac(Mutex<Vec<TunnelSettings>>, AtomicBool);
+struct Mac(Mutex<Vec<TunnelSettings>>, AtomicBool, bool);
+
+/// A Keychain that can't be used.
+struct Locked;
+
+impl Secrets for Locked {
+    fn read(&self) -> Result<Option<Vec<u8>>, String> {
+        Err("locked".into())
+    }
+    fn write(&self, _: &[u8]) -> Result<(), String> {
+        Err("locked".into())
+    }
+    fn delete(&self) -> Result<(), String> {
+        Err("locked".into())
+    }
+}
 
 impl Mac {
     /// Whether internet traffic last went into the tunnel; `None` without any settings.
@@ -51,6 +67,19 @@ impl Os for Mac {
     fn host_name(&self) -> Option<String> {
         None
     }
+
+    fn secrets(&self) -> Option<Box<dyn Secrets>> {
+        self.2.then(|| Box::new(Locked) as Box<dyn Secrets>)
+    }
+}
+
+/// [`Engine::start_with`] for a control server that never answers.
+fn try_start(mac: &Arc<Mac>, settings: &str, folder: &Path) -> Result<Engine, String> {
+    Engine::start_with(mac.clone(), Some(settings), folder, |config| {
+        // The discard port: nobody is there.
+        config.control_server_url = "http://127.0.0.1:9".parse().unwrap();
+        config.udp_port = 0;
+    })
 }
 
 /// An engine whose control server never answers, signed in before or not.
@@ -135,8 +164,6 @@ fn nothing_is_held_back_unless_it_was_asked_for() {
     for (settings, signed_in_before) in [
         ("exit_nodes: []\n", true),
         ("exit_nodes: [mini]\nwhen_no_exit_node: direct\n", true),
-        // The first sign-in is still to come.
-        ("exit_nodes: [mini]\n", false),
     ] {
         let (engine, mac, _folder) = start(settings, signed_in_before);
         assert_eq!(mac.holds_back(), None, "{settings}");
@@ -153,5 +180,81 @@ fn the_addresses_are_kept_until_signing_out() {
     assert_eq!(saved_addresses(folder.path()), Some(now));
     forget_addresses(&engine.shared);
     assert_eq!(saved_addresses(folder.path()), None);
+    engine.stop();
+}
+
+#[test]
+fn blocked_from_the_start_also_before_this_macs_addresses_are_known() {
+    // The first start after an update of a Mac that was signed in, or before the first sign-in.
+    let (engine, mac, _folder) = start("exit_nodes: [mini]\n", false);
+    assert_eq!(mac.holds_back(), Some(true));
+    let first = lock(&mac.0)[0].clone();
+    assert_eq!((first.ipv4, first.ipv6), held::UNKNOWN_ADDRESSES);
+    assert!(engine.status().blocking);
+    engine.stop();
+}
+
+fn ask(held: &Held, request: &Request) -> Response {
+    ipc::decode(&held.message(&ipc::encode(request))).unwrap()
+}
+
+#[test]
+fn a_failed_start_still_blocks_and_the_exit_node_can_be_turned_off() {
+    let folder = tempfile::tempdir().unwrap();
+    // The keys are in the Keychain, which can't be read: no engine, and no new keys.
+    let mac = Arc::new(Mac(Mutex::default(), AtomicBool::new(false), true));
+    let settings = "exit_nodes: [mini]\n";
+    let problem = try_start(&mac, settings, folder.path()).err().unwrap();
+    assert!(problem.contains("Keychain"), "{problem}");
+    assert!(!folder.path().join(keys::KEY_FILE).exists());
+
+    let held =
+        Held::after_failure(mac.clone(), Some(settings), folder.path(), problem.clone()).unwrap();
+    assert_eq!(mac.holds_back(), Some(true));
+    let Response::Status(status) = ask(&held, &Request::Status) else {
+        panic!("no status");
+    };
+    assert_eq!((status.state, status.blocking), (State::Stopped, true));
+    assert_eq!(status.problem, problem);
+    let Response::Error { message } = ask(&held, &Request::Login) else {
+        panic!("signed in without an engine");
+    };
+    assert!(message.contains(&problem), "{message}");
+    let off = Request::Apply {
+        settings_yaml: "exit_nodes: []\n".into(),
+    };
+    assert_eq!(ask(&held, &off), Response::Ok);
+    assert_eq!(mac.holds_back(), Some(false));
+    assert!(!held.status().blocking);
+
+    // Without `block`, nothing is held: the tunnel fails to start, as before.
+    let direct = "exit_nodes: [mini]\nwhen_no_exit_node: direct\n";
+    let again = Held::after_failure(mac, Some(direct), folder.path(), problem.clone());
+    assert_eq!(again.err(), Some(problem));
+}
+
+#[test]
+fn keys_are_never_made_anew_after_the_keychain_failed() {
+    let folder = tempfile::tempdir().unwrap();
+    let mac = Arc::new(Mac(Mutex::default(), AtomicBool::new(false), true));
+    // With `encrypt_state: false`, the keys can't move out of the Keychain, and there is no file.
+    let problem = try_start(&mac, "encrypt_state: false\n", folder.path())
+        .err()
+        .unwrap();
+    assert!(problem.contains("out of the Keychain"), "{problem}");
+    assert!(!folder.path().join(keys::KEY_FILE).exists());
+}
+
+#[test]
+fn keys_left_in_their_file_are_said_in_the_status() {
+    let folder = tempfile::tempdir().unwrap();
+    let mac = Arc::new(Mac(Mutex::default(), AtomicBool::new(false), true));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let keys = runtime.block_on(keys::Keys::new(folder.path(), None).load());
+    keys.unwrap();
+    drop(runtime);
+    let engine = try_start(&mac, "exit_nodes: []\n", folder.path()).unwrap();
+    assert!(engine.status().keys_not_in_keychain);
+    assert!(folder.path().join(keys::KEY_FILE).exists());
     engine.stop();
 }

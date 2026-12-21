@@ -300,6 +300,9 @@ pub fn format_status(status: &Status) -> String {
         out.push_str(&line);
         out.push('\n');
     }
+    if status.keys_not_in_keychain {
+        out.push_str("This Mac's keys are still in keys.json: the Keychain did not take them; see the system log\n");
+    }
     if let Some(line) = tailnet_lock_sentence(status) {
         out.push_str(&line);
         out.push('\n');

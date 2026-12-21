@@ -84,6 +84,17 @@ another tailnet shares one, names none of them, and status says so. The menu and
   Its excluded routes, the bypass list, still go outside. Not `includeAllNetworks`, which would take the bypass list and the
   LAN too. A configuration saved by an older version gets it at the next connect or settings change, since both save it.
 
+  **From the very start, and when the tunnel can't start (2026-12-21, brianmacy/taillight#13).** The block held only once
+  `addresses.yaml` was there, so not before the first sign-in, nor at the first start after an update of a Mac that was
+  signed in; and any error before the engine was up (the Keychain, the state folder) meant no tunnel and no block. Now,
+  with an exit node wanted and `block`:
+  - without known addresses the tunnel uses stand-in ones (`192.0.2.1`, RFC 5737, and `100::1`, RFC 6666) until the real
+    ones are known, and blocks;
+  - if the engine can't start, the tunnel still comes up, with the default routes in it and nothing behind them. Its status
+    says *Stopped*, why, and `blocking`, so the menu offers *Turn Off Exit Node*; new settings are taken, and without
+    `block` they let traffic out directly. Other requests answer that Taillight did not start. Without `block`, a failure
+    to start stops the tunnel as before.
+
   Quitting the app still leaves the block in place: it is the point of `block`. `taillight exit-node off` from a terminal is
   the way out without the app.
 

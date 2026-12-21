@@ -80,6 +80,16 @@ impl Keys {
         Ok(keys)
     }
 
+    /// Whether the keys are in their file although they should be in the store of secrets: it could not take them.
+    pub(crate) fn not_where_wanted(&self) -> bool {
+        self.secrets.is_some() && self.file.exists()
+    }
+
+    /// Whether `keys.json` is there.
+    pub(crate) fn file_exists(&self) -> bool {
+        self.file.exists()
+    }
+
     /// Saves keys that changed, where [`Keys::load`] put them.
     pub(crate) async fn save(&self, keys: &PersistState) -> Result<(), String> {
         match &self.secrets {

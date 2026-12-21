@@ -5,6 +5,7 @@ pub mod debug_log;
 pub mod dns;
 mod doh;
 mod failover;
+mod held;
 mod keys;
 mod peerapi;
 mod ping;
@@ -29,7 +30,6 @@ use taillight_core::{
     dns::{PORT, Resolver, TailnetDns},
     ipc::{self, Request, Response, State, Status},
     magic_dns::Records,
-    settings::WhenNoExitNode,
     tunnel_settings::TunnelSettings,
     udp,
 };
@@ -42,7 +42,7 @@ use tokio::{
     sync::{Notify, watch},
 };
 
-pub use crate::keys::Secrets;
+pub use crate::{held::Held, keys::Secrets};
 use crate::{keys::Keys, plan::Peer};
 
 /// What the engine reports to control as the client's name.
@@ -172,6 +172,8 @@ struct Shared {
     signed_out: AtomicBool,
     /// The addresses of the peers that Tailnet Lock lets reach only the PeerAPI: their other packets are dropped.
     peerapi_only: Mutex<Vec<IpAddr>>,
+    /// The keys should be in the Keychain but are still in their file.
+    keys_not_in_keychain: bool,
 }
 
 /// The Mac's sleep, as macOS tells the tunnel, and its own networks, as last seen.
@@ -286,10 +288,18 @@ impl Engine {
                 && let Some(secrets) = os.secrets()
                 && let Err(e) = keys.take_out_of(secrets.as_ref()).await
             {
+                // Without their file, new keys would make this another device.
+                if !keys.file_exists() {
+                    return Err(format!("the keys can't move out of the Keychain: {e}"));
+                }
                 tracing::warn!("the keys can't move out of the Keychain: {e}");
             }
             keys.load().await
         })?;
+        let keys_not_in_keychain = keys.not_where_wanted();
+        if keys_not_in_keychain {
+            tracing::error!("the keys are still in their file: the Keychain did not take them");
+        }
         let host_name = os.host_name();
         let old_node_key = old_node_key(state_dir);
         let device = runtime
@@ -333,6 +343,7 @@ impl Engine {
             history: Mutex::default(),
             signed_out: AtomicBool::new(false),
             peerapi_only: Mutex::default(),
+            keys_not_in_keychain,
         });
         // Before macOS counts the tunnel as up, so that nothing leaves meanwhile.
         hold_back(&shared, &Phase::Starting)?;
@@ -442,6 +453,7 @@ impl Engine {
         let peerapi = lock(&self.shared.peerapi).clone();
         status.peerapi_port = peerapi.as_ref().map(|api| api.port());
         status.inbox = peerapi.map(|api| api.inbox()).unwrap_or_default();
+        status.keys_not_in_keychain = self.shared.keys_not_in_keychain;
         status.state = match &*self.shared.phase.borrow() {
             Phase::Starting => State::Starting,
             Phase::NeedsLogin(_) => State::NeedsLogin,
@@ -661,8 +673,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Sets the tunnel's settings for a `phase` before [`Phase::Running`]: with an exit node wanted and `when_no_exit_node`
-/// at `block`, internet traffic goes nowhere until there is one, also while control has not answered. Only to sign in,
-/// which takes a browser, it goes directly. Before the first sign-in there are no addresses, and nothing is set.
+/// at `block`, internet traffic goes nowhere until there is one, also while control has not answered, and also before
+/// this Mac's addresses are known (ADR 0007). Only to sign in, which takes a browser, it goes directly.
 ///
 /// The status then says how internet traffic leaves from the settings macOS took, also when this failed: the fork sends
 /// nothing to an exit node yet, so default routes in the tunnel block.
@@ -678,28 +690,13 @@ fn hold_back(shared: &Shared, phase: &Phase) -> Result<(), String> {
 }
 
 fn set_held_back(shared: &Shared, phase: &Phase) -> Result<(), String> {
-    let Some(addresses) = lock(&shared.applied).addresses else {
-        return Ok(());
-    };
     let settings = lock(&shared.settings).clone();
-    let blocking = matches!(phase, Phase::Starting | Phase::Failed(_))
-        && settings.wants_exit_node()
-        && settings.when_no_exit_node == WhenNoExitNode::Block;
+    let blocking = matches!(phase, Phase::Starting | Phase::Failed(_)) && held::blocks(&settings);
     if !blocking && lock(&shared.applied).tunnel.is_none() {
         return Ok(());
     }
-    // As in `refresh`: without them, traffic stays in.
-    let local_networks = shared.os.local_networks().unwrap_or_else(|message| {
-        tracing::warn!(%message, "the Mac's own networks are unknown");
-        Vec::new()
-    });
-    let choice = failover::Choice {
-        node: None,
-        default_routes: blocking,
-        label: None,
-    };
-    let dns = TailnetDns::default();
-    let tunnel = plan::plan(&settings, &choice, addresses, &[], &local_networks, &dns).tunnel;
+    let addresses = lock(&shared.applied).addresses;
+    let tunnel = held::tunnel(shared.os.as_ref(), &settings, addresses, blocking);
     if lock(&shared.applied).tunnel.as_ref() != Some(&tunnel) {
         tracing::info!(blocking, "the tunnel's settings until it has connected");
         shared.os.set_settings(&tunnel)?;

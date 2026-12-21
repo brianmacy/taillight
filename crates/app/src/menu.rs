@@ -497,6 +497,9 @@ fn header(title: &str, detail: &str, switch: Option<bool>) -> Header {
     }
 }
 
+/// The note while the keys stay in their file although they should be in the Keychain.
+const KEYS_NOT_IN_KEYCHAIN: &str = "This Mac’s keys couldn’t move to the Keychain";
+
 /// The header while the tunnel is up.
 fn up_header(status: &Status) -> Header {
     let on = Some(true);
@@ -526,6 +529,10 @@ fn up_header(status: &Status) -> Header {
     header
         .notes
         .extend(cli::key_expiry_line(status, cli::now()));
+    if status.keys_not_in_keychain {
+        header.alert = true;
+        header.notes.push(KEYS_NOT_IN_KEYCHAIN.into());
+    }
     if status.dns_unusable {
         header
             .notes

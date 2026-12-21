@@ -23,6 +23,9 @@ the menu.
 - The icon, the header's sentence and VoiceOver follow the routes in place (brianmacy/taillight#21). An exit node in use
   that has dropped out of the device list still shows the rays; the header then says *Internet traffic leaves through an
   exit node*, as it can't name it. *Blocked* wins over an exit node in both.
+- A new note with the warning triangle when the node's keys stay in `keys.json` because the Keychain did not take them:
+  *This Mac’s keys couldn’t move to the Keychain*. One line at the menu's width, in what VoiceOver reads for the header
+  (brianmacy/taillight#3).
 
 ## 2026-12-21: the menu and Settings, against macOS's own controls
 

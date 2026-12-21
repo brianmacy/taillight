@@ -207,6 +207,10 @@ pub struct Status {
     /// Whether the tailnet's DNS is wanted but none of its resolvers can be used, so other ones are asked.
     #[serde(default)]
     pub dns_unusable: bool,
+    /// The node's keys should be in the Keychain, but the Keychain could not take them, so they are still in their
+    /// file (ADR 0012). A field with a default: a reader of the version before skips it.
+    #[serde(default)]
+    pub keys_not_in_keychain: bool,
     /// Whether the tailnet lets this device send and take files (Taildrop).
     #[serde(default)]
     pub taildrop: bool,
@@ -683,6 +687,7 @@ mod tests {
                 taildrop: true,
                 peerapi_port: Some(41000),
                 dns_unusable: false,
+                keys_not_in_keychain: true,
                 inbox: vec![InboxFile {
                     name: "a.txt".into(),
                     sender: "phone".into(),

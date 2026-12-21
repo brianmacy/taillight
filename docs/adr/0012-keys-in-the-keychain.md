@@ -22,11 +22,17 @@ state in the Keychain, and so do Apple's guidelines for secrets.
    Keychain, reads them back, and only then removes the file. The device keeps who it is, and nobody signs in again.
 5. **A Keychain that fails never makes new keys.** A read counts as "no keys" only if some keychain answered. If none can be read
    and there is a file, the keys stay in the file. If there is
-   no file, the tunnel does not start, as new keys would make this another device.
+   no file, the tunnel does not start, as new keys would make this another device; with `when_no_exit_node: block`, internet
+   traffic is blocked meanwhile ([ADR 0007](0007-exit-node-failover.md)). The same holds with `encrypt_state: false`: if the
+   keys can't move out of a Keychain that fails and there is no file, the tunnel does not start (before 2026-12-21 it went on
+   and made new keys).
+   Keys left in their file are not silent (2026-12-21, brianmacy/taillight#3): the status says so (`keys_not_in_keychain`, a
+   field with a default, so a reader of the version before skips it), the menu shows *This Mac’s keys couldn’t move to the
+   Keychain* with the warning triangle, `taillight status` says so, and the tunnel tries again at each start.
 6. **A company can turn it off** with `encrypt_state: false` among its defaults ([ADR 0010](0010-company-defaults.md)), as
    Tailscale's `EncryptState`. The keys then move back into `keys.json` when the tunnel next starts. The setting is written into
    the tunnel's settings only when off, so that a tunnel of the version before still reads the settings of a Mac that keeps the
-   default ([ADR 0011](0011-message-versions.md)).
+   default ([ADR 0011](0011-message-versions.md)). The user's own setting still wins over the company's, as for every setting: nothing is locked (ADR 0010).
 
 ## What it does not do
 

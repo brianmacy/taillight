@@ -14,7 +14,7 @@ use taillight_core::{
     traffic::Counters,
     tunnel_settings::TunnelSettings,
 };
-use taillight_engine::{Engine, Os, Secrets};
+use taillight_engine::{Engine, Held, Os, Secrets};
 use taillight_mac_sys::{
     backups, host, interfaces, keychain,
     tunnel::{self, StartOptions, Tunnel, TunnelHandler},
@@ -77,11 +77,33 @@ impl Os for MacOs {
     }
 }
 
+/// What runs in the tunnel: the engine, or, when it could not start and the settings ask to block, what holds
+/// internet traffic back.
+enum Running {
+    Engine(Engine),
+    Held(Held),
+}
+
+impl Running {
+    fn engine(&self) -> Option<&Engine> {
+        match self {
+            Running::Engine(engine) => Some(engine),
+            Running::Held(_) => None,
+        }
+    }
+}
+
 /// The engine while the tunnel runs. Messages and packets read it; only start and stop write it. The app's
 /// messages and those of the Mach service share it.
 #[derive(Default, Clone)]
 struct Handler {
-    engine: Arc<RwLock<Option<Engine>>>,
+    engine: Arc<RwLock<Option<Running>>>,
+}
+
+impl Handler {
+    fn engine(&self) -> std::sync::RwLockReadGuard<'_, Option<Running>> {
+        self.engine.read().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Handler {
@@ -150,12 +172,14 @@ impl TunnelHandler for Handler {
         self.stop();
         let folder = state_dir()?;
         keep_out_of_backups(&folder);
-        let engine = Engine::start(
-            Arc::new(MacOs(tunnel)),
-            options.settings_yaml.as_deref(),
-            &folder,
-        )?;
-        *self.engine.write().unwrap_or_else(PoisonError::into_inner) = Some(engine);
+        let os: Arc<dyn Os> = Arc::new(MacOs(tunnel));
+        let yaml = options.settings_yaml.as_deref();
+        // With `block`, a failure to start keeps internet traffic in the tunnel rather than letting it out directly.
+        let running = match Engine::start(os.clone(), yaml, &folder) {
+            Ok(engine) => Running::Engine(engine),
+            Err(problem) => Running::Held(Held::after_failure(os, yaml, &folder, problem)?),
+        };
+        *self.engine.write().unwrap_or_else(PoisonError::into_inner) = Some(running);
         Ok(())
     }
 
@@ -165,21 +189,20 @@ impl TunnelHandler for Handler {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(engine) = engine {
+        if let Some(Running::Engine(engine)) = engine {
             engine.stop();
         }
     }
 
     fn message(&self, message: Vec<u8>) -> Vec<u8> {
         // A panic is in the system log (see log::init); the app still gets an answer.
-        let answer = catch_unwind(AssertUnwindSafe(|| {
-            match &*self.engine.read().unwrap_or_else(PoisonError::into_inner) {
-                Some(engine) => engine.message(&message),
-                None => refuse(
-                    &message,
-                    "the tunnel has no engine: it was stopped or did not start".into(),
-                ),
-            }
+        let answer = catch_unwind(AssertUnwindSafe(|| match &*self.engine() {
+            Some(Running::Engine(engine)) => engine.message(&message),
+            Some(Running::Held(held)) => held.message(&message),
+            None => refuse(
+                &message,
+                "the tunnel has no engine: it was stopped or did not start".into(),
+            ),
         }));
         answer.unwrap_or_else(|_| {
             refuse(
@@ -190,13 +213,13 @@ impl TunnelHandler for Handler {
     }
 
     fn sleep(&self) {
-        if let Some(engine) = &*self.engine.read().unwrap_or_else(PoisonError::into_inner) {
+        if let Some(engine) = self.engine().as_ref().and_then(Running::engine) {
             engine.sleep();
         }
     }
 
     fn wake(&self) {
-        if let Some(engine) = &*self.engine.read().unwrap_or_else(PoisonError::into_inner) {
+        if let Some(engine) = self.engine().as_ref().and_then(Running::engine) {
             engine.wake();
         }
     }
@@ -205,7 +228,7 @@ impl TunnelHandler for Handler {
         // Without this a panic would end the extension, and what was blocked would leave directly until macOS
         // starts it again. This way only these packets are lost; the panic is in the system log.
         let passed = catch_unwind(AssertUnwindSafe(|| {
-            if let Some(engine) = &*self.engine.read().unwrap_or_else(PoisonError::into_inner) {
+            if let Some(engine) = self.engine().as_ref().and_then(Running::engine) {
                 engine.packets_from_os(packets);
             }
         }));
