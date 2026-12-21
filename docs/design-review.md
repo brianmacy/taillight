@@ -20,6 +20,19 @@ Reviewed for native feel, dark mode, text size, VoiceOver and the keyboard, in l
 | On *Exit Nodes* the two pop-up buttons, one above the other, had different widths | The same width |
 | `taillight looks` showed an update to 0.1.1 as ready to a build that is 0.1.2 | The sample update is one past the build |
 
+Then, as the user decided:
+
+| Finding | Change |
+|---|---|
+| Signed out, *General* showed a disabled *Sign Out…* and sent the user to the menu: a dead end | *Sign In…*, which opens the sign-in page as the menu's *Sign In…* does. The sentence is *Sign in to reach your other devices.* |
+| The question before signing out was four paragraphs, taller than the window, and what matters to someone using this Mac from elsewhere was in the middle | That comes first, on its own; the rest is one paragraph |
+| The traffic line said *Rx* and *Tx* | *↓ 0.78  ↑ 0.52 Mbit/s*, and the bars go the same way: sent up, received down. VoiceOver still says receiving and sending |
+| *This Device* showed nothing at the right, though its address is the commonest lookup | Its address, as *Exit Node* shows its choice |
+| Regular switches were the heaviest thing in each tab of Settings | Mini switches, the size System Settings uses |
+| *Settings…* was missing from the app menu while the traffic window is open | *Settings…* (⌘,) |
+
+Not changed: the 11pt quiet text stays `secondaryLabelColor` (3.95:1 on white in light mode, under WCAG AA's 4.5:1), as in every Mac app; Increase Contrast darkens it.
+
 ## 2026-12-19: Taillight 1.1
 
 Built from the design system's frozen Taillight 1.1.
