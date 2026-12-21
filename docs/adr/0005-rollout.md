@@ -23,7 +23,7 @@
 | MagicDNS and split DNS | short names and full names of devices resolve; a split-DNS domain goes to its server |
 | Porthole's viewer | finds the mini and connects, using `taillight status --json` |
 | The node | no hang: every peer update is handled (the log shows it), at least one sleep with 100+ changes from control |
-| Tailnet Lock | the admin page shows it is off |
+| Tailnet Lock | the admin page shows it is off; with it on, Taillight checks signatures since `.27` ([ADR 0004](0004-fixes-and-security.md#tailnet-lock)), not yet tried on a real tailnet |
 
 Any failure goes back to Tailscale's app on the MacBook, a fix, and the soak starts again.
 

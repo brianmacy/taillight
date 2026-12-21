@@ -35,7 +35,7 @@ use taillight_core::{
 };
 use tailscale::{
     AuthState, Config, Device, DnsConfig, DnsResolver, DnsResolverAddr, NodeInfo, PacketSender,
-    PacketTunnel, PeerPath, RoutePrefs, StableNodeId,
+    PacketTunnel, PeerPath, RoutePrefs, StableNodeId, TailnetLockState,
 };
 use tokio::{
     runtime::Runtime,
@@ -54,9 +54,8 @@ const TAILDROP_FOLDER: &str = "taildrop";
 const PEERAPI_PORTS: std::ops::Range<u16> = 20000..40000;
 /// Why a device whose node key has expired is not connected.
 const KEY_EXPIRED: &str = "this Mac's key has expired: sign in again";
-/// Why nothing is connected in a tailnet with Tailnet Lock (ADR 0004).
-const TAILNET_LOCK: &str = "this tailnet uses Tailnet Lock, which Taillight can't check yet, \
-    so it doesn't connect: use Tailscale's own app";
+/// Where the chain of Tailnet Lock's updates is kept, beside the keys (ADR 0004).
+const TAILNET_LOCK_FOLDER: &str = "tailnet-lock";
 /// How often the peers are read again; the fork has no netmap watch yet.
 const REFRESH: Duration = Duration::from_secs(5);
 /// How long a login request waits for the engine to reach control.
@@ -298,6 +297,7 @@ impl Engine {
                 config.client_name = Some(CLIENT_NAME.into());
                 config.requested_hostname = host_name;
                 config.old_node_key = old_node_key;
+                config.tailnet_lock_dir = Some(state_dir.join(TAILNET_LOCK_FOLDER));
                 adjust(&mut config);
                 Device::new(&config, None).await
             })
@@ -747,7 +747,6 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
     }
     // Signed in with the new key: control has moved the node to it.
     forget_old_node_key(&shared.state_dir);
-    refuse_tailnet_lock(shared).await?;
     let PacketTunnel {
         sender,
         mut receiver,
@@ -1013,32 +1012,12 @@ async fn follow_auth(shared: &Arc<Shared>) -> tailscale::Error {
     }
 }
 
-/// Stops the device if the tailnet uses Tailnet Lock: without checking its signatures, a control server that was
-/// broken into could add devices, which is what the tailnet's owner wants to rule out.
-async fn refuse_tailnet_lock(shared: &Shared) -> Result<(), String> {
-    let locked = shared.device.tailnet_lock().await;
-    if locked.map_err(|e| e.to_string())? != Some(true) {
-        return Ok(());
-    }
-    lock(&shared.sender).take();
-    if !shared.device.shutdown(Some(STOP_TIMEOUT)).await {
-        tracing::warn!("the device did not stop in time");
-    }
-    Err(TAILNET_LOCK.into())
-}
-
 /// Refreshes every few seconds and after each change of the settings.
 async fn keep_current(shared: Arc<Shared>) {
     loop {
         tokio::select! {
             () = shared.refresh.notified() => {}
             () = tokio::time::sleep(REFRESH) => {}
-        }
-        if let Err(message) = refuse_tailnet_lock(&shared).await {
-            // The tunnel's routes stay, so that nothing leaves another way than was asked for.
-            tracing::error!(%message, "the engine stopped");
-            shared.phase.send_replace(Phase::Failed(message));
-            return;
         }
         if let Err(message) = stop_unwanted_taildrop(&shared).await {
             tracing::warn!(%message, "Taildrop was not stopped");
@@ -1307,6 +1286,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         tracing::warn!("this Mac's node key has expired: sign in again");
     }
     let taildrop = me.node_capabilities.contains_key(FILE_SHARING);
+    let tailnet_lock = tailnet_lock(&shared.device.tailnet_lock_status().await.map_err(text)?);
     let key_expiry = me
         .node_key_expiry
         .and_then(|at| u64::try_from(at.as_second()).ok());
@@ -1440,6 +1420,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         blocking: plan.blocking,
         dns_unusable,
         taildrop,
+        tailnet_lock,
         ..plan::status(
             State::Running,
             Some(me.device),
@@ -1448,6 +1429,17 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         )
     };
     Ok(())
+}
+
+/// What the status says of Tailnet Lock: nothing while it is off. The fork checks the signatures and leaves out the
+/// peers without a good one; the user has to know when that keeps this Mac apart.
+fn tailnet_lock(state: &TailnetLockState) -> Option<ipc::TailnetLock> {
+    let problem = state.problem.clone().unwrap_or_default();
+    (state.enabled || !problem.is_empty()).then(|| ipc::TailnetLock {
+        locked_out: state.locked_out,
+        problem,
+        left_out: u32::try_from(state.filtered_peers.len()).unwrap_or(u32::MAX),
+    })
 }
 
 /// The tailnet's DNS settings, with the resolvers Taillight can ask: not those over TLS. Worked
@@ -1560,6 +1552,48 @@ mod full_path_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tailnet_lock_status_says_what_keeps_this_mac_apart() {
+        let off = TailnetLockState::default();
+        assert_eq!(tailnet_lock(&off), None);
+        let left_out = |n: usize| {
+            (0..n)
+                .map(|i| tailscale::FilteredPeer {
+                    id: i64::try_from(i).unwrap(),
+                    stable_id: StableNodeId(format!("n{i}")),
+                    hostname: format!("peer{i}"),
+                    node_key: ts_keys::NodePublicKey::random(),
+                    reason: "no signature".into(),
+                })
+                .collect()
+        };
+        let on = TailnetLockState {
+            enabled: true,
+            filtered_peers: left_out(2),
+            ..TailnetLockState::default()
+        };
+        assert_eq!(
+            tailnet_lock(&on),
+            Some(ipc::TailnetLock {
+                left_out: 2,
+                ..ipc::TailnetLock::default()
+            })
+        );
+        let locked_out = TailnetLockState {
+            locked_out: true,
+            ..on
+        };
+        assert!(tailnet_lock(&locked_out).unwrap().locked_out);
+        // A chain that can't be used is reported even if the fork no longer counts the lock as on.
+        let broken = TailnetLockState {
+            problem: Some("the stored chain can't be read".into()),
+            ..TailnetLockState::default()
+        };
+        let lock = tailnet_lock(&broken).unwrap();
+        assert_eq!(lock.problem, "the stored chain can't be read");
+        assert!(lock.needs_attention());
+    }
 
     fn runtime() -> Runtime {
         tokio::runtime::Builder::new_multi_thread()
