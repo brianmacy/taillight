@@ -18,7 +18,7 @@ the menu.
 - Connected, internet traffic leaving through an exit node: the light shines yellow, with the four rays.
 - An exit node chosen but none working, with the settings saying to go directly then, is the white light: traffic
   leaves directly.
-- VoiceOver reads "Taillight, connected" or "Taillight, connected through an exit node".
+- VoiceOver reads "Taillight, connected" or "Taillight, connected through an exit node". *Blocked* shows whenever the tunnel holds internet traffic back, also before it has connected and when it could not start.
 - With Increase Contrast or Differentiate Without Color the icon is one colour, and the rays still tell the two apart.
 - The icon, the header's sentence and VoiceOver follow the routes in place (brianmacy/taillight#21). An exit node in use
   that has dropped out of the device list still shows the rays; the header then says *Internet traffic leaves through an

@@ -645,8 +645,9 @@ pub fn menu_state(tunnel: Tunnel, notice: Option<&str>) -> MenuState {
                 _ if status.blocking => vec![way_out()],
                 _ => Vec::new(),
             };
+            // Blocked also before it has connected, or when it could not start: the tunnel holds traffic back then too.
             let icon = match status.state {
-                State::Running if status.blocking => Icon::Blocked,
+                _ if status.blocking => Icon::Blocked,
                 State::Running if status.exit_node_id.is_some() => Icon::ThroughExitNode,
                 State::Running => Icon::Connected,
                 _ => Icon::Off,
@@ -1032,6 +1033,15 @@ mod tests {
         });
         assert_eq!(blocked.icon, Icon::Blocked);
         assert_eq!(blocked.header.title, "Internet blocked");
+        // The tunnel could not start, and holds internet traffic back.
+        let stopped = up(Status {
+            state: State::Stopped,
+            problem: "the Keychain can't be read: locked".into(),
+            blocking: true,
+            ..Status::default()
+        });
+        assert_eq!(stopped.icon, Icon::Blocked);
+        assert_eq!(lines(&stopped.entries)[0], "Turn Off Exit Node");
     }
 
     #[test]
