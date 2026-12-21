@@ -1,9 +1,9 @@
 //! One item in the Keychain, where the tunnel keeps the node's keys (docs/adr/0012-keys-in-the-keychain.md).
 //!
-//! The item is in the data protection keychain where macOS allows it: tied to this Mac, and readable once the Mac has
-//! been unlocked after it started. Where macOS gives a program none, as it may a system extension that runs as root,
-//! the item is in the file-based keychain, which for root is the System keychain, unlocked at start-up. Neither asks
-//! anybody for a password: the item belongs to the program that made it.
+//! The item is in the first keychain that macOS gives the program: the data protection keychain, tied to this Mac and
+//! readable once it has been unlocked after it started; otherwise the file-based keychain, which for root is the
+//! System keychain, unlocked at start-up. None asks anybody for a password: the item belongs to the
+//! program that made it.
 
 use std::ptr;
 
@@ -12,7 +12,7 @@ use objc2_core_foundation::{
 };
 use objc2_security::{
     SecItemAdd, SecItemCopyMatching, SecItemDelete, SecItemUpdate, errSecDuplicateItem,
-    errSecItemNotFound, errSecMissingEntitlement,
+    errSecItemNotFound, errSecMissingEntitlement, errSecNotAvailable,
 };
 
 /// One of the Security framework's constants.
@@ -28,8 +28,8 @@ type OSStatus = i32;
 
 const NOT_FOUND: OSStatus = errSecItemNotFound;
 const DUPLICATE: OSStatus = errSecDuplicateItem;
-/// What macOS answers a program that may not use the data protection keychain.
-const NOT_ENTITLED: OSStatus = errSecMissingEntitlement;
+/// What macOS answers a program that may not use a keychain, or for which it has none: the next one is tried.
+const UNAVAILABLE: [OSStatus; 2] = [errSecMissingEntitlement, errSecNotAvailable];
 
 /// Which keychain holds an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,8 +69,10 @@ impl Item {
         }
     }
 
-    /// What the item holds, and where, from the first keychain that has it; `None` if none has.
+    /// What the item holds, and where, from the first keychain that has it; `None` if none has. An error if macOS
+    /// gave no keychain at all, as the item may then be in one that is not there now.
     pub fn read(&self) -> Result<Option<(Vec<u8>, Keychain)>, Error> {
+        let mut unavailable = None;
         for keychain in Keychain::ALL {
             let query = self.query(
                 keychain,
@@ -98,7 +100,10 @@ impl Item {
                     })?;
                     return Ok(Some((data.to_vec(), keychain)));
                 }
-                NOT_FOUND | NOT_ENTITLED => continue,
+                NOT_FOUND => unavailable = Some(None),
+                status if UNAVAILABLE.contains(&status) => {
+                    unavailable.get_or_insert(Some(status));
+                }
                 status => {
                     return Err(Error {
                         what: "read the item",
@@ -107,13 +112,20 @@ impl Item {
                 }
             }
         }
-        Ok(None)
+        match unavailable {
+            Some(Some(status)) => Err(Error {
+                what: "read the item",
+                status,
+            }),
+            _ => Ok(None),
+        }
     }
 
-    /// Keeps `data` in the item, in the data protection keychain if macOS allows it, otherwise in the file-based one.
-    /// Says which. An item in the other keychain is removed, so that only one holds the keys.
+    /// Keeps `data` in the item, in the first keychain that macOS gives, and says which. An item in another keychain
+    /// is removed, so that only one holds the keys.
     pub fn write(&self, data: &[u8]) -> Result<Keychain, Error> {
         let data = CFData::from_bytes(data);
+        let mut last = errSecNotAvailable;
         for keychain in Keychain::ALL {
             match self.write_in(keychain, &data) {
                 Ok(()) => {
@@ -122,17 +134,17 @@ impl Item {
                     }
                     return Ok(keychain);
                 }
-                Err(e) if e.status == NOT_ENTITLED => continue,
+                Err(e) if UNAVAILABLE.contains(&e.status) => last = e.status,
                 Err(e) => return Err(e),
             }
         }
         Err(Error {
             what: "keep the item",
-            status: NOT_ENTITLED,
+            status: last,
         })
     }
 
-    /// Removes the item from both keychains.
+    /// Removes the item from every keychain.
     pub fn delete(&self) -> Result<(), Error> {
         Keychain::ALL
             .into_iter()
@@ -142,7 +154,7 @@ impl Item {
     fn write_in(&self, keychain: Keychain, data: &CFData) -> Result<(), Error> {
         let value: &CFType = data;
         let mut attributes = vec![(sec!(kSecValueData), value)];
-        if keychain == Keychain::DataProtection {
+        if keychain != Keychain::File {
             attributes.push((
                 sec!(kSecAttrAccessible),
                 sec!(kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly),
@@ -166,7 +178,8 @@ impl Item {
     fn delete_in(&self, keychain: Keychain) -> Result<(), Error> {
         // SAFETY: the dictionary holds the keys SecItem documents.
         match unsafe { SecItemDelete(opaque(&self.query(keychain, &[]))) } {
-            NOT_FOUND | NOT_ENTITLED => Ok(()),
+            NOT_FOUND => Ok(()),
+            status if UNAVAILABLE.contains(&status) => Ok(()),
             status => check(status, "remove the item"),
         }
     }
@@ -179,10 +192,10 @@ impl Item {
     ) -> CFRetained<CFDictionary<CFString, CFType>> {
         let service = CFString::from_str(&self.service);
         let account = CFString::from_str(&self.account);
-        let modern = if keychain == Keychain::DataProtection {
-            yes()
-        } else {
+        let modern = if keychain == Keychain::File {
             no()
+        } else {
+            yes()
         };
         let mut pairs: Vec<(&CFString, &CFType)> = vec![
             (sec!(kSecClass), sec!(kSecClassGenericPassword)),
