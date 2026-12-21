@@ -1046,7 +1046,8 @@ async fn watch_exit_node(shared: Arc<Shared>) {
             *lock(&shared.busy_at) = now;
         }
         seen = (total, now);
-        if lock(&shared.settings).wants_exit_node() && ping_due(&shared, pinged_at, now) {
+        // Also with no exit node wanted, so that the menu can say how each one is before one is chosen.
+        if ping_due(&shared, pinged_at, now) {
             pinged_at = Some(now);
             tokio::spawn(ping_candidates(shared.clone()));
         }
