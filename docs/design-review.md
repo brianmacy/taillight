@@ -9,6 +9,17 @@ captures only Taillight's own windows, by number; what may be behind them is nev
 in another app closes a menu, so do it while nobody uses the Mac. `traffic-empty` has to be taken by itself.
 The devices are made up.
 
+## 2026-12-21: the menu and Settings, against macOS's own controls
+
+Reviewed for native feel, dark mode, text size, VoiceOver and the keyboard, in light and dark.
+
+| Finding | Change |
+|---|---|
+| The header's switch, while off, had a mid-grey track: heavier than the system's switch, which is faint in both modes | The off track is `quaternaryLabelColor`, as faint as the system's, and the white knob has a thin edge in place of the system's shadow |
+| While Settings or the traffic window is open, the app menu had only *Quit Taillight* | *About Taillight*, *Hide Taillight* (⌘H), *Hide Others* (⌥⌘H), *Show All*, then *Quit Taillight*, as in every Mac app |
+| On *Exit Nodes* the two pop-up buttons, one above the other, had different widths | The same width |
+| `taillight looks` showed an update to 0.1.1 as ready to a build that is 0.1.2 | The sample update is one past the build |
+
 ## 2026-12-19: Taillight 1.1
 
 Built from the design system's frozen Taillight 1.1.

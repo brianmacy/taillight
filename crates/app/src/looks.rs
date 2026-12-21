@@ -295,6 +295,13 @@ fn states() -> Vec<(&'static str, MenuState)> {
     .into()
 }
 
+/// `version` with its last number one higher, and a build number: 0.1.2 gives 0.1.3-120.
+fn next_patch(version: &str) -> String {
+    let (start, patch) = version.rsplit_once('.').unwrap_or(("0.1", "0"));
+    let patch: u64 = patch.parse().unwrap_or(0);
+    format!("{start}.{}-120", patch + 1)
+}
+
 /// Writes the menus as text into `folder`; with `--light` or `--dark`, opens the menus and the windows
 /// in turn and captures each instead, or only those named. `--contrast` is as with Increase Contrast, and
 /// `-AppleAccentColor 6` as with the pink accent colour: AppKit itself reads that one.
@@ -330,7 +337,8 @@ pub fn run(folder: PathBuf, args: &[String]) -> ExitCode {
         .unwrap_or_default();
     let keys = |down: usize, then: &[Key]| [vec![DOWN; down], then.to_vec()].concat();
     let now = std::time::SystemTime::now();
-    let newer: Version = match "0.1.1-120".parse() {
+    // One patch past this build, so that the update is newer than "You have Taillight …".
+    let newer: Version = match next_patch(env!("CARGO_PKG_VERSION")).parse() {
         Ok(version) => version,
         Err(why) => unreachable!("{why}"),
     };
@@ -486,4 +494,21 @@ pub fn run(folder: PathBuf, args: &[String]) -> ExitCode {
         ..SampleApp::default()
     };
     looks::on_screen(app, shots, look, folder)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sample_update_is_newer_than_this_build() {
+        assert_eq!(next_patch("0.1.2"), "0.1.3-120");
+        let newer: Version = next_patch(env!("CARGO_PKG_VERSION"))
+            .parse()
+            .expect("a version");
+        let this: Version = format!("{}-0", env!("CARGO_PKG_VERSION"))
+            .parse()
+            .expect("a version");
+        assert!(newer > this);
+    }
 }
