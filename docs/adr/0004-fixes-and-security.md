@@ -86,7 +86,7 @@ Decided 2026-12-21, on fork `.27`.
 - **Peers that may reach only the PeerAPI carry no traffic (2026-12-21, brianmacy/taillight#20).** The fork marks a peer
   `unsigned_peer_api_only` when the lock lets it in for the PeerAPI alone (a device shared in from another tailnet). Its routes
   are not signed, so Taillight never offers or chooses it as exit node and leaves out its subnet routes, whatever the fork
-  does with them (the fork's own fix is brianmacy/tailscale-rs#20). `Device::offers_exit_node` is the one rule the engine's
+  does with them (the fork's own fix, in `.28`, is brianmacy/tailscale-rs#20: such a peer no longer gets `0.0.0.0/0` or `::/0`). `Device::offers_exit_node` is the one rule the engine's
   choice, the menu, Settings and the CLI use. The engine also says `exit_node_option: false` for such a peer, so an app of the
   version before does not offer it either. Beyond the PeerAPI it reaches nothing of this Mac: the engine drops its packets
   that the PeerAPI does not take, as Go's packet filter does for such a peer.
