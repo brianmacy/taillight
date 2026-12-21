@@ -12,14 +12,16 @@ state in the Keychain, and so do Apple's guidelines for secrets.
 
 1. **The keys are one item in the Keychain**, a password item of `com.brianmacy.taillight.tunnel` and `node-keys`, holding the same
    JSON as `keys.json`.
-2. **The data protection keychain, where macOS allows it.** The item there is tied to this Mac and can be read once the Mac has been
-   unlocked after it started. macOS may give a system extension that runs as root no data protection keychain; the item is then
-   in the file-based keychain, which for root is the System keychain, unlocked at start-up. The tunnel logs which.
+2. **The first keychain that macOS gives the tunnel.** That would be the data protection keychain, tied to this Mac. But macOS
+   gives a system extension that runs as root none (`errSecNotAvailable`, tried on macOS 27), so the tunnel's item is in the
+   System keychain, `/Library/Keychains/System.keychain`, which macOS unlocks at start-up. The tunnel logs which keychain it
+   used. The user-independent keychain for daemons, `kSecUseUserIndependentKeychain`, is not in macOS 27's Security framework.
 3. **Nobody is asked for a password.** The item belongs to the tunnel that made it, and the tunnel has no window to ask from: a
    keychain that refuses gives an error.
 4. **The keys move when the tunnel starts.** With keys in `keys.json` and none in the Keychain, the tunnel keeps them in the
    Keychain, reads them back, and only then removes the file. The device keeps who it is, and nobody signs in again.
-5. **A Keychain that fails never makes new keys.** If it can't be read and there is a file, the keys stay in the file. If there is
+5. **A Keychain that fails never makes new keys.** A read counts as "no keys" only if some keychain answered. If none can be read
+   and there is a file, the keys stay in the file. If there is
    no file, the tunnel does not start, as new keys would make this another device.
 6. **A company can turn it off** with `encrypt_state: false` among its defaults ([ADR 0010](0010-company-defaults.md)), as
    Tailscale's `EncryptState`. The keys then move back into `keys.json` when the tunnel next starts. The setting is written into
