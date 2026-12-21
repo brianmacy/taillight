@@ -277,16 +277,17 @@ fn bars(sample: &Sample, received: f64, sent: f64, height: f64) -> (f64, f64) {
     )
 }
 
-/// Draws the last minute up to `now`, newest at the right: received upwards, sent downwards.
+/// Draws the last minute up to `now`, newest at the right: sent upwards, received downwards.
 fn draw_traffic(frame: NSRect, samples: &[Sample], now: u64, highlighted: bool) {
     let peak = |line| samples.iter().map(|s| s.mbits(line)).fold(0.0, f64::max);
     let (received, sent) = (peak(Line::Received), peak(Line::Sent));
     // One point is the line between the two.
     let height = frame.size.height - 1.0;
+    // Sent goes up and received down, as the arrows beside it say.
     let zero = if received + sent > 0.0 {
-        height * received / (received + sent)
+        height * sent / (received + sent)
     } else {
-        height
+        0.0
     };
     let zero = (frame.origin.y + zero).round();
     let fill = |x: f64, y: f64, width: f64, height: f64| {
@@ -299,7 +300,7 @@ fn draw_traffic(frame: NSRect, samples: &[Sample], now: u64, highlighted: bool) 
     } else {
         NSColor::separatorColor().setFill();
         fill(frame.origin.x, zero, frame.size.width, 1.0);
-        (BLUE.color(), YELLOW.color())
+        (YELLOW.color(), BLUE.color())
     };
     let step = frame.size.width / GRAPH_SECONDS as f64;
     for sample in samples {
@@ -308,15 +309,15 @@ fn draw_traffic(frame: NSRect, samples: &[Sample], now: u64, highlighted: bool) 
             continue;
         }
         let x = frame.origin.x + frame.size.width - (age + 1) as f64 * step;
-        let (above, below) = bars(sample, received, sent, height);
+        let (below, above) = bars(sample, received, sent, height);
         up.setFill();
         fill(x, zero - above, step, above);
         down.setFill();
         fill(x, zero + 1.0, step, below);
         // Yellow alone can't be seen on a light menu.
-        if !highlighted && below >= 0.5 {
+        if !highlighted && above >= 0.5 {
             YELLOW_LINE.color().setFill();
-            fill(x, zero + 1.0 + below - 0.5, step, 0.5);
+            fill(x, zero - above, step, 0.5);
         }
     }
 }
@@ -378,7 +379,7 @@ impl HeaderView {
     pub(crate) fn show_traffic(&self, samples: Vec<Sample>, now: u64) {
         let parts = self.ivars();
         let figures = rates(&samples, now).map_or_else(String::new, |(received, sent)| {
-            format!("Rx {received}  Tx {sent} Mbit/s")
+            format!("↓ {received}  ↑ {sent} Mbit/s")
         });
         parts.rates.setStringValue(&NSString::from_str(&figures));
         parts.traffic.replace((samples, now));
