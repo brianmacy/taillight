@@ -315,9 +315,7 @@ fn send_if_new() -> Result<(), String> {
     let _changing = lock(&CHANGING);
     let settings = load_settings()?;
     match Manager::load()? {
-        Some(manager) if manager.settings_yaml().as_deref() != Some(&settings.to_yaml()) => {
-            send(&settings)
-        }
+        Some(manager) if !manager.is_current(&settings.to_yaml()) => send(&settings),
         _ => Ok(()),
     }
 }

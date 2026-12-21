@@ -88,7 +88,8 @@ Decided 2026-12-21, on fork `.27`.
   are not signed, so Taillight never offers or chooses it as exit node and leaves out its subnet routes, whatever the fork
   does with them (the fork's own fix is brianmacy/tailscale-rs#20). `Device::offers_exit_node` is the one rule the engine's
   choice, the menu, Settings and the CLI use. The engine also says `exit_node_option: false` for such a peer, so an app of the
-  version before does not offer it either.
+  version before does not offer it either. Beyond the PeerAPI it reaches nothing of this Mac: the engine drops its packets
+  that the PeerAPI does not take, as Go's packet filter does for such a peer.
 - **Not covered,** as in the fork: compacting the stored chain, `DisallowedTKAStateIDs`, signing and the lock's admin commands.
   Taillight can't sign this Mac or clear a chain that can't be used; a chain that can't be used stays until the folder is
   removed. Nothing was tried against a real tailnet with the lock on: the owner's tailnet doesn't use it, and turning it on is

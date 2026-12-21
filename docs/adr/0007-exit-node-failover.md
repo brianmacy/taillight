@@ -78,6 +78,12 @@ another tailnet shares one, names none of them, and status says so. The menu and
   no default routes in the tunnel is directly, whatever the fork was told; default routes with the fork's exit node is through
   it; default routes without one is blocked. Before the tunnel has connected, the same holds with no exit node.
 
+  The tunnel's default routes alone did not decide where traffic went: a more specific route of another interface, which a
+  hostile DHCP server or a local process can add, won over them, and that traffic left on the LAN while the icon said an
+  exit node or *Blocked*. So the VPN configuration sets `enforceRoutes`: the tunnel's routes win over other interfaces'.
+  Its excluded routes, the bypass list, still go outside. Not `includeAllNetworks`, which would take the bypass list and the
+  LAN too. A configuration saved by an older version gets it at the next connect or settings change, since both save it.
+
   Quitting the app still leaves the block in place: it is the point of `block`. `taillight exit-node off` from a terminal is
   the way out without the app.
 

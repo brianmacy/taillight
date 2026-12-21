@@ -28,6 +28,11 @@ pub fn to_beyond(packet: &[u8], subnet_routes: &[IpNet]) -> bool {
     address(packet, 16, 24).is_some_and(|destination| beyond(destination, subnet_routes))
 }
 
+/// Whether an IP packet was sent from one of `sources`.
+pub fn from_one_of(packet: &[u8], sources: &[IpAddr]) -> bool {
+    address(packet, 12, 8).is_some_and(|source| sources.contains(&source))
+}
+
 /// The address at `v4` in an IPv4 header or at `v6` in an IPv6 one; `None` for anything else.
 fn address(packet: &[u8], v4: usize, v6: usize) -> Option<IpAddr> {
     match packet.first().map(|b| b >> 4) {
@@ -228,6 +233,30 @@ mod tests {
         ));
         assert!(!from_beyond(&[0x45, 0, 0], &subnets));
         assert!(!from_beyond(&[], &subnets));
+    }
+
+    #[test]
+    fn packets_from_one_of_some_peers() {
+        let v4 = |src: [u8; 4]| {
+            let mut packet = vec![0x45; 20];
+            packet[12..16].copy_from_slice(&src);
+            packet
+        };
+        let v6 = |src: Ipv6Addr| {
+            let mut packet = vec![0x60; 40];
+            packet[8..24].copy_from_slice(&src.octets());
+            packet
+        };
+        let shared_in: Ipv6Addr = "fd7a:115c:a1e0::9".parse().unwrap();
+        let peers = [
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 9)),
+            IpAddr::V6(shared_in),
+        ];
+        assert!(from_one_of(&v4([100, 64, 0, 9]), &peers));
+        assert!(from_one_of(&v6(shared_in), &peers));
+        assert!(!from_one_of(&v4([100, 64, 0, 2]), &peers));
+        assert!(!from_one_of(&[0x45, 0, 0], &peers));
+        assert!(!from_one_of(&v4([100, 64, 0, 9]), &[]));
     }
 
     #[test]

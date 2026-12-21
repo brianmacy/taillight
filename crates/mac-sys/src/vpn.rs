@@ -89,8 +89,18 @@ pub(crate) fn protocol(settings_yaml: &str) -> Retained<NETunnelProviderProtocol
         protocol.setProviderBundleIdentifier(Some(&NSString::from_str(TUNNEL_ID)));
         protocol.setServerAddress(Some(&NSString::from_str(NAME)));
         protocol.setProviderConfiguration(Some(&config));
+        // The tunnel's routes win over more specific ones of other interfaces, such as a hostile DHCP server's, so
+        // that what the menu bar icon says is where traffic goes. The excluded routes, the bypass list, still go
+        // outside (brianmacy/taillight#21).
+        protocol.setEnforceRoutes(true);
         protocol
     }
+}
+
+/// Whether a tunnel configuration has its routes win over other interfaces', as [`protocol`] makes it.
+pub(crate) fn enforces_routes(protocol: &NETunnelProviderProtocol) -> bool {
+    // SAFETY: a getter on a valid configuration.
+    unsafe { protocol.enforceRoutes() }
 }
 
 /// The settings text a tunnel configuration holds, if any.
@@ -154,6 +164,17 @@ impl Manager {
         // SAFETY: a getter on a loaded manager.
         let protocol = unsafe { self.0.protocolConfiguration() }?;
         settings_yaml(&*protocol.downcast::<NETunnelProviderProtocol>().ok()?)
+    }
+
+    /// Whether the saved configuration is as [`Manager::save`] makes it now with `settings_yaml`: one saved by an older
+    /// version lacks [`enforces_routes`].
+    pub fn is_current(&self, settings_yaml: &str) -> bool {
+        // SAFETY: a getter on a loaded manager.
+        let protocol = unsafe { self.0.protocolConfiguration() };
+        let protocol = protocol.and_then(|p| p.downcast::<NETunnelProviderProtocol>().ok());
+        protocol.is_some_and(|p| {
+            enforces_routes(&p) && self::settings_yaml(&p).as_deref() == Some(settings_yaml)
+        })
     }
 
     /// Saves the configuration with `settings_yaml`, enabled, and loads it again as macOS asks before connecting.
@@ -282,5 +303,6 @@ mod tests {
         // SAFETY: a getter on an object made above.
         let id = unsafe { protocol.providerBundleIdentifier() }.map(|s| s.to_string());
         assert_eq!(id.as_deref(), Some(TUNNEL_ID));
+        assert!(enforces_routes(&protocol));
     }
 }

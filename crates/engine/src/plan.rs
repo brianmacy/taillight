@@ -74,8 +74,10 @@ pub fn plan(
     local_networks: &[IpNet],
     tailnet_dns: &TailnetDns,
 ) -> Plan {
+    // A peer that Tailnet Lock lets reach only the PeerAPI routes no subnet for this Mac.
     let subnet_routes: Vec<IpNet> = peers
         .iter()
+        .filter(|p| !p.device.unsigned_peer_api_only)
         .flat_map(|p| p.subnet_routes.iter().copied())
         .collect();
     // Wanted but none healthy, with `block`, still sends everything into the tunnel, where nothing
@@ -182,6 +184,36 @@ pub(crate) mod tests {
             },
             subnet_routes: routes.iter().map(|r| r.parse().unwrap()).collect(),
         }
+    }
+
+    #[test]
+    fn a_peer_that_may_reach_only_the_peerapi_is_not_the_configured_exit_node() {
+        // A locked tailnet, and control adds an unsigned peer with the configured exit node's name and address.
+        let mut impostor = peer("mini", 2, true, &["192.168.50.0/24"]);
+        impostor.device.unsigned_peer_api_only = true;
+        let peers = [impostor];
+        for wanted in ["mini", "mini.example.ts.net", "100.64.0.2"] {
+            assert!(find_exit_node(&peers, wanted).is_none(), "{wanted}");
+        }
+        let mut failover = Failover::default();
+        let settings = settings("mini", true);
+        let choice = failover.choose(&settings, &peers, true, tokio::time::Instant::now());
+        assert_eq!(choice.node, None);
+        assert!(choice.default_routes, "blocked, as no exit node is healthy");
+        let addresses = (
+            Ipv4Addr::new(100, 64, 0, 1),
+            "fd7a:115c:a1e0::1".parse().unwrap(),
+        );
+        let plan = super::plan(
+            &settings,
+            &choice,
+            addresses,
+            &peers,
+            &[],
+            &TailnetDns::default(),
+        );
+        let lan: IpNet = "192.168.50.0/24".parse().unwrap();
+        assert!(!plan.tunnel.routes.included.contains(&lan));
     }
 
     #[test]

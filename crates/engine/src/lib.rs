@@ -170,6 +170,8 @@ struct Shared {
     changing_peerapi: tokio::sync::Mutex<()>,
     /// Signed out since the engine started: the next sign-in starts it again.
     signed_out: AtomicBool,
+    /// The addresses of the peers that Tailnet Lock lets reach only the PeerAPI: their other packets are dropped.
+    peerapi_only: Mutex<Vec<IpAddr>>,
 }
 
 /// The Mac's sleep, as macOS tells the tunnel, and its own networks, as last seen.
@@ -330,6 +332,7 @@ impl Engine {
             rest: Mutex::new(Rest::default()),
             history: Mutex::default(),
             signed_out: AtomicBool::new(false),
+            peerapi_only: Mutex::default(),
         });
         // Before macOS counts the tunnel as up, so that nothing leaves meanwhile.
         hold_back(&shared, &Phase::Starting)?;
@@ -798,11 +801,14 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
     tokio::spawn(async move {
         while let Some(mut packets) = receiver.recv().await {
             let peerapi = lock(&for_os.peerapi).clone();
+            let peerapi_only = lock(&for_os.peerapi_only).clone();
             packets.retain(|packet| {
                 !for_os.dns.take_reply(packet)
                     && !for_os.dns.doh.take(packet)
                     && !for_os.pinger.take_reply(packet)
                     && !peerapi.as_ref().is_some_and(|api| api.take(packet))
+                    // Beyond the PeerAPI, a peer that Tailnet Lock lets reach only that reaches nothing of this Mac.
+                    && !taillight_core::routes::from_one_of(packet, &peerapi_only)
             });
             if packets.is_empty() {
                 continue;
@@ -1364,6 +1370,11 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         let choice = failover.choose(&settings, &peers, quiet, now);
         (choice, failover.status(&settings, &peers, now))
     };
+    *lock(&shared.peerapi_only) = peers
+        .iter()
+        .filter(|p| p.device.unsigned_peer_api_only)
+        .flat_map(|p| [IpAddr::V4(p.device.ipv4), IpAddr::V6(p.device.ipv6)])
+        .collect();
     *lock(&shared.subnet_routes) = peers
         .iter()
         .flat_map(|p| p.subnet_routes.iter().copied())
