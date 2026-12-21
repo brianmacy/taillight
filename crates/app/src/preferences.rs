@@ -11,7 +11,7 @@ use taillight_mac_sys::{
 };
 
 use crate::{
-    edit,
+    cli, edit,
     menu::{self, AppMenu, Tunnel, lock, log_failure, sentence},
     run, updates,
 };
@@ -219,7 +219,10 @@ fn account(tunnel: &Tunnel) -> (String, String, Option<Question>) {
             let detail = status
                 .this_device
                 .as_ref()
-                .map(|me| format!("This Mac is {} on your network.", me.name));
+                .map(|me| format!("This Mac is {} on your network.", me.name))
+                .into_iter()
+                .chain(cli::tailnet_lock_sentence(status))
+                .reduce(|a, b| format!("{a} {b}"));
             let question = Question {
                 title: match account {
                     Some(name) => format!("Sign out {name}?"),
@@ -276,7 +279,7 @@ fn what_ends(status: &Status) -> String {
 
 #[cfg(test)]
 mod tests {
-    use taillight_core::ipc::{Device, User};
+    use taillight_core::ipc::{Device, TailnetLock, User};
 
     use super::*;
 
@@ -378,6 +381,44 @@ mod tests {
             assert_eq!(shown.account, account);
             assert_eq!(shown.sign_out, None);
         }
+    }
+
+    #[test]
+    fn the_account_says_what_tailnet_lock_does() {
+        let detail = |lock: Option<TailnetLock>| {
+            let status = Status {
+                tailnet_lock: lock,
+                ..running()
+            };
+            account(&Tunnel::Up(Box::new(status))).1
+        };
+        assert_eq!(detail(None), "This Mac is macbook on your network.");
+        assert_eq!(
+            detail(Some(TailnetLock::default())),
+            "This Mac is macbook on your network. Tailnet Lock is on."
+        );
+        assert_eq!(
+            detail(Some(TailnetLock {
+                left_out: 2,
+                ..TailnetLock::default()
+            })),
+            "This Mac is macbook on your network. Tailnet Lock is on. It leaves out 2 devices \
+             without a valid signature."
+        );
+        assert!(
+            detail(Some(TailnetLock {
+                locked_out: true,
+                ..TailnetLock::default()
+            }))
+            .ends_with("signs it from a trusted device.")
+        );
+        assert!(
+            detail(Some(TailnetLock {
+                problem: "unreadable".into(),
+                ..TailnetLock::default()
+            }))
+            .contains("can’t check devices with it")
+        );
     }
 
     #[test]

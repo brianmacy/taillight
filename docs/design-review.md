@@ -9,6 +9,21 @@ captures only Taillight's own windows, by number; what may be behind them is nev
 in another app closes a menu, so do it while nobody uses the Mac. `traffic-empty` has to be taken by itself.
 The devices are made up.
 
+## 2026-12-21: Tailnet Lock
+
+Samples `lock-locked-out`, `lock-problem`, `settings-lock-on` and `settings-lock-locked-out`, light and dark.
+
+- A note under the header's sentence, and the header's warning triangle, only when Tailnet Lock keeps this Mac apart: *Tailnet
+  Lock: sign this Mac from a trusted device* or *Tailnet Lock can’t check devices: they’re left out*. Both fit on one line at
+  the menu's width; the first draft of the second (*…, so it leaves them out*) took two. With the lock on and working the
+  menu says nothing.
+- *Settings → General* adds a sentence to the account's: *Tailnet Lock is on.*, how many devices it leaves out, or what keeps
+  this Mac apart.
+- Accessibility: the notes are in what VoiceOver reads for the header, so the warning is not in the triangle alone; system
+  secondary text colours, as the other notes.
+- Left for later: neither state has a next step in the app. Taillight can't sign this Mac, and can't clear a chain that can't
+  be used.
+
 ## 2026-12-19: Taillight 1.1
 
 Built from the design system's frozen Taillight 1.1.

@@ -512,6 +512,11 @@ fn up_header(status: &Status) -> Header {
             .notes
             .push("Your network’s DNS servers can’t be used".into());
     }
+    if let Some(note) = cli::tailnet_lock_note(status) {
+        // Connected, but devices that check signatures don't take this Mac, or this Mac doesn't take them.
+        header.alert = true;
+        header.notes.push(note.into());
+    }
     header
 }
 
@@ -784,6 +789,8 @@ fn device_menu(device: &Device, takes_files: bool) -> MenuEntry {
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
+
+    use taillight_core::ipc::TailnetLock;
 
     use super::*;
 
@@ -1256,6 +1263,42 @@ mod tests {
         assert_eq!(
             state.header.notes,
             ["Your network’s DNS servers can’t be used"]
+        );
+    }
+
+    #[test]
+    fn tailnet_lock_is_noted_only_when_it_keeps_this_mac_apart() {
+        let with = |lock: TailnetLock| {
+            let status = Status {
+                state: State::Running,
+                tailnet_lock: Some(lock),
+                ..Status::default()
+            };
+            let header = menu_state(Tunnel::Up(Box::new(status)), None).header;
+            assert_eq!(header.alert, !header.notes.is_empty());
+            header.notes
+        };
+        assert!(
+            with(TailnetLock {
+                left_out: 3,
+                ..TailnetLock::default()
+            })
+            .is_empty()
+        );
+        assert_eq!(
+            with(TailnetLock {
+                locked_out: true,
+                ..TailnetLock::default()
+            }),
+            ["Tailnet Lock: sign this Mac from a trusted device"]
+        );
+        assert_eq!(
+            with(TailnetLock {
+                locked_out: true,
+                problem: "the stored chain can't be read".into(),
+                left_out: 0,
+            }),
+            ["Tailnet Lock can’t check devices: they’re left out"]
         );
     }
 
