@@ -2521,12 +2521,12 @@ dependencies = [
 
 [[package]]
 name = "taillight-app"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64",
  "serde",
  "serde_json",
- "taillight-core 0.1.2",
+ "taillight-core 0.1.3",
  "taillight-mac-sys",
  "taillight-taildrop",
  "taillight-updates",
@@ -2536,10 +2536,10 @@ dependencies = [
 
 [[package]]
 name = "taillight-client"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "serde_json",
- "taillight-core 0.1.2",
+ "taillight-core 0.1.3",
  "taillight-mac-sys",
  "tempfile",
  "thiserror",
@@ -2560,7 +2560,7 @@ dependencies = [
 
 [[package]]
 name = "taillight-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "ipnet",
  "serde",
@@ -2574,7 +2574,7 @@ dependencies = [
 
 [[package]]
 name = "taillight-engine"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64",
  "bytes",
@@ -2586,7 +2586,7 @@ dependencies = [
  "serde",
  "serde_json",
  "simple-dns",
- "taillight-core 0.1.2",
+ "taillight-core 0.1.3",
  "taillight-taildrop",
  "tailscale",
  "tempfile",
@@ -2601,7 +2601,7 @@ dependencies = [
 
 [[package]]
 name = "taillight-mac-sys"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "block2",
  "cc",
@@ -2618,30 +2618,30 @@ dependencies = [
  "objc2-service-management",
  "objc2-system-extensions",
  "objc2-user-notifications",
- "taillight-core 0.1.2",
+ "taillight-core 0.1.3",
  "thiserror",
 ]
 
 [[package]]
 name = "taillight-taildrop"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "bytes",
  "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",
- "taillight-core 0.1.2",
+ "taillight-core 0.1.3",
  "tempfile",
  "tokio",
 ]
 
 [[package]]
 name = "taillight-tunnel"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "ipnet",
- "taillight-core 0.1.2",
+ "taillight-core 0.1.3",
  "taillight-engine",
  "taillight-mac-sys",
  "tracing",
@@ -2649,7 +2649,7 @@ dependencies = [
 
 [[package]]
 name = "taillight-updates"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "aws-lc-rs",
  "rustix",
