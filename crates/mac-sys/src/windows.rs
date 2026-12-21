@@ -129,6 +129,8 @@ fn main_menu(main: MainThreadMarker) -> Retained<NSMenu> {
             &[
                 ("About Taillight", sel!(orderFrontStandardAboutPanel:), ""),
                 (LINE, sel!(terminate:), ""),
+                ("Settings…", sel!(openSettings:), ","),
+                (LINE, sel!(terminate:), ""),
                 ("Hide Taillight", sel!(hide:), "h"),
                 ("Hide Others", sel!(hideOtherApplications:), "h"),
                 ("Show All", sel!(unhideAllApplications:), ""),
@@ -172,6 +174,10 @@ fn main_menu(main: MainThreadMarker) -> Retained<NSMenu> {
                     &NSString::from_str(key),
                 )
             };
+            if *action == sel!(openSettings:) {
+                // SAFETY: the menu bar's target has `openSettings:`, and lives as long as the app.
+                unsafe { item.setTarget(crate::menu_bar::settings_target().as_deref()) };
+            }
             if *action == sel!(hideOtherApplications:) {
                 item.setKeyEquivalentModifierMask(
                     NSEventModifierFlags::Command | NSEventModifierFlags::Option,
