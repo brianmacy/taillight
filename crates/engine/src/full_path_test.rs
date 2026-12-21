@@ -175,7 +175,7 @@ fn full_path_with_taildrop() {
     let keys = NodeState::generate();
     peer_runtime
         .block_on(tailscale::config::save_key_file(
-            state_dir.path().join(KEY_FILE),
+            state_dir.path().join(keys::KEY_FILE),
             &(&keys).into(),
         ))
         .unwrap();

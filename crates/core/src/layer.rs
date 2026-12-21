@@ -41,6 +41,7 @@ pub struct Layer {
     debug_log: Option<Vec<String>>,
     check_for_updates: Option<bool>,
     install_updates: Option<bool>,
+    encrypt_state: Option<bool>,
 }
 
 /// The document as written, before it is checked.
@@ -63,6 +64,7 @@ struct File {
     taildrop_folder: Option<String>,
     check_for_updates: Option<bool>,
     install_updates: Option<bool>,
+    encrypt_state: Option<bool>,
 }
 
 impl From<SettingsErrorKind> for SettingsError {
@@ -132,6 +134,7 @@ impl Layer {
             }),
             check_for_updates: file.check_for_updates,
             install_updates: file.install_updates,
+            encrypt_state: file.encrypt_state,
         };
         Ok((layer, notices, file.version))
     }
@@ -158,6 +161,7 @@ impl Layer {
             debug_log: self.debug_log.clone().unwrap_or(below.debug_log),
             check_for_updates: self.check_for_updates.unwrap_or(below.check_for_updates),
             install_updates: self.install_updates.unwrap_or(below.install_updates),
+            encrypt_state: self.encrypt_state.unwrap_or(below.encrypt_state),
         }
     }
 
@@ -186,7 +190,8 @@ impl Layer {
             exit_node_resolvers,
             debug_log,
             check_for_updates,
-            install_updates
+            install_updates,
+            encrypt_state
         );
         let only_in = |a: &Settings, b: &Settings| -> Vec<BypassEntry> {
             let only = a.bypass.iter().filter(|entry| !b.bypass.contains(entry));
@@ -272,6 +277,13 @@ impl Layer {
                 "install_updates",
                 on.to_string(),
                 "install it by itself while no exit node is chosen",
+            );
+        }
+        if let Some(on) = self.encrypt_state {
+            line(
+                "encrypt_state",
+                on.to_string(),
+                "keep the keys in the Keychain; read when the tunnel starts",
             );
         }
         let bypass = |entries: &[BypassEntry]| -> Vec<String> {
@@ -368,6 +380,9 @@ impl From<&Settings> for Layer {
             debug_log: Some(settings.debug_log).filter(|targets| !targets.is_empty()),
             check_for_updates: None,
             install_updates: None,
+            // Written only when off, so that a tunnel of the version before, which does not know it, can still
+            // read the settings of a Mac that keeps the default.
+            encrypt_state: (!settings.encrypt_state).then_some(false),
         }
     }
 }
@@ -504,6 +519,18 @@ fn exit_node_list(list: Vec<String>) -> Result<Vec<String>, SettingsErrorKind> {
 mod tests {
     use super::*;
     use crate::settings::AUTO;
+
+    #[test]
+    fn the_tunnel_sees_encrypt_state_only_when_it_is_off() {
+        let defaults = Settings::defaults();
+        assert!(defaults.encrypt_state);
+        assert!(!defaults.to_yaml().contains("encrypt_state"));
+        let (company, _) = Layer::from_yaml("{\"encrypt_state\": false}").unwrap();
+        let off = merged(Some(&company), &Layer::default()).0;
+        assert!(!off.encrypt_state);
+        let (read, _) = Settings::from_yaml(&off.to_yaml()).unwrap();
+        assert!(!read.encrypt_state);
+    }
 
     #[test]
     fn updates_are_settings_that_the_tunnel_does_not_see() {

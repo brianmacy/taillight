@@ -17,6 +17,7 @@ reasons are in [ADR 0010](adr/0010-company-defaults.md).
    | `accept_routes` | `true` | use other devices' subnet routes |
    | `check_for_updates` | `true` | look for a new version of Taillight once a day |
    | `install_updates` | `false` | install it by itself while no exit node is chosen |
+   | `encrypt_state` | `false` | keep the node's keys in `keys.json` instead of the Keychain ([ADR 0012](adr/0012-keys-in-the-keychain.md)); `true` by default |
 
    To decide about updates for everyone, so that people can't change it, set `SUEnableAutomaticChecks` and
    `SUAutomaticallyUpdate` to true or false beside `Defaults`.

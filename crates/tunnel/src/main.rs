@@ -14,15 +14,38 @@ use taillight_core::{
     traffic::Counters,
     tunnel_settings::TunnelSettings,
 };
-use taillight_engine::{Engine, Os};
+use taillight_engine::{Engine, Os, Secrets};
 use taillight_mac_sys::{
-    backups, host, interfaces,
+    backups, host, interfaces, keychain,
     tunnel::{self, StartOptions, Tunnel, TunnelHandler},
     xpc,
 };
 
-/// Where the node's keys are kept, under the sandbox container's home.
+/// Where the node's state is kept, under the sandbox container's home: its keys too, where the Keychain is not used.
 const STATE_DIR: &str = "Library/Application Support/Taillight";
+/// The node's keys in the Keychain.
+const KEYCHAIN_SERVICE: &str = "com.brianmacy.taillight.tunnel";
+const KEYCHAIN_ACCOUNT: &str = "node-keys";
+
+/// The node's keys in the Keychain.
+struct Keychain(keychain::Item);
+
+impl Secrets for Keychain {
+    fn read(&self) -> Result<Option<Vec<u8>>, String> {
+        let read = self.0.read().map_err(|e| e.to_string())?;
+        Ok(read.map(|(secret, _)| secret))
+    }
+
+    fn write(&self, secret: &[u8]) -> Result<(), String> {
+        let kept = self.0.write(secret).map_err(|e| e.to_string())?;
+        tracing::info!(?kept, "the node's keys are in the Keychain");
+        Ok(())
+    }
+
+    fn delete(&self) -> Result<(), String> {
+        self.0.delete().map_err(|e| e.to_string())
+    }
+}
 
 /// The tunnel, as the engine sees macOS.
 struct MacOs(Tunnel);
@@ -46,6 +69,11 @@ impl Os for MacOs {
 
     fn host_name(&self) -> Option<String> {
         host::host_name()
+    }
+
+    fn secrets(&self) -> Option<Box<dyn Secrets>> {
+        let item = keychain::Item::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
+        Some(Box::new(Keychain(item)))
     }
 }
 

@@ -1,0 +1,32 @@
+# 0012: The node's keys are in the Keychain
+
+**Status: accepted (2026-12-21) and built.** The code is in `crates/mac-sys/src/keychain.rs` and `crates/engine/src/keys.rs`.
+
+## Why
+
+The tunnel kept the node's machine and node keys in `keys.json`, in its sandbox folder. Only root could read the file, and it was
+kept out of backups, but it was not encrypted, and any program running as root could copy it. Tailscale's own Mac apps keep their
+state in the Keychain, and so do Apple's guidelines for secrets.
+
+## Decision
+
+1. **The keys are one item in the Keychain**, a password item of `com.brianmacy.taillight.tunnel` and `node-keys`, holding the same
+   JSON as `keys.json`.
+2. **The data protection keychain, where macOS allows it.** The item there is tied to this Mac and can be read once the Mac has been
+   unlocked after it started. macOS may give a system extension that runs as root no data protection keychain; the item is then
+   in the file-based keychain, which for root is the System keychain, unlocked at start-up. The tunnel logs which.
+3. **Nobody is asked for a password.** The item belongs to the tunnel that made it, and the tunnel has no window to ask from: a
+   keychain that refuses gives an error.
+4. **The keys move when the tunnel starts.** With keys in `keys.json` and none in the Keychain, the tunnel keeps them in the
+   Keychain, reads them back, and only then removes the file. The device keeps who it is, and nobody signs in again.
+5. **A Keychain that fails never makes new keys.** If it can't be read and there is a file, the keys stay in the file. If there is
+   no file, the tunnel does not start, as new keys would make this another device.
+6. **A company can turn it off** with `encrypt_state: false` among its defaults ([ADR 0010](0010-company-defaults.md)), as
+   Tailscale's `EncryptState`. The keys then move back into `keys.json` when the tunnel next starts. The setting is written into
+   the tunnel's settings only when off, so that a tunnel of the version before still reads the settings of a Mac that keeps the
+   default ([ADR 0011](0011-message-versions.md)).
+
+## What it does not do
+
+A program running as root can still do much on a Mac: it can't read the item without being the tunnel, but it can, for example,
+replace the tunnel. The Keychain keeps the keys encrypted at rest and out of reach of other programs and copies of the disk.

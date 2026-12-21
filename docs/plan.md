@@ -306,7 +306,8 @@ with `accept_routes`; status sorted by name. **Done:** 6 tests pass; the fork's 
 ### Task 3.2: tunnel over the engine
 
 `TunnelHandler::start` returns `Result<Option<TunnelSettings>, String>`; `None` means bare settings (no addresses, no routes).
-State lives in the extension's sandbox container (`$HOME/Library/Application Support/Taillight/keys.json`).
+State lives in the extension's sandbox container (`$HOME/Library/Application Support/Taillight`), and its keys in the Keychain
+([ADR 0012](adr/0012-keys-in-the-keychain.md)).
 **Test:** mac-sys unit test: bare settings have no IPv4, IPv6 or DNS settings. `interfaces::local_networks` (getifaddrs) leaves
 out loopback, point-to-point links and IPv6 link-local; if it fails, `local` keeps nothing out (traffic stays in).
 **Done:** mac-sys has 7 unit tests and 1 integration test, all passing; the bundle builds with the engine inside.

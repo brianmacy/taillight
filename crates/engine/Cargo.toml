@@ -17,6 +17,8 @@ hyper.workspace = true
 hyper-util.workspace = true
 ipnet.workspace = true
 rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tailscale.workspace = true
 taillight-core.workspace = true
 taillight-taildrop.workspace = true
@@ -28,7 +30,6 @@ tracing.workspace = true
 [dev-dependencies]
 # The test control server and nodes, for the full-path test; tests only.
 tailscale = { workspace = true, features = ["test-util"] }
-serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 ts_keys.workspace = true

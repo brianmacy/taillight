@@ -5,6 +5,7 @@ pub mod debug_log;
 pub mod dns;
 mod doh;
 mod failover;
+mod keys;
 mod peerapi;
 mod ping;
 pub mod plan;
@@ -41,12 +42,11 @@ use tokio::{
     sync::{Notify, watch},
 };
 
-use crate::plan::Peer;
+pub use crate::keys::Secrets;
+use crate::{keys::Keys, plan::Peer};
 
 /// What the engine reports to control as the client's name.
 const CLIENT_NAME: &str = "Taillight";
-/// The node's keys, in the state folder.
-const KEY_FILE: &str = "keys.json";
 /// Where files that arrived wait for the app, beside it.
 const TAILDROP_FOLDER: &str = "taildrop";
 /// The PeerAPI's ports: below those macOS gives to its own connections, whose packets it would take,
@@ -106,6 +106,10 @@ pub trait Os: Send + Sync + 'static {
     fn counters(&self) -> Result<taillight_core::traffic::Counters, String>;
     /// The name the device registers with, as Tailscale's own app names it.
     fn host_name(&self) -> Option<String>;
+    /// Where the node's keys are kept apart from files: the Keychain on a Mac. `None` keeps them in the state folder.
+    fn secrets(&self) -> Option<Box<dyn Secrets>> {
+        None
+    }
 }
 
 /// Where the engine is.
@@ -135,8 +139,10 @@ struct Applied {
 struct Shared {
     os: Arc<dyn Os>,
     device: Device,
-    /// Where the node's keys are, and `renew.yaml` while it moves to a new key.
+    /// Where the node's addresses are, and `renew.yaml` while it moves to a new key.
     state_dir: std::path::PathBuf,
+    /// Where the node's keys are.
+    keys: Keys,
     settings: Mutex<Settings>,
     phase: watch::Sender<Phase>,
     sender: Mutex<Option<PacketSender>>,
@@ -271,12 +277,24 @@ impl Engine {
             .thread_name("taillight-engine")
             .build()
             .map_err(|e| format!("can't start the engine's threads: {e}"))?;
-        let key_file = state_dir.join(KEY_FILE);
+        let keys = Keys::new(state_dir, os.secrets().filter(|_| settings.encrypt_state));
+        let key_state = runtime.block_on(async {
+            if !settings.encrypt_state
+                && let Some(secrets) = os.secrets()
+                && let Err(e) = keys.take_out_of(secrets.as_ref()).await
+            {
+                tracing::warn!("the keys can't move out of the Keychain: {e}");
+            }
+            keys.load().await
+        })?;
         let host_name = os.host_name();
         let old_node_key = old_node_key(state_dir);
         let device = runtime
             .block_on(async {
-                let mut config = Config::default_with_key_file(&key_file).await?;
+                let mut config = Config {
+                    key_state,
+                    ..Config::default()
+                };
                 config.client_name = Some(CLIENT_NAME.into());
                 config.requested_hostname = host_name;
                 config.old_node_key = old_node_key;
@@ -288,6 +306,7 @@ impl Engine {
             os,
             device,
             state_dir: state_dir.to_owned(),
+            keys,
             settings: Mutex::new(settings),
             phase: watch::Sender::new(Phase::Starting),
             sender: Mutex::new(None),
@@ -349,10 +368,11 @@ impl Engine {
                 samples: lock(&self.shared.history).since(since),
             },
             Request::Login if *self.shared.phase.borrow() == Phase::KeyExpired => {
-                match self
-                    .runtime
-                    .block_on(renew_node_key(&self.shared.state_dir, true))
-                {
+                match self.runtime.block_on(renew_node_key(
+                    &self.shared.state_dir,
+                    &self.shared.keys,
+                    true,
+                )) {
                     Ok(()) => Response::Restart,
                     Err(message) => Response::Error { message },
                 }
@@ -552,7 +572,7 @@ impl Engine {
             .logout()
             .await
             .map_err(|e| e.to_string())?;
-        renew_node_key(&self.shared.state_dir, false).await?;
+        renew_node_key(&self.shared.state_dir, &self.shared.keys, false).await?;
         forget_addresses(&self.shared);
         self.shared
             .phase
@@ -561,15 +581,16 @@ impl Engine {
     }
 }
 
-/// Saves a new node key in the state folder, keeping the machine key (Go's `regen`). With `keep_old`,
+/// Saves a new node key where the keys are, keeping the machine key (Go's `regen`). With `keep_old`,
 /// the old public key goes into `renew.yaml`, for the next registration to name; without, any
 /// `renew.yaml` goes, as after signing out the node starts afresh.
-async fn renew_node_key(state_dir: &std::path::Path, keep_old: bool) -> Result<(), String> {
-    let key_file = state_dir.join(KEY_FILE);
-    let mut keys = tailscale::config::load_key_file(&key_file, Default::default())
-        .await
-        .map_err(|e| format!("the keys can't be read: {e}"))?;
-    let old = keys.renew_node_key();
+async fn renew_node_key(
+    state_dir: &std::path::Path,
+    keys: &Keys,
+    keep_old: bool,
+) -> Result<(), String> {
+    let mut state = keys.load().await?;
+    let old = state.renew_node_key();
     let renew = state_dir.join(taillight_core::renew::FILE);
     if keep_old {
         std::fs::write(&renew, taillight_core::renew::to_yaml(&old.to_string()))
@@ -577,9 +598,7 @@ async fn renew_node_key(state_dir: &std::path::Path, keep_old: bool) -> Result<(
     } else {
         forget_old_node_key(state_dir);
     }
-    tailscale::config::save_key_file(&key_file, &keys)
-        .await
-        .map_err(|e| format!("the new key can't be saved: {e}"))?;
+    keys.save(&state).await?;
     tracing::info!(%old, keep_old, "saved a new node key; it is used from the next start");
     Ok(())
 }
@@ -1629,12 +1648,14 @@ mod tests {
     #[tokio::test]
     async fn a_new_node_key_and_the_old_one_beside_it() {
         let dir = tempfile::tempdir().unwrap();
-        let key_file = dir.path().join(KEY_FILE);
+        let key_file = dir.path().join(keys::KEY_FILE);
         let load = || tailscale::config::load_key_file(&key_file, Default::default());
         let before = load().await.unwrap();
         assert!(old_node_key(dir.path()).is_none());
 
-        renew_node_key(dir.path(), true).await.unwrap();
+        renew_node_key(dir.path(), &Keys::new(dir.path(), None), true)
+            .await
+            .unwrap();
         let after = load().await.unwrap();
         assert_ne!(after.node_key.as_bytes(), before.node_key.as_bytes());
         assert_eq!(after.machine_key.as_bytes(), before.machine_key.as_bytes());
@@ -1646,8 +1667,12 @@ mod tests {
         forget_old_node_key(dir.path());
         assert!(old_node_key(dir.path()).is_none());
 
-        renew_node_key(dir.path(), true).await.unwrap();
-        renew_node_key(dir.path(), false).await.unwrap();
+        renew_node_key(dir.path(), &Keys::new(dir.path(), None), true)
+            .await
+            .unwrap();
+        renew_node_key(dir.path(), &Keys::new(dir.path(), None), false)
+            .await
+            .unwrap();
         assert!(old_node_key(dir.path()).is_none());
         let signed_out = load().await.unwrap();
         assert_eq!(

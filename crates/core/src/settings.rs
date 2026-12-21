@@ -83,6 +83,9 @@ pub struct Settings {
     pub check_for_updates: bool,
     /// Whether it installs one by itself while no exit node is chosen. Only the app reads it.
     pub install_updates: bool,
+    /// Whether the tunnel keeps the node's keys in the Keychain, encrypted, rather than in a file (Tailscale's
+    /// `EncryptState`). Read when the tunnel starts.
+    pub encrypt_state: bool,
 }
 
 /// Why a settings file can't be used.
@@ -156,6 +159,7 @@ impl Settings {
             taildrop_folder: String::new(),
             check_for_updates: true,
             install_updates: false,
+            encrypt_state: true,
         })
     }
 
@@ -205,6 +209,7 @@ mod tests {
                 taildrop_folder: "~/Downloads".into(),
                 check_for_updates: true,
                 install_updates: false,
+                encrypt_state: true,
                 bypass: vec![
                     BypassEntry::Local,
                     net("17.0.0.0/8"),

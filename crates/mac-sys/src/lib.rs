@@ -6,6 +6,7 @@ pub mod dates;
 mod firefly;
 pub mod host;
 pub mod interfaces;
+pub mod keychain;
 pub mod login_item;
 #[cfg(debug_assertions)]
 pub mod looks;

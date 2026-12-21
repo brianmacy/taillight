@@ -1,0 +1,240 @@
+//! Where the node's keys are kept: in a store of secrets, the Keychain on a Mac, or else in `keys.json` in the state
+//! folder (docs/adr/0012-keys-in-the-keychain.md). The keys move between the two when the tunnel starts, so a device
+//! keeps who it is.
+
+use std::path::{Path, PathBuf};
+
+use tailscale::keys::PersistState;
+
+/// The node's keys, in the state folder, where no store of secrets is used.
+pub(crate) const KEY_FILE: &str = "keys.json";
+
+/// A place for one secret, kept apart from files.
+pub trait Secrets: Send + Sync {
+    /// The secret; `None` if there is none.
+    fn read(&self) -> Result<Option<Vec<u8>>, String>;
+    /// Keeps `secret`, in place of any before.
+    fn write(&self, secret: &[u8]) -> Result<(), String>;
+    /// Removes the secret, if there is one.
+    fn delete(&self) -> Result<(), String>;
+}
+
+/// The keys as they are written: as in `keys.json`.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Written {
+    key_state: PersistState,
+}
+
+/// Where the keys are kept.
+pub(crate) struct Keys {
+    file: PathBuf,
+    /// The store of secrets, if they are kept there.
+    secrets: Option<Box<dyn Secrets>>,
+}
+
+impl Keys {
+    /// The keys of the state folder `state_dir`, in `secrets` if given.
+    pub(crate) fn new(state_dir: &Path, secrets: Option<Box<dyn Secrets>>) -> Self {
+        Keys {
+            file: state_dir.join(KEY_FILE),
+            secrets,
+        }
+    }
+
+    /// Reads the keys, making new ones for a new device. They move into the store of secrets if they are kept there,
+    /// and out of it if not.
+    pub(crate) async fn load(&self) -> Result<PersistState, String> {
+        let Some(secrets) = &self.secrets else {
+            return self.load_file().await;
+        };
+        let file = self.file.exists();
+        let kept = match secrets.read() {
+            Ok(kept) => kept,
+            // The keys may be in it: new ones would make this another device.
+            Err(e) if !file => return Err(format!("the Keychain can't be read: {e}")),
+            Err(e) => {
+                tracing::warn!("the Keychain can't be read, so the keys stay in their file: {e}");
+                return self.load_file().await;
+            }
+        };
+        if let Some(kept) = kept {
+            let keys = parse(&kept)?;
+            if file {
+                self.remove_file("they are in the Keychain");
+            }
+            return Ok(keys);
+        }
+        let keys = if file {
+            self.load_file().await?
+        } else {
+            PersistState::default()
+        };
+        match self.keep(secrets.as_ref(), &keys) {
+            Ok(()) if file => self.remove_file("they moved to the Keychain"),
+            Ok(()) => {}
+            Err(e) => {
+                tracing::warn!("the keys stay in their file: {e}");
+                self.save_file(&keys).await?;
+            }
+        }
+        Ok(keys)
+    }
+
+    /// Saves keys that changed, where [`Keys::load`] put them.
+    pub(crate) async fn save(&self, keys: &PersistState) -> Result<(), String> {
+        match &self.secrets {
+            Some(secrets) if !self.file.exists() => self.keep(secrets.as_ref(), keys),
+            _ => self.save_file(keys).await,
+        }
+    }
+
+    /// Moves keys that are in `secrets` back into their file, for a tunnel that no longer keeps them there.
+    pub(crate) async fn take_out_of(&self, secrets: &dyn Secrets) -> Result<(), String> {
+        let Some(kept) = secrets.read()? else {
+            return Ok(());
+        };
+        if !self.file.exists() {
+            self.save_file(&parse(&kept)?).await?;
+        }
+        secrets.delete()?;
+        tracing::info!("the keys moved out of the Keychain, into their file");
+        Ok(())
+    }
+
+    /// Keeps `keys` in `secrets` and reads them back, to be sure before their file goes.
+    fn keep(&self, secrets: &dyn Secrets, keys: &PersistState) -> Result<(), String> {
+        let written = serde_json::to_vec(&Written {
+            key_state: keys.clone(),
+        })
+        .map_err(|e| e.to_string())?;
+        secrets.write(&written)?;
+        match secrets.read()? {
+            Some(read) if read == written => Ok(()),
+            _ => Err("the Keychain did not give the keys back as they were kept".into()),
+        }
+    }
+
+    async fn load_file(&self) -> Result<PersistState, String> {
+        tailscale::config::load_key_file(&self.file, Default::default())
+            .await
+            .map_err(|e| format!("the keys can't be read: {e}"))
+    }
+
+    async fn save_file(&self, keys: &PersistState) -> Result<(), String> {
+        tailscale::config::save_key_file(&self.file, keys)
+            .await
+            .map_err(|e| format!("the keys can't be saved: {e}"))
+    }
+
+    fn remove_file(&self, why: &str) {
+        match std::fs::remove_file(&self.file) {
+            Ok(()) => tracing::info!("removed {}: {why}", self.file.display()),
+            Err(e) => tracing::warn!("can't remove {}: {e}", self.file.display()),
+        }
+    }
+}
+
+fn parse(kept: &[u8]) -> Result<PersistState, String> {
+    serde_json::from_slice::<Written>(kept)
+        .map(|written| written.key_state)
+        .map_err(|e| format!("the keys in the Keychain can't be read: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    /// A store of secrets in memory: the Keychain itself is tested in taillight-mac-sys.
+    #[derive(Clone, Default)]
+    struct Memory(Arc<Mutex<Option<Vec<u8>>>>);
+
+    impl Secrets for Memory {
+        fn read(&self) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn write(&self, secret: &[u8]) -> Result<(), String> {
+            *self.0.lock().unwrap() = Some(secret.to_vec());
+            Ok(())
+        }
+        fn delete(&self) -> Result<(), String> {
+            *self.0.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    /// One that can't be used.
+    struct Broken;
+
+    impl Secrets for Broken {
+        fn read(&self) -> Result<Option<Vec<u8>>, String> {
+            Err("locked".into())
+        }
+        fn write(&self, _: &[u8]) -> Result<(), String> {
+            Err("locked".into())
+        }
+        fn delete(&self) -> Result<(), String> {
+            Err("locked".into())
+        }
+    }
+
+    fn machine(keys: &PersistState) -> String {
+        keys.machine_key.to_string()
+    }
+
+    #[tokio::test]
+    async fn keys_move_from_their_file_into_the_keychain_and_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = Keys::new(dir.path(), None).load().await.unwrap();
+        assert!(dir.path().join(KEY_FILE).exists());
+
+        let memory = Memory::default();
+        let keys = Keys::new(dir.path(), Some(Box::new(memory.clone())));
+        let moved = keys.load().await.unwrap();
+        assert_eq!(machine(&moved), machine(&before));
+        assert!(!dir.path().join(KEY_FILE).exists());
+        assert!(memory.read().unwrap().is_some());
+        // Read again, from the Keychain.
+        assert_eq!(machine(&keys.load().await.unwrap()), machine(&before));
+
+        Keys::new(dir.path(), None)
+            .take_out_of(&memory)
+            .await
+            .unwrap();
+        assert!(memory.read().unwrap().is_none());
+        let back = Keys::new(dir.path(), None).load().await.unwrap();
+        assert_eq!(machine(&back), machine(&before));
+    }
+
+    #[tokio::test]
+    async fn a_new_device_writes_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = Memory::default();
+        let keys = Keys::new(dir.path(), Some(Box::new(memory.clone())));
+        let new = keys.load().await.unwrap();
+        assert!(!dir.path().join(KEY_FILE).exists());
+        let mut renewed = new.clone();
+        renewed.renew_node_key();
+        keys.save(&renewed).await.unwrap();
+        assert!(!dir.path().join(KEY_FILE).exists());
+        let read = keys.load().await.unwrap();
+        assert_eq!(read.node_key.to_string(), renewed.node_key.to_string());
+    }
+
+    #[tokio::test]
+    async fn a_keychain_that_fails_never_makes_new_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            Keys::new(dir.path(), Some(Box::new(Broken)))
+                .load()
+                .await
+                .is_err()
+        );
+        // With a file, the keys stay in it.
+        let before = Keys::new(dir.path(), None).load().await.unwrap();
+        let kept = Keys::new(dir.path(), Some(Box::new(Broken)));
+        assert_eq!(machine(&kept.load().await.unwrap()), machine(&before));
+        assert!(dir.path().join(KEY_FILE).exists());
+    }
+}

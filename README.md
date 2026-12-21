@@ -29,6 +29,7 @@ Taillight to Applications, open it, and choose *Install* in its menu. What is st
 | [0007](docs/adr/0007-exit-node-failover.md) | Exit nodes in order of preference, `auto`, and fail-over |
 | [0010](docs/adr/0010-company-defaults.md) | Company defaults from MDM |
 | [0011](docs/adr/0011-message-versions.md) | Apps and tunnels of neighbouring versions understand each other |
+| [0012](docs/adr/0012-keys-in-the-keychain.md) | The node's keys are in the Keychain |
 
 ## Building
 
