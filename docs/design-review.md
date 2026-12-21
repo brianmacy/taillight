@@ -30,6 +30,7 @@ Then, as the user decided:
 | *This Device* showed nothing at the right, though its address is the commonest lookup | Its address, as *Exit Node* shows its choice |
 | Regular switches were the heaviest thing in each tab of Settings | Mini switches, the size System Settings uses |
 | *Settings…* was missing from the app menu while the traffic window is open | *Settings…* (⌘,) |
+| The traffic window drew received above the line, the opposite of the menu's graph and arrows | Sent above, received below, with its name, scale and pointer dots to match |
 
 Not changed: the 11pt quiet text stays `secondaryLabelColor` (3.95:1 on white in light mode, under WCAG AA's 4.5:1), as in every Mac app; Increase Contrast darkens it.
 

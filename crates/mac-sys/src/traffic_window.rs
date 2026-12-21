@@ -1,6 +1,6 @@
 //! The traffic window: what this Mac received and sent in Mbit/s, a sample a second (plan, task 6.1).
-//! A table with now, average and peak, and a chart with received traffic above the line and sent traffic
-//! below it. It asks for new samples once a second while it is open; nothing runs while it is closed.
+//! A table with now, average and peak, and a chart with sent traffic above the line and received traffic
+//! below it, as the menu's graph and arrows. It asks for new samples once a second while it is open; nothing runs while it is closed.
 
 use std::{
     cell::RefCell,
@@ -737,7 +737,7 @@ fn draw(chart: &Chart, bounds: NSRect) {
     let shown = chart.shown();
     let right = plot.origin.x + plot.size.width;
     let peak = |line| stats(shown, line).peak;
-    let axis = axis(peak(Line::Received), peak(Line::Sent));
+    let axis = axis(peak(Line::Sent), peak(Line::Received));
     let step = plot.size.height / f64::from(axis.up + axis.down);
     let zero = plot.origin.y + step * f64::from(axis.down);
 
@@ -778,16 +778,16 @@ fn draw(chart: &Chart, bounds: NSRect) {
         chart,
         plot,
         Line::Received,
-        (zero, step * f64::from(axis.up)),
-        axis.step * f64::from(axis.up),
+        (zero, -step * f64::from(axis.down)),
+        axis.step * f64::from(axis.down),
         (&blue, &blue),
     );
     area(
         chart,
         plot,
         Line::Sent,
-        (zero, -step * f64::from(axis.down)),
-        axis.step * f64::from(axis.down),
+        (zero, step * f64::from(axis.up)),
+        axis.step * f64::from(axis.up),
         (&yellow, &edge),
     );
     stroke(
@@ -801,8 +801,8 @@ fn draw(chart: &Chart, bounds: NSRect) {
     let strong = attributes(DETAIL, Weight::Semibold, &NSColor::labelColor());
     let top = plot.origin.y + plot.size.height;
     for (line, y) in [
-        (Line::Received, top - 20.0),
-        (Line::Sent, plot.origin.y + 5.0),
+        (Line::Sent, top - 20.0),
+        (Line::Received, plot.origin.y + 5.0),
     ] {
         let at = NSPoint::new(plot.origin.x + 8.0, y);
         let size = NSSize::new(text_width(name(line), &strong) + 8.0, 16.0);
@@ -832,11 +832,11 @@ fn draw(chart: &Chart, bounds: NSRect) {
         );
         let scale = step / axis.step;
         dot(
-            NSPoint::new(x, zero + sample.mbits(Line::Received) * scale),
+            NSPoint::new(x, zero - sample.mbits(Line::Received) * scale),
             &blue,
         );
         dot(
-            NSPoint::new(x, zero - sample.mbits(Line::Sent) * scale),
+            NSPoint::new(x, zero + sample.mbits(Line::Sent) * scale),
             &edge,
         );
         draw_readout(&readout(&sample, chart.now()), x, bounds);

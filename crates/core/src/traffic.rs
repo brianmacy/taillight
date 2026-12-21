@@ -145,20 +145,21 @@ pub fn window(samples: &[Sample], now: u64, seconds: u64) -> &[Sample] {
     &samples[start..]
 }
 
-/// The graph's scale: received traffic goes up from zero and sent traffic down, in the same steps.
+/// The graph's scale: sent traffic goes up from zero and received traffic down, in the same steps, as the
+/// menu's arrows (↑ sent, ↓ received) say.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Axis {
     /// Between two grid lines, in Mbit/s.
     pub step: f64,
-    /// The steps above zero, for received traffic; at least one.
+    /// The steps above zero, for sent traffic; at least one.
     pub up: u32,
-    /// The steps below zero, for sent traffic; at least one.
+    /// The steps below zero, for received traffic; at least one.
     pub down: u32,
 }
 
 /// The scale for these peaks in Mbit/s: steps of 1, 2 or 5 times a power of ten, at least 0.05, and at
 /// most two steps either way.
-pub fn axis(received: f64, sent: f64) -> Axis {
+pub fn axis(sent: f64, received: f64) -> Axis {
     let wanted = received.max(sent) / 2.0;
     let step = (-2..10)
         .flat_map(|power| [1.0, 2.0, 5.0].map(|n| n * 10_f64.powi(power)))
@@ -167,8 +168,8 @@ pub fn axis(received: f64, sent: f64) -> Axis {
     let steps = |peak: f64| if peak > step { 2 } else { 1 };
     Axis {
         step,
-        up: steps(received),
-        down: steps(sent),
+        up: steps(sent),
+        down: steps(received),
     }
 }
 
@@ -313,8 +314,8 @@ mod tests {
 
     #[test]
     fn the_axis_has_round_steps_and_room_for_both_peaks() {
-        let axis_of = |received, sent| {
-            let Axis { step, up, down } = axis(received, sent);
+        let axis_of = |sent, received| {
+            let Axis { step, up, down } = axis(sent, received);
             (step, up, down)
         };
         assert_eq!(axis_of(0.0, 0.0), (0.05, 1, 1));
