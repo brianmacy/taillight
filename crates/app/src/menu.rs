@@ -112,6 +112,19 @@ impl Until {
 }
 
 impl AppMenu {
+    /// Signs in as *Sign In…* in the menu does, which then says how it went; the answer says the same,
+    /// for the Settings window.
+    pub(crate) fn sign_in(&self) -> Result<Option<String>, String> {
+        self.act(MenuAction::SignIn, &|| {});
+        let notice = lock(&self.notice)
+            .as_ref()
+            .map(|(notice, _)| notice.clone());
+        match notice {
+            Some(notice) if notice == failure(&MenuAction::SignIn) => Err(notice),
+            notice => Ok(notice),
+        }
+    }
+
     pub(crate) fn set_notice(&self, notice: Option<String>, until: Until) {
         *lock(&self.notice) = notice.map(|notice| (notice, until));
     }

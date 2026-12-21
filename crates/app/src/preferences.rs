@@ -40,6 +40,8 @@ impl SettingsSource for AppMenu {
                 updates::install_now();
                 return Ok(None);
             }
+            // As from the menu, whose notes say how it goes.
+            SettingsChange::SignIn => return self.sign_in(),
             _ => {}
         }
         let _changing = lock(&run::CHANGING);
@@ -141,6 +143,7 @@ pub(crate) fn changed(
         ),
         SettingsChange::OpenAtLogin(_)
         | SettingsChange::SignOut
+        | SettingsChange::SignIn
         | SettingsChange::CheckNow
         | SettingsChange::InstallUpdate => (settings, None),
     })
@@ -162,6 +165,7 @@ pub fn view(settings: &Settings, open_at_login: bool, tunnel: &Tunnel) -> Settin
         account,
         account_detail,
         sign_out,
+        sign_in: matches!(tunnel, Tunnel::Up(status) if status.state == State::NeedsLogin),
         ..SettingsView::default()
     }
 }
@@ -235,7 +239,7 @@ fn account(tunnel: &Tunnel) -> (String, String, Option<Question>) {
         }
         Tunnel::Up(status) if status.state == State::NeedsLogin => (
             "Not signed in".into(),
-            "Choose Sign In… in the Taillight menu.".into(),
+            "Sign in to reach your other devices.".into(),
             None,
         ),
         Tunnel::Up(status) if status.state == State::NeedsMachineAuth => (
@@ -258,19 +262,17 @@ fn account(tunnel: &Tunnel) -> (String, String, Option<Question>) {
 
 /// What signing out ends.
 fn what_ends(status: &Status) -> String {
+    // What matters most to someone using this Mac from elsewhere comes first.
     let mut text = String::from(
-        "This Mac leaves your network. Connections to and from your other devices end, such as screen \
-         sharing and file copies. If you are using this Mac from another device, you lose that \
-         connection.",
+        "If you’re using this Mac from another device, you’ll lose that connection.\n\nThis Mac \
+         leaves your network, and connections to your other devices end.",
     );
     if let Some(name) = menu::exit_node_name(status) {
-        text.push_str(&format!(
-            "\n\nInternet traffic stops going through {name} and leaves directly."
-        ));
+        text.push_str(&format!(" Internet traffic stops going through {name}."));
     } else if status.blocking {
-        text.push_str("\n\nInternet traffic is no longer blocked and leaves directly.");
+        text.push_str(" Internet traffic is no longer blocked.");
     }
-    text.push_str("\n\nTo come back, sign in again in your browser.");
+    text.push_str(" To come back, sign in again in your browser.");
     text
 }
 
@@ -363,27 +365,35 @@ mod tests {
 
     #[test]
     fn signing_out_needs_a_connection() {
-        for (tunnel, account) in [
-            (Tunnel::Down, "Not connected"),
-            (Tunnel::Connecting, "Not connected"),
+        for (tunnel, account, sign_in) in [
+            (Tunnel::Down, "Not connected", false),
+            (Tunnel::Connecting, "Not connected", false),
             (
                 Tunnel::Up(Box::new(Status {
                     state: State::NeedsLogin,
                     ..Status::default()
                 })),
                 "Not signed in",
+                true,
             ),
         ] {
             let shown = view(&Settings::defaults(), false, &tunnel);
             assert_eq!(shown.account, account);
             assert_eq!(shown.sign_out, None);
+            assert_eq!(shown.sign_in, sign_in);
         }
+        let signed_in = view(
+            &Settings::defaults(),
+            false,
+            &Tunnel::Up(Box::new(running())),
+        );
+        assert!(!signed_in.sign_in && signed_in.sign_out.is_some());
     }
 
     #[test]
     fn the_question_says_what_ends() {
         let plain = what_ends(&running());
-        assert!(plain.contains("from another device, you lose that connection."));
+        assert!(plain.starts_with("If you’re using this Mac from another device"));
         assert!(!plain.contains("Internet traffic"));
         let through = what_ends(&Status {
             exit_node_id: Some("id-nas".into()),
@@ -394,7 +404,7 @@ mod tests {
             }],
             ..running()
         });
-        assert!(through.contains("stops going through nas and leaves directly"));
+        assert!(through.contains("stops going through nas."));
         let blocked = what_ends(&Status {
             blocking: true,
             ..running()
