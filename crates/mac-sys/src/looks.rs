@@ -102,7 +102,8 @@ pub fn outline(state: &MenuState) -> String {
         }
     }
     let icon = match state.icon {
-        Icon::Connected => "glowing",
+        Icon::Connected => "white light, no rays",
+        Icon::ThroughExitNode => "yellow light with rays",
         Icon::Off => "off, with a slash",
         Icon::Blocked => "a red !, and Blocked",
     };
@@ -334,9 +335,15 @@ fn open_menu() {
 fn show_icons(main: MainThreadMarker) {
     let rows = [
         ("Connected", Icon::Connected, false),
+        ("Through an exit node", Icon::ThroughExitNode, false),
         ("Not connected", Icon::Off, false),
         ("Blocked", Icon::Blocked, false),
         ("Connected, one colour", Icon::Connected, true),
+        (
+            "Through an exit node, one colour",
+            Icon::ThroughExitNode,
+            true,
+        ),
         ("Not connected, one colour", Icon::Off, true),
         ("Blocked, one colour", Icon::Blocked, true),
     ]
@@ -571,11 +578,11 @@ mod tests {
                 MenuEntry::Separator,
                 item("Show Traffic", false, false),
             ],
-            icon: Icon::Connected,
+            icon: Icon::ThroughExitNode,
         };
         assert_eq!(
             outline(&state),
-            "icon: glowing\nConnected  (switch: on)\nInternet traffic leaves through home-nas\n----\n\
+            "icon: yellow light with rays\nConnected  (switch: on)\nInternet traffic leaves through home-nas\n----\n\
              Exit Node   home-nas ▸\n    # Yours\n    ✓ home-nas\n----\nShow Traffic  [off]\n\
              ----\nQuit Taillight  ⌘Q\n"
         );

@@ -634,6 +634,7 @@ pub fn menu_state(tunnel: Tunnel, notice: Option<&str>) -> MenuState {
             };
             let icon = match status.state {
                 State::Running if status.blocking => Icon::Blocked,
+                State::Running if status.exit_node_id.is_some() => Icon::ThroughExitNode,
                 State::Running => Icon::Connected,
                 _ => Icon::Off,
             };
@@ -966,7 +967,7 @@ mod tests {
             ..running(vec![mini])
         };
         let state = up(status.clone());
-        assert_eq!(state.icon, Icon::Connected);
+        assert_eq!(state.icon, Icon::ThroughExitNode);
         assert!(!state.header.alert);
         assert_eq!(state.header.title, "Connected");
         assert_eq!(state.header.detail, "Internet traffic leaves through mini");
@@ -982,6 +983,7 @@ mod tests {
             ]
         );
         let off = up(running(vec![]));
+        assert_eq!(off.icon, Icon::Connected);
         assert_eq!(off.header.detail, "Internet traffic leaves directly");
         assert_eq!(lines(&off.entries)[1], "Exit Node Off");
         // Wanted, none healthy, and the settings say to go directly then.
@@ -993,6 +995,7 @@ mod tests {
             direct.header.detail,
             "No exit node is working, so internet traffic leaves directly"
         );
+        assert_eq!(direct.icon, Icon::Connected);
     }
 
     #[test]

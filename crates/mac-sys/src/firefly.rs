@@ -1,4 +1,5 @@
-//! The menu bar icon: a firefly seen from above, whose light is on while connected. The shapes are those of
+//! The menu bar icon: a firefly seen from above, whose light is white while connected directly and shines
+//! yellow while internet traffic leaves through an exit node. The shapes are those of
 //! the design's drawings, in points from the top left. They are drawn here and not loaded from its SVG files
 //! because macOS blurs the cut-outs of those.
 
@@ -10,7 +11,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSAffineTransform, NSPoint, NSRect, NSSize, NSString};
 
-use crate::palette::{ALERT, BLUE, GLOW, INK, Token, YELLOW};
+use crate::palette::{ALERT, BLUE, GLOW, INK, LIGHT, Token, YELLOW};
 
 /// The icon's size, in points.
 const SIZE: NSSize = NSSize::new(24.0, 18.0);
@@ -18,8 +19,10 @@ const SIZE: NSSize = NSSize::new(24.0, 18.0);
 /// What the menu bar icon shows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Icon {
-    /// The firefly glows.
+    /// Connected, internet traffic leaving directly: the light is white, without rays.
     Connected,
+    /// Connected, internet traffic leaving through an exit node: the light shines yellow, with rays.
+    ThroughExitNode,
     /// Its outline, crossed out.
     #[default]
     Off,
@@ -123,7 +126,8 @@ fn tail(more: f64) -> Path {
 fn draw(icon: Icon, color: impl Fn(Token) -> Retained<NSColor>) {
     let ink = color(INK);
     match icon {
-        Icon::Connected => {
+        Icon::Connected | Icon::ThroughExitNode => {
+            let shining = icon == Icon::ThroughExitNode;
             without(&[tail(1.6)], || {
                 without(&[ellipse(12.0, 5.4, 3.5, 2.6, 0.0)], || {
                     for wing in wings() {
@@ -133,8 +137,11 @@ fn draw(icon: Icon, color: impl Fn(Token) -> Retained<NSColor>) {
             });
             let blue = color(BLUE);
             without(&[tail(0.5)], || draw_front(&blue));
-            fill(&tail(0.0), &color(YELLOW));
+            fill(&tail(0.0), &color(if shining { YELLOW } else { LIGHT }));
             stroke(&tail(0.0), 1.4, &blue);
+            if !shining {
+                return;
+            }
             for (from, to) in [
                 ((5.6, 12.7), (3.9, 13.1)),
                 ((6.6, 15.6), (5.2, 16.7)),

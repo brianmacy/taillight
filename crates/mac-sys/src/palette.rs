@@ -23,6 +23,8 @@ pub(crate) const BLUE: Token = Token::new([0, 87, 183], [67, 137, 221]);
 pub(crate) const YELLOW: Token = Token::new([255, 215, 0], [251, 222, 74]);
 /// The edge of yellow.
 pub(crate) const YELLOW_LINE: Token = Token::new([179, 134, 0], [191, 146, 0]);
+/// The firefly's light while connected directly, with no exit node in use.
+pub(crate) const LIGHT: Token = Token::new([255, 255, 255], [255, 255, 255]);
 /// The rays around the firefly's light: yellow, dark enough for a light menu bar.
 pub(crate) const GLOW: Token = Token::new([179, 134, 0], [251, 222, 74]);
 /// A warning, always with a triangle and words.

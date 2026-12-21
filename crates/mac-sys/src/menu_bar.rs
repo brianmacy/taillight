@@ -423,6 +423,7 @@ pub(crate) fn menu() -> Option<Retained<NSMenu>> {
 fn icon_words(icon: Icon) -> (&'static str, &'static str) {
     match icon {
         Icon::Connected => ("", "Taillight, connected"),
+        Icon::ThroughExitNode => ("", "Taillight, connected through an exit node"),
         Icon::Off => ("", "Taillight, not connected"),
         Icon::Blocked => (" Blocked", "Taillight, internet blocked"),
     }

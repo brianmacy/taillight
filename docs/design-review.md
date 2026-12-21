@@ -9,6 +9,18 @@ captures only Taillight's own windows, by number; what may be behind them is nev
 in another app closes a menu, so do it while nobody uses the Mac. `traffic-empty` has to be taken by itself.
 The devices are made up.
 
+## 2026-12-21: the menu bar icon shows an exit node
+
+At the owner's request, the firefly's light tells whether an exit node is in use, so this is seen without opening
+the menu.
+
+- Connected, internet traffic leaving directly: the light is white, without rays.
+- Connected, internet traffic leaving through an exit node: the light shines yellow, with the four rays.
+- An exit node chosen but none working, with the settings saying to go directly then, is the white light: traffic
+  leaves directly.
+- VoiceOver reads "Taillight, connected" or "Taillight, connected through an exit node".
+- With Increase Contrast or Differentiate Without Color the icon is one colour, and the rays still tell the two apart.
+
 ## 2026-12-21: the menu and Settings, against macOS's own controls
 
 Reviewed for native feel, dark mode, text size, VoiceOver and the keyboard, in light and dark.
