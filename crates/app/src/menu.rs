@@ -112,6 +112,19 @@ impl Until {
 }
 
 impl AppMenu {
+    /// Signs in as *Sign In…* in the menu does, which then says how it went; the answer says the same,
+    /// for the Settings window.
+    pub(crate) fn sign_in(&self) -> Result<Option<String>, String> {
+        self.act(MenuAction::SignIn, &|| {});
+        let notice = lock(&self.notice)
+            .as_ref()
+            .map(|(notice, _)| notice.clone());
+        match notice {
+            Some(notice) if notice == failure(&MenuAction::SignIn) => Err(notice),
+            notice => Ok(notice),
+        }
+    }
+
     pub(crate) fn set_notice(&self, notice: Option<String>, until: Until) {
         *lock(&self.notice) = notice.map(|notice| (notice, until));
     }
@@ -534,7 +547,12 @@ fn running_entries(status: &Status) -> Vec<MenuEntry> {
     if let Some(me) = &status.this_device {
         entries.push(MenuEntry::Submenu {
             title: "This Device".into(),
-            detail: String::new(),
+            // Its address, the thing most often looked up, as Exit Node shows its choice.
+            detail: if me.ipv4 == Ipv4Addr::UNSPECIFIED {
+                String::new()
+            } else {
+                me.ipv4.to_string()
+            },
             entries: copy_entries(me),
         });
     }
@@ -948,7 +966,7 @@ mod tests {
         assert_eq!(
             lines(&state.entries),
             [
-                "This Device",
+                "This Device 100.64.0.1",
                 "Exit Node mini",
                 "Devices",
                 "-",

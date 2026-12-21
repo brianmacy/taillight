@@ -173,6 +173,12 @@ define_class!(
                 self.perform(action);
             }
         }
+
+        // SAFETY: an action method, as NSMenuItem calls it.
+        #[unsafe(method(openSettings:))]
+        fn open_settings(&self, _item: &NSMenuItem) {
+            self.perform(MenuAction::Settings);
+        }
     }
 
     // SAFETY: NSObjectProtocol has no safety requirements.
@@ -397,6 +403,14 @@ fn with_ui(f: impl FnOnce(&Ui)) {
             f(ui);
         }
     });
+}
+
+/// Where *Settings…* in the app menu sends `openSettings:`: what opens Settings from the menu.
+pub(crate) fn settings_target() -> Option<Retained<AnyObject>> {
+    UI.with(|ui| {
+        let target = ui.borrow().as_ref()?.target.clone();
+        Some(Retained::into_super(Retained::into_super(target)))
+    })
 }
 
 /// The menu, to open it.

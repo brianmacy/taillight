@@ -16,13 +16,13 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAccessibility, NSAlert, NSAlertFirstButtonReturn, NSBorderType, NSBox, NSButton, NSColor,
-    NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSImage,
-    NSImageView, NSLayoutConstraint, NSMenuItem, NSModalResponse, NSPopUpButton, NSScrollView,
-    NSSegmentSwitchTracking, NSSegmentedControl, NSStackView, NSSwitch, NSTableCellView,
-    NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle,
-    NSTextField, NSTextFieldDelegate, NSToolbar, NSToolbarDelegate, NSToolbarItem,
-    NSToolbarItemIdentifier, NSUserInterfaceLayoutOrientation as Orientation, NSView, NSWindow,
-    NSWindowToolbarStyle,
+    NSControlSize, NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate,
+    NSImage, NSImageView, NSLayoutConstraint, NSMenuItem, NSModalResponse, NSPopUpButton,
+    NSScrollView, NSSegmentSwitchTracking, NSSegmentedControl, NSStackView, NSSwitch,
+    NSTableCellView, NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
+    NSTableViewStyle, NSTextField, NSTextFieldDelegate, NSToolbar, NSToolbarDelegate,
+    NSToolbarItem, NSToolbarItemIdentifier, NSUserInterfaceLayoutOrientation as Orientation,
+    NSView, NSWindow, NSWindowToolbarStyle,
 };
 use objc2_foundation::{
     NSArray, NSIndexSet, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
@@ -75,6 +75,8 @@ pub struct SettingsView {
     pub account_detail: String,
     /// The question before signing out; `None` while signing out can't be done.
     pub sign_out: Option<Question>,
+    /// Whether the button signs in instead: this Mac is not signed in.
+    pub sign_in: bool,
     /// Updates of Taillight.
     pub updates: UpdatesView,
 }
@@ -157,6 +159,8 @@ pub enum SettingsChange {
     },
     /// Sign out.
     SignOut,
+    /// Open the sign-in page, as *Sign In…* in the menu does.
+    SignIn,
     /// Look for updates now.
     CheckNow,
     /// Install the update that is ready.
@@ -388,6 +392,7 @@ impl About {
             | SettingsChange::MoveToBetter(_)
             | SettingsChange::BlockWithout(_)
             | SettingsChange::SignOut
+            | SettingsChange::SignIn
             | SettingsChange::CheckNow
             | SettingsChange::InstallUpdate
             | SettingsChange::CheckForUpdates(_)
@@ -492,7 +497,12 @@ define_class!(
 
         #[unsafe(method(signOut:))]
         fn sign_out(&self, _sender: &NSButton) {
-            self.ask_to_sign_out();
+            let sign_in = self.ivars().view.borrow().sign_in;
+            if sign_in {
+                self.change(SettingsChange::SignIn);
+            } else {
+                self.ask_to_sign_out();
+            }
         }
     }
 
@@ -727,7 +737,15 @@ impl Target {
             controls
                 .account_detail
                 .setHidden(view.account_detail.is_empty());
-            controls.sign_out.setEnabled(view.sign_out.is_some());
+            let title = if view.sign_in {
+                "Sign In…"
+            } else {
+                "Sign Out…"
+            };
+            controls.sign_out.setTitle(&NSString::from_str(title));
+            controls
+                .sign_out
+                .setEnabled(view.sign_out.is_some() || view.sign_in);
             if before.updates != view.updates {
                 controls.update.show(&view.updates);
                 fit(controls);
@@ -1026,6 +1044,8 @@ fn switch(
     action: objc2::runtime::Sel,
 ) -> Retained<NSSwitch> {
     let switch = NSSwitch::new(main);
+    // The size System Settings uses in its lists of settings.
+    switch.setControlSize(NSControlSize::Mini);
     // SAFETY: the target has the action, and lives as long as the app.
     unsafe {
         switch.setTarget(Some(target as &AnyObject));
@@ -1231,6 +1251,8 @@ fn build(
             &bypass,
         ],
     );
+    // The two pop-up buttons, one above the other, are as wide as each other.
+    same_width(&exit_node, &without);
     let updates = page(
         main,
         &[

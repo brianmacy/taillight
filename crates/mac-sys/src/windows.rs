@@ -10,8 +10,8 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSMenu, NSMenuItem, NSWindow,
-    NSWindowDelegate, NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEventModifierFlags, NSMenu,
+    NSMenuItem, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, ns_string,
@@ -114,14 +114,30 @@ pub(crate) fn open(main: MainThreadMarker, window: &NSWindow) {
     app.activate();
 }
 
-/// An item of a menu: its title, action and key.
+/// An item of a menu: its title, action and key. A title of [`LINE`] is a separator.
 type Command = (&'static str, Sel, &'static str);
+
+/// The title of a separator in [`main_menu`].
+const LINE: &str = "-";
 
 /// The menus of the menu bar while a window is open: without them Command-C, -V, -W and -Q do nothing.
 fn main_menu(main: MainThreadMarker) -> Retained<NSMenu> {
     let bar = NSMenu::new(main);
     let menus: [(&str, &[Command]); 3] = [
-        ("Taillight", &[("Quit Taillight", sel!(terminate:), "q")]),
+        (
+            "Taillight",
+            &[
+                ("About Taillight", sel!(orderFrontStandardAboutPanel:), ""),
+                (LINE, sel!(terminate:), ""),
+                ("Settings…", sel!(openSettings:), ","),
+                (LINE, sel!(terminate:), ""),
+                ("Hide Taillight", sel!(hide:), "h"),
+                ("Hide Others", sel!(hideOtherApplications:), "h"),
+                ("Show All", sel!(unhideAllApplications:), ""),
+                (LINE, sel!(terminate:), ""),
+                ("Quit Taillight", sel!(terminate:), "q"),
+            ],
+        ),
         (
             "Edit",
             &[
@@ -145,6 +161,10 @@ fn main_menu(main: MainThreadMarker) -> Retained<NSMenu> {
         let title = NSString::from_str(title);
         let menu = NSMenu::initWithTitle(NSMenu::alloc(main), &title);
         for (title, action, key) in items {
+            if *title == LINE {
+                menu.addItem(&NSMenuItem::separatorItem(main));
+                continue;
+            }
             // SAFETY: AppKit's own actions; without a target they go to whatever has the focus.
             let item = unsafe {
                 NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -154,6 +174,15 @@ fn main_menu(main: MainThreadMarker) -> Retained<NSMenu> {
                     &NSString::from_str(key),
                 )
             };
+            if *action == sel!(openSettings:) {
+                // SAFETY: the menu bar's target has `openSettings:`, and lives as long as the app.
+                unsafe { item.setTarget(crate::menu_bar::settings_target().as_deref()) };
+            }
+            if *action == sel!(hideOtherApplications:) {
+                item.setKeyEquivalentModifierMask(
+                    NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+                );
+            }
             menu.addItem(&item);
         }
         let item = NSMenuItem::new(main);
