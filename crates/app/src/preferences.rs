@@ -198,7 +198,11 @@ fn exit_choices(settings: &Settings, tunnel: &Tunnel) -> Vec<ExitChoice> {
         choice("Automatic", vec![AUTO.into()], true),
     ];
     if let Tunnel::Up(status) = tunnel {
-        let mut offering: Vec<_> = status.peers.iter().filter(|d| d.exit_node_option).collect();
+        let mut offering: Vec<_> = status
+            .peers
+            .iter()
+            .filter(|d| d.offers_exit_node())
+            .collect();
         offering.sort_by_key(|d| (!d.online, d.name.to_lowercase()));
         choices.extend(offering.iter().map(|d| {
             let offline = if d.online { "" } else { " (offline)" };

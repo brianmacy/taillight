@@ -381,7 +381,11 @@ fn exit_node_menu(status: &Status) -> MenuEntry {
     );
     let one_of_them = !off.checked && !automatic.checked;
     let mut entries = vec![MenuEntry::Item(off), MenuEntry::Item(automatic)];
-    let mut offering: Vec<_> = status.peers.iter().filter(|d| d.exit_node_option).collect();
+    let mut offering: Vec<_> = status
+        .peers
+        .iter()
+        .filter(|d| d.offers_exit_node())
+        .collect();
     let candidate = |id: &str| status.exit_candidates.iter().position(|c| c.id == id);
     offering.sort_by_key(|d| (!d.online, candidate(&d.id).unwrap_or(usize::MAX)));
     if !offering.is_empty() {
@@ -457,14 +461,16 @@ pub(crate) fn exit_node_name(status: &Status) -> Option<&str> {
     peer.or_else(candidate).map(String::as_str)
 }
 
-/// How internet traffic leaves this Mac.
+/// How internet traffic leaves this Mac. As the icon, it goes by the exit node the tunnel uses, not by its name: one
+/// that has dropped out of the peers still carries the traffic.
 fn route(status: &Status) -> String {
-    match exit_node_name(status) {
-        Some(name) => format!("Internet traffic leaves through {name}"),
-        None if status.exit_node.is_some() => {
+    match (&status.exit_node_id, exit_node_name(status)) {
+        (Some(_), Some(name)) => format!("Internet traffic leaves through {name}"),
+        (Some(_), None) => "Internet traffic leaves through an exit node".into(),
+        (None, _) if status.exit_node.is_some() => {
             "No exit node is working, so internet traffic leaves directly".into()
         }
-        None => "Internet traffic leaves directly".into(),
+        (None, _) => "Internet traffic leaves directly".into(),
     }
 }
 
@@ -707,7 +713,7 @@ impl Group {
         // A device from another tailnet may have tags there.
         if device.unsigned_peer_api_only || !(mine || device.tagged) {
             Group::Shared
-        } else if device.tagged || device.exit_node_option || !device.subnet_routes.is_empty() {
+        } else if device.tagged || device.offers_exit_node() || !device.subnet_routes.is_empty() {
             Group::Servers
         } else {
             Group::Yours
@@ -784,7 +790,7 @@ fn device_menu(device: &Device, takes_files: bool) -> MenuEntry {
     let address = device.ipv4.to_string();
     let detail = if !device.online {
         "Offline"
-    } else if device.exit_node_option {
+    } else if device.offers_exit_node() {
         "Exit node"
     } else {
         &address
@@ -996,6 +1002,59 @@ mod tests {
             "No exit node is working, so internet traffic leaves directly"
         );
         assert_eq!(direct.icon, Icon::Connected);
+    }
+
+    #[test]
+    fn icon_header_and_voiceover_say_the_same_way_out() {
+        // The exit node in use has dropped out of the peers: it still carries the traffic.
+        let gone = up(Status {
+            exit_node: Some("mini (first choice)".into()),
+            exit_node_id: Some("id-mini".into()),
+            ..running(vec![])
+        });
+        assert_eq!(gone.icon, Icon::ThroughExitNode);
+        assert_eq!(
+            gone.header.detail,
+            "Internet traffic leaves through an exit node"
+        );
+        // Blocking wins over a stale exit node, in the icon and the header alike.
+        let blocked = up(Status {
+            exit_node_id: Some("id-mini".into()),
+            blocking: true,
+            ..running(vec![device("mini", 2)])
+        });
+        assert_eq!(blocked.icon, Icon::Blocked);
+        assert_eq!(blocked.header.title, "Internet blocked");
+    }
+
+    #[test]
+    fn a_peer_that_may_reach_only_the_peerapi_is_not_offered_as_exit_node() {
+        let shared = Device {
+            exit_node_option: true,
+            unsigned_peer_api_only: true,
+            ..device("shared", 2)
+        };
+        let nas = Device {
+            exit_node_option: true,
+            ..device("nas", 3)
+        };
+        let state = up(running(vec![shared.clone(), nas]));
+        let Some(MenuEntry::Submenu { entries, .. }) = state
+            .entries
+            .iter()
+            .find(|e| matches!(e, MenuEntry::Submenu { title, .. } if title == "Exit Node"))
+        else {
+            panic!("no Exit Node submenu");
+        };
+        let titles: Vec<&str> = entries
+            .iter()
+            .filter_map(|e| match e {
+                MenuEntry::Item(item) => Some(item.title.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(titles, ["Off", "Automatic", "nas"]);
+        assert_eq!(Group::of(&shared, None), Group::Shared);
     }
 
     #[test]

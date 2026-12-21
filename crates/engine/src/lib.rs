@@ -17,7 +17,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -168,6 +168,8 @@ struct Shared {
     peerapi: Mutex<Option<Arc<peerapi::PeerApi>>>,
     /// Held while that is started or stopped.
     changing_peerapi: tokio::sync::Mutex<()>,
+    /// Signed out since the engine started: the next sign-in starts it again.
+    signed_out: AtomicBool,
 }
 
 /// The Mac's sleep, as macOS tells the tunnel, and its own networks, as last seen.
@@ -327,6 +329,7 @@ impl Engine {
             changing_peerapi: tokio::sync::Mutex::new(()),
             rest: Mutex::new(Rest::default()),
             history: Mutex::default(),
+            signed_out: AtomicBool::new(false),
         });
         // Before macOS counts the tunnel as up, so that nothing leaves meanwhile.
         hold_back(&shared, &Phase::Starting)?;
@@ -377,6 +380,7 @@ impl Engine {
                     Err(message) => Response::Error { message },
                 }
             }
+            Request::Login if self.shared.signed_out.load(Ordering::Relaxed) => Response::Restart,
             Request::Login => login_answer(&self.runtime, &self.shared.phase, LOGIN_WAIT),
             Request::Logout => match self.runtime.block_on(self.logout()) {
                 Ok(()) => Response::Ok,
@@ -574,10 +578,30 @@ impl Engine {
             .map_err(|e| e.to_string())?;
         renew_node_key(&self.shared.state_dir, &self.shared.keys, false).await?;
         forget_addresses(&self.shared);
+        // The next sign-in may be to another tailnet, whose lock the old chain would refuse. The fork holds the
+        // chain it opened until the engine starts again, which a sign-in after this one asks for.
+        self.shared.signed_out.store(true, Ordering::Relaxed);
+        forget_tailnet_lock(&self.shared.state_dir)?;
         self.shared
             .phase
             .send_replace(Phase::NeedsLogin(String::new()));
         Ok(())
+    }
+}
+
+/// Removes Tailnet Lock's chain: the device is signed out, and the chain belongs to the tailnet it was in.
+fn forget_tailnet_lock(state_dir: &Path) -> Result<(), String> {
+    let path = state_dir.join(TAILNET_LOCK_FOLDER);
+    match std::fs::remove_dir_all(&path) {
+        Ok(()) => {
+            tracing::info!("signed out: the Tailnet Lock chain is removed");
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "signed out, but the Tailnet Lock chain in {} could not be removed: {e}",
+            path.display()
+        )),
     }
 }
 
@@ -637,8 +661,20 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// at `block`, internet traffic goes nowhere until there is one, also while control has not answered. Only to sign in,
 /// which takes a browser, it goes directly. Before the first sign-in there are no addresses, and nothing is set.
 ///
+/// The status then says how internet traffic leaves from the settings macOS took, also when this failed: the fork sends
+/// nothing to an exit node yet, so default routes in the tunnel block.
+///
 /// It waits for macOS, so it must not be called on the engine's threads without telling the runtime.
 fn hold_back(shared: &Shared, phase: &Phase) -> Result<(), String> {
+    let held = set_held_back(shared, phase);
+    let leaving = plan::leaving(None, lock(&shared.applied).tunnel.as_ref());
+    let mut status = lock(&shared.status);
+    status.exit_node_id = leaving.exit_node_id;
+    status.blocking = leaving.blocking;
+    held
+}
+
+fn set_held_back(shared: &Shared, phase: &Phase) -> Result<(), String> {
     let Some(addresses) = lock(&shared.applied).addresses else {
         return Ok(());
     };
@@ -646,7 +682,6 @@ fn hold_back(shared: &Shared, phase: &Phase) -> Result<(), String> {
     let blocking = matches!(phase, Phase::Starting | Phase::Failed(_))
         && settings.wants_exit_node()
         && settings.when_no_exit_node == WhenNoExitNode::Block;
-    lock(&shared.status).blocking = blocking;
     if !blocking && lock(&shared.applied).tunnel.is_none() {
         return Ok(());
     }
@@ -1162,7 +1197,7 @@ fn ping_due(
     status
         .peers
         .iter()
-        .any(|d| d.exit_node_option && d.online && failover.unpinged(&d.id))
+        .any(|d| d.offers_exit_node() && d.online && failover.unpinged(&d.id))
 }
 
 /// Pings each online exit node, all at the same time, and makes the choice again: once, or
@@ -1179,7 +1214,7 @@ async fn ping_candidates(shared: Arc<Shared>) {
         let nodes: Vec<(String, String, Ipv4Addr, usize)> = status
             .peers
             .iter()
-            .filter(|d| d.exit_node_option && d.online)
+            .filter(|d| d.offers_exit_node() && d.online)
             .map(|d| {
                 let count = if failover.score(&d.id, now).is_some() {
                     1
@@ -1343,28 +1378,15 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
     );
 
     let routes = plan.tunnel.routes.clone();
-    let prefs = (plan.exit_node_id.clone(), plan.accept_subnet_routes);
-    if lock(&shared.applied).prefs.as_ref() != Some(&prefs) {
-        let route_prefs = RoutePrefs {
-            exit_node: prefs.0.clone().map(StableNodeId),
-            accept_subnet_routes: prefs.1,
-        };
-        shared
-            .device
-            .set_route_prefs(route_prefs)
-            .await
-            .map_err(text)?;
-        // The new exit node does not know the connections made through the old one.
-        shared.dns.doh.forget();
-        lock(&shared.applied).prefs = Some(prefs);
+    let applying = apply(shared, &plan).await;
+    // Whether or not all of it was applied: the icon must not say an exit node or blocking that is not so.
+    let leaving = leaving(shared);
+    {
+        let mut status = lock(&shared.status);
+        status.exit_node_id.clone_from(&leaving.exit_node_id);
+        status.blocking = leaving.blocking;
     }
-    if lock(&shared.applied).tunnel.as_ref() != Some(&plan.tunnel) {
-        let (os, tunnel) = (shared.os.clone(), plan.tunnel.clone());
-        tokio::task::spawn_blocking(move || os.set_settings(&tunnel))
-            .await
-            .map_err(|e| e.to_string())??;
-        lock(&shared.applied).tunnel = Some(plan.tunnel);
-    }
+    applying?;
     let me = this_mac(peer(&me));
     let mut records = Records::new(&tailnet_dns.magic_domains());
     if tailnet_dns.magic_dns {
@@ -1413,12 +1435,12 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         .map(|(_, suffix)| suffix.to_owned());
     *lock(&shared.status) = Status {
         users,
-        exit_node_id: plan.exit_node_id.clone(),
+        exit_node_id: leaving.exit_node_id,
         exit_candidates,
         exit_nodes: settings.exit_nodes.clone(),
         magic_dns_suffix: magic_dns_suffix.unwrap_or_default(),
         key_expiry,
-        blocking: plan.blocking,
+        blocking: leaving.blocking,
         dns_unusable,
         taildrop,
         tailnet_lock,
@@ -1430,6 +1452,42 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         )
     };
     Ok(())
+}
+
+/// Gives the fork the plan's exit node and macOS the plan's tunnel settings, each only if it changed, and notes what
+/// was applied.
+async fn apply(shared: &Shared, plan: &plan::Plan) -> Result<(), String> {
+    let text = |e: tailscale::Error| e.to_string();
+    let prefs = (plan.exit_node_id.clone(), plan.accept_subnet_routes);
+    if lock(&shared.applied).prefs.as_ref() != Some(&prefs) {
+        let route_prefs = RoutePrefs {
+            exit_node: prefs.0.clone().map(StableNodeId),
+            accept_subnet_routes: prefs.1,
+        };
+        shared
+            .device
+            .set_route_prefs(route_prefs)
+            .await
+            .map_err(text)?;
+        // The new exit node does not know the connections made through the old one.
+        shared.dns.doh.forget();
+        lock(&shared.applied).prefs = Some(prefs);
+    }
+    if lock(&shared.applied).tunnel.as_ref() != Some(&plan.tunnel) {
+        let (os, tunnel) = (shared.os.clone(), plan.tunnel.clone());
+        tokio::task::spawn_blocking(move || os.set_settings(&tunnel))
+            .await
+            .map_err(|e| e.to_string())??;
+        lock(&shared.applied).tunnel = Some(plan.tunnel.clone());
+    }
+    Ok(())
+}
+
+/// How internet traffic leaves, from what was last applied.
+fn leaving(shared: &Shared) -> plan::Leaving {
+    let applied = lock(&shared.applied);
+    let exit_node = applied.prefs.as_ref().and_then(|(id, _)| id.as_deref());
+    plan::leaving(exit_node, applied.tunnel.as_ref())
 }
 
 /// What the status says of Tailnet Lock: nothing while it is off. The fork checks the signatures and leaves out the
@@ -1521,7 +1579,11 @@ fn peer(node: &NodeInfo) -> Peer {
         Some(tailnet) => format!("{}.{tailnet}", node.hostname),
         None => node.hostname.clone(),
     };
-    let subnet_routes: Vec<IpNet> = node.subnet_routes().copied().collect();
+    // A peer that Tailnet Lock lets reach only the PeerAPI carries none of this Mac's traffic: neither
+    // a subnet's nor, as an exit node, the internet's. Not offered, an app of the version before does
+    // not offer it either.
+    let trusted = !node.unsigned_peer_api_only;
+    let subnet_routes: Vec<IpNet> = node.subnet_routes().copied().filter(|_| trusted).collect();
     Peer {
         device: ipc::Device {
             id: node.stable_id.0.clone(),
@@ -1530,7 +1592,7 @@ fn peer(node: &NodeInfo) -> Peer {
             ipv4: node.tailnet_address.ipv4.addr(),
             ipv6: node.tailnet_address.ipv6.addr(),
             online: matches!(node.status, tailscale::NodeStatus::Online),
-            exit_node_option: node.offers_exit_node(),
+            exit_node_option: trusted && node.offers_exit_node(),
             subnet_routes: subnet_routes.iter().map(ToString::to_string).collect(),
             key: node.node_key.to_string(),
             os: node.os.clone(),

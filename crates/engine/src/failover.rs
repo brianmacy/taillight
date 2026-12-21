@@ -443,7 +443,7 @@ impl Failover {
     }
 
     fn note_peers(&mut self, peers: &[Peer], now: Instant) {
-        for peer in peers.iter().filter(|p| p.device.exit_node_option) {
+        for peer in peers.iter().filter(|p| p.device.offers_exit_node()) {
             let state = self.nodes.entry(peer.device.id.clone()).or_default();
             state.name.clone_from(&peer.device.name);
             state.direct = !peer.device.cur_addr.is_empty();
@@ -487,7 +487,7 @@ impl Failover {
             if entry == AUTO {
                 let mut rest: Vec<&Peer> = peers
                     .iter()
-                    .filter(|p| p.device.exit_node_option)
+                    .filter(|p| p.device.offers_exit_node())
                     .filter(|p| !named.iter().any(|n| n.device.id == p.device.id))
                     .collect();
                 rest.sort_by_key(|p| {
@@ -522,7 +522,7 @@ impl Failover {
             .into_iter()
             .map(|c| (c.peer, !c.named))
             .collect();
-        for peer in peers.iter().filter(|p| p.device.exit_node_option) {
+        for peer in peers.iter().filter(|p| p.device.offers_exit_node()) {
             if !ordered.iter().any(|(p, _)| p.device.id == peer.device.id) {
                 ordered.push((peer, false));
             }
@@ -586,6 +586,32 @@ mod tests {
         for _ in 0..FAILED_AFTER {
             f.probed(id, false, now);
         }
+    }
+
+    #[test]
+    fn a_peer_that_tailnet_lock_lets_reach_only_the_peerapi_is_never_the_exit_node() {
+        let mut unsigned = exit("shared", 2, true);
+        unsigned.device.unsigned_peer_api_only = true;
+        let t0 = Instant::now();
+        // Named, chosen by `auto`, or the only one: never used, and blocking holds.
+        for list in [&["shared"][..], &["auto"], &["shared", "auto"]] {
+            let mut f = Failover::default();
+            let s = settings(list, WhenNoExitNode::Block);
+            let choice = f.choose(&s, std::slice::from_ref(&unsigned), true, t0);
+            assert_eq!(
+                (choice.node, choice.default_routes),
+                (None, true),
+                "{list:?}"
+            );
+            assert!(f.status(&s, std::slice::from_ref(&unsigned), t0).is_empty());
+        }
+        let mut f = Failover::default();
+        let peers = [unsigned, exit("nas", 3, true)];
+        let s = settings(&["shared", "auto"], WhenNoExitNode::Block);
+        assert_eq!(
+            f.choose(&s, &peers, true, t0).node.as_deref(),
+            Some("id-nas")
+        );
     }
 
     #[test]

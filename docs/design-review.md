@@ -20,6 +20,9 @@ the menu.
   leaves directly.
 - VoiceOver reads "Taillight, connected" or "Taillight, connected through an exit node".
 - With Increase Contrast or Differentiate Without Color the icon is one colour, and the rays still tell the two apart.
+- The icon, the header's sentence and VoiceOver follow the routes in place (brianmacy/taillight#21). An exit node in use
+  that has dropped out of the device list still shows the rays; the header then says *Internet traffic leaves through an
+  exit node*, as it can't name it. *Blocked* wins over an exit node in both.
 
 ## 2026-12-21: the menu and Settings, against macOS's own controls
 

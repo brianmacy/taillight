@@ -71,6 +71,13 @@ another tailnet shares one, names none of them, and status says so. The menu and
   - Notification Center says so once when blocking starts;
   - `taillight status` says so and names `taillight exit-node off`.
 
+  **What was applied, not what was planned (2026-12-21, brianmacy/taillight#21).** The status's exit node and `blocking`
+  come from the exit node the fork took and the routes macOS took, and are set as soon as those are applied, before the rest
+  of the status. Before, they came from the plan and were written only at the end of a refresh, so a failure on the way
+  (macOS refusing the settings, or a later lookup) left an icon of yellow rays or *Blocked* while traffic left directly. Now:
+  no default routes in the tunnel is directly, whatever the fork was told; default routes with the fork's exit node is through
+  it; default routes without one is blocked. Before the tunnel has connected, the same holds with no exit node.
+
   Quitting the app still leaves the block in place: it is the point of `block`. `taillight exit-node off` from a terminal is
   the way out without the app.
 

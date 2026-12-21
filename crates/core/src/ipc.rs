@@ -390,6 +390,13 @@ pub struct Device {
 }
 
 impl Device {
+    /// Whether it may be offered and used as an exit node: it says it is one, and it is not a peer that
+    /// Tailnet Lock lets reach only this device's PeerAPI. Such a peer's own routes are not signed, so
+    /// sending this Mac's internet traffic to it would hand that traffic to a node the lock keeps out.
+    pub fn offers_exit_node(&self) -> bool {
+        self.exit_node_option && !self.unsigned_peer_api_only
+    }
+
     /// Whether `name` is its name, its MagicDNS name or one of its addresses.
     pub fn is_called(&self, name: &str) -> bool {
         let name = name.trim_end_matches('.');
@@ -523,6 +530,20 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, IpcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peer_that_may_reach_only_the_peerapi_offers_no_exit_node() {
+        let offering = Device {
+            exit_node_option: true,
+            ..Device::default()
+        };
+        assert!(offering.offers_exit_node());
+        let unsigned = Device {
+            unsigned_peer_api_only: true,
+            ..offering
+        };
+        assert!(!unsigned.offers_exit_node());
+    }
 
     fn device(name: &str) -> Device {
         Device {

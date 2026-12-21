@@ -327,7 +327,7 @@ pub fn format_status(status: &Status) -> String {
         if !this && !device.post_quantum {
             notes.push("no post-quantum handshake, can't connect".into());
         }
-        if device.exit_node_option {
+        if device.offers_exit_node() {
             notes.push("offers exit node".into());
         }
         if !device.subnet_routes.is_empty() {
@@ -473,7 +473,11 @@ pub fn format_traffic(samples: &[Sample]) -> String {
 /// The peers that offer themselves as exit nodes, in the order they are tried, `*` on the one in use,
 /// with their scores (ADR 0007), then why the one in use was chosen.
 pub fn format_exit_nodes(status: &Status) -> String {
-    let offering: Vec<&Device> = status.peers.iter().filter(|d| d.exit_node_option).collect();
+    let offering: Vec<&Device> = status
+        .peers
+        .iter()
+        .filter(|d| d.offers_exit_node())
+        .collect();
     if offering.is_empty() {
         return "No device offers itself as an exit node\n".into();
     }

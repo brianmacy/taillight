@@ -76,6 +76,19 @@ Decided 2026-12-21, on fork `.27`.
   can't be used (`problem`: every device that needs a signature is left out), and how many devices are left out.
 - **The menu** shows a note and the header's warning triangle when this Mac is locked out or the chain can't be used.
   *Settings → General* says that Tailnet Lock is on, and how many devices it leaves out. `taillight status` says the same.
+- **Signing out removes the chain (2026-12-21, brianmacy/taillight#22).** The chain belongs to the tailnet it came from. Kept,
+  it refused the next tailnet: one without the lock can't send a disablement secret that the old chain accepts, and one
+  with a lock of its own has another chain. So *Sign Out* and `taillight logout` remove the `tailnet-lock` folder once control
+  has taken the sign-out, and fail saying so if it can't be removed. The fork holds the chain it opened until the engine
+  starts again, so a sign-in in the same run answers `Restart` (an answer version 2 already knows), and the app starts the
+  tunnel again first. Left as before: signing in again after the key expired keeps the chain, as it is meant to; if that
+  sign-in is to another tailnet, sign out first.
+- **Peers that may reach only the PeerAPI carry no traffic (2026-12-21, brianmacy/taillight#20).** The fork marks a peer
+  `unsigned_peer_api_only` when the lock lets it in for the PeerAPI alone (a device shared in from another tailnet). Its routes
+  are not signed, so Taillight never offers or chooses it as exit node and leaves out its subnet routes, whatever the fork
+  does with them (the fork's own fix is brianmacy/tailscale-rs#20). `Device::offers_exit_node` is the one rule the engine's
+  choice, the menu, Settings and the CLI use. The engine also says `exit_node_option: false` for such a peer, so an app of the
+  version before does not offer it either.
 - **Not covered,** as in the fork: compacting the stored chain, `DisallowedTKAStateIDs`, signing and the lock's admin commands.
   Taillight can't sign this Mac or clear a chain that can't be used; a chain that can't be used stays until the folder is
   removed. Nothing was tried against a real tailnet with the lock on: the owner's tailnet doesn't use it, and turning it on is

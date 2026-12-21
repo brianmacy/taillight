@@ -267,5 +267,15 @@ fn full_path_with_taildrop() {
     assert_eq!(with_file.inbox[0].name, "hello.txt");
     assert_eq!(with_file.inbox[0].bytes, 19);
 
+    // Signing out takes Tailnet Lock's chain with it, and the next sign-in starts the engine again, so that the
+    // fork lets go of the chain it holds: the next tailnet may be another one, with a lock of its own or none.
+    let chain = state_dir.path().join(TAILNET_LOCK_FOLDER).join("aums");
+    std::fs::create_dir_all(&chain).unwrap();
+    std::fs::write(chain.join("head"), b"from the tailnet before").unwrap();
+    assert_eq!(engine.answer(Request::Logout), Response::Ok);
+    assert_eq!(control.requests().logouts, 1);
+    assert!(!state_dir.path().join(TAILNET_LOCK_FOLDER).exists());
+    assert_eq!(engine.answer(Request::Login), Response::Restart);
+
     engine.stop();
 }

@@ -4,9 +4,9 @@ use std::time::Instant;
 
 use super::*;
 
-/// macOS, as far as the engine sees it: keeps the settings it was given.
+/// macOS, as far as the engine sees it: keeps the settings it was given, unless told to refuse them.
 #[derive(Default)]
-struct Mac(Mutex<Vec<TunnelSettings>>);
+struct Mac(Mutex<Vec<TunnelSettings>>, AtomicBool);
 
 impl Mac {
     /// Whether internet traffic last went into the tunnel; `None` without any settings.
@@ -29,6 +29,9 @@ impl Mac {
 
 impl Os for Mac {
     fn set_settings(&self, settings: &TunnelSettings) -> Result<(), String> {
+        if self.1.load(Ordering::Relaxed) {
+            return Err("the settings were refused".into());
+        }
         lock(&self.0).push(settings.clone());
         Ok(())
     }
@@ -95,6 +98,35 @@ fn blocked_from_the_start_until_the_exit_node_is_turned_off() {
     assert_eq!(answer, Response::Ok);
     mac.becomes(false);
     assert!(!engine.status().blocking);
+    engine.stop();
+}
+
+/// Waits until the status says `blocking`.
+fn says_blocking(engine: &Engine, blocking: bool) {
+    let start = Instant::now();
+    while engine.status().blocking != blocking {
+        assert!(start.elapsed() < Duration::from_secs(10), "{blocking}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn the_status_says_blocked_while_the_settings_macos_took_block() {
+    let (engine, mac, _folder) = start("exit_nodes: [mini]\n", true);
+    assert!(engine.status().blocking);
+    // Signing in should let traffic out directly, but macOS keeps the blocking settings.
+    mac.1.store(true, Ordering::Relaxed);
+    let needs_login = Phase::NeedsLogin("https://login.example/a".into());
+    engine.shared.phase.send_replace(needs_login);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(mac.holds_back(), Some(true));
+    assert!(engine.status().blocking);
+    assert_eq!(engine.status().exit_node_id, None);
+    // Once macOS takes them, it says so.
+    mac.1.store(false, Ordering::Relaxed);
+    engine.shared.refresh.notify_one();
+    mac.becomes(false);
+    says_blocking(&engine, false);
     engine.stop();
 }
 

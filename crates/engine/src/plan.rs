@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::failover::Choice;
 
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use taillight_core::{
     Settings,
     dns::TailnetDns,
@@ -49,7 +49,7 @@ pub fn find_exit_node<'a>(peers: &'a [Peer], wanted: &str) -> Option<&'a Peer> {
     let mut short = with_short_name(peers, wanted);
     exact
         .or_else(|| short.next().filter(|_| short.next().is_none()))
-        .filter(|peer| peer.device.exit_node_option)
+        .filter(|peer| peer.device.offers_exit_node())
 }
 
 fn with_short_name<'a>(peers: &'a [Peer], name: &str) -> impl Iterator<Item = &'a Peer> {
@@ -96,6 +96,37 @@ pub fn plan(
         tunnel,
         exit_node_label: choice.label.clone(),
         blocking: choice.node.is_none() && choice.default_routes,
+    }
+}
+
+/// How internet traffic leaves this Mac, as the status says it to the menu bar icon, the menu and VoiceOver.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Leaving {
+    /// The exit node it goes through, if it does.
+    pub exit_node_id: Option<String>,
+    /// It goes nowhere: into the tunnel with no exit node there.
+    pub blocking: bool,
+}
+
+/// How internet traffic leaves with the exit node the fork was given (`exit_node`) and the tunnel settings macOS
+/// took (`tunnel`): what was applied, not what was planned, since applying either can fail. Without default routes in
+/// the tunnel it leaves directly, whatever the fork was told; with them, through the fork's exit node, or nowhere.
+pub fn leaving(exit_node: Option<&str>, tunnel: Option<&TunnelSettings>) -> Leaving {
+    let default_routes = tunnel.is_some_and(|tunnel| {
+        let included = &tunnel.routes.included;
+        included.contains(&IpNet::V4(Ipv4Net::default()))
+            || included.contains(&IpNet::V6(Ipv6Net::default()))
+    });
+    match exit_node {
+        _ if !default_routes => Leaving::default(),
+        Some(id) => Leaving {
+            exit_node_id: Some(id.to_owned()),
+            blocking: false,
+        },
+        None => Leaving {
+            exit_node_id: None,
+            blocking: true,
+        },
     }
 }
 
@@ -151,6 +182,39 @@ pub(crate) mod tests {
             },
             subnet_routes: routes.iter().map(|r| r.parse().unwrap()).collect(),
         }
+    }
+
+    #[test]
+    fn leaving_follows_what_was_applied_not_what_was_planned() {
+        let tunnel = |exit_node| {
+            let facts = TunnelFacts {
+                addresses: (
+                    Ipv4Addr::new(100, 64, 0, 1),
+                    "fd7a:115c:a1e0::1".parse().unwrap(),
+                ),
+                exit_node,
+                subnet_routes: &[],
+                local_networks: &[],
+                dns: None,
+            };
+            tunnel_settings(&Settings::defaults(), &facts)
+        };
+        let (into, around) = (tunnel(true), tunnel(false));
+        let through = |id: &str| Leaving {
+            exit_node_id: Some(id.into()),
+            blocking: false,
+        };
+        let blocked = Leaving {
+            exit_node_id: None,
+            blocking: true,
+        };
+        assert_eq!(leaving(Some("id-mini"), Some(&into)), through("id-mini"));
+        assert_eq!(leaving(None, Some(&into)), blocked);
+        // The fork has an exit node, but macOS did not take the default routes: directly.
+        assert_eq!(leaving(Some("id-mini"), Some(&around)), Leaving::default());
+        assert_eq!(leaving(None, Some(&around)), Leaving::default());
+        // Before any settings, nothing enters the tunnel.
+        assert_eq!(leaving(Some("id-mini"), None), Leaving::default());
     }
 
     fn peers() -> Vec<Peer> {
