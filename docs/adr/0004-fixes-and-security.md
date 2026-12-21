@@ -29,7 +29,7 @@ the day plus them.
 |---|---|---|
 | Capability version 152 claims features that are not there (M6) | port Retry-After (capability versions 137 and 147), the one that changes how control treats us. 152 itself is needed for the post-quantum handshake | fork `retry-after`, phase 7 (done 2026-12-18, build 74) |
 | No node-key renewal; device approval looks like a rejected key (M9) | fork `login-states` | phase 7 (done 2026-12-18, build 74) |
-| Tailnet Lock is not enforced (M8) | signatures are not checked. Since 2026-12-20 Taillight refuses a tailnet that has it on, also when it is turned on later: it disconnects and says why, and what was blocked stays blocked. Checking signatures would need the fork to have the whole of it | refusing: done; checking: not planned |
+| Tailnet Lock is not enforced (M8) | from 2026-12-20 Taillight refused a tailnet that had it on. Since `.27` the fork checks the signatures (brianmacy/tailscale-rs#5): it keeps the authority's chain in step with control, leaves out every peer without a good signature from a trusted key, and lets control turn the lock off only with a secret that the chain accepts. Taillight no longer refuses such a tailnet; see [below](#tailnet-lock) | checking: `.27`, 2026-12-21 |
 | After an idle spell, the first direct path waited up to 5 s on DERP again (3 of 6 trials with build 47 on `.14`, 0 of 3 with our `path-sooner` on build 36) | `.15` takes the direct path from the first pong, as Go: 0.02 s in the fork's tests; a restarted peer is back in 0.2 s, not 112 s | `.15`, build 51: on the MacBook, after 62 s idle, 9 of 9 trials direct in 0 to 0.25 s (2026-12-16) |
 | The flood limit counts single IPv6 addresses | a /64 network counts as one sender | `.23` |
 | What a peer, or control, can make the node do: pings to addresses that a peer names, queues that one peer fills, addresses that pile up, a control server that stops halfway | each has a limit; see the fork's CHANGELOG | `.23` |
@@ -61,3 +61,22 @@ the day plus them.
 Post-quantum-only was claimed but not on (fixed, above), the local interface row missed the read-only status service, and the
 dependency checks are not set up yet. The rest holds: `unsafe` only in `mac-sys`; the extension's entitlements have the sandbox;
 no log line has a URL or a key; no telemetry; the key file is written in one step with mode 0600 (fork `atomic-key-file`).
+
+## Tailnet Lock
+
+Decided 2026-12-21, on fork `.27`.
+
+- **Accepted.** The tunnel no longer stops in a tailnet with Tailnet Lock. The fork checks peers' node-key signatures
+  (direct, rotation and credential) and leaves out those without a good one, logging each.
+- **The chain is kept** in the folder `tailnet-lock` of the tunnel's state folder, beside its other state, so that after a
+  restart the tunnel goes on checking against the keys it already trusts instead of trusting control afresh.
+- **The status says what it does** (`tailnet_lock` in the status message, a field with a default, so version 2 and older
+  builds of version 3 skip it; no new message version, ADR 0011): whether this Mac's own key is unsigned (`locked_out`: the
+  devices that check leave it out, and someone has to sign it from a device with a trusted key), whether the stored chain
+  can't be used (`problem`: every device that needs a signature is left out), and how many devices are left out.
+- **The menu** shows a note and the header's warning triangle when this Mac is locked out or the chain can't be used.
+  *Settings → General* says that Tailnet Lock is on, and how many devices it leaves out. `taillight status` says the same.
+- **Not covered,** as in the fork: compacting the stored chain, `DisallowedTKAStateIDs`, signing and the lock's admin commands.
+  Taillight can't sign this Mac or clear a chain that can't be used; a chain that can't be used stays until the folder is
+  removed. Nothing was tried against a real tailnet with the lock on: the owner's tailnet doesn't use it, and turning it on is
+  not an option.

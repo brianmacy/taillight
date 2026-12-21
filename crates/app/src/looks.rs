@@ -10,7 +10,7 @@ use std::{
 
 use taillight_core::{
     Settings,
-    ipc::{Device, ExitCandidate, State, Status, User},
+    ipc::{Device, ExitCandidate, State, Status, TailnetLock, User},
     traffic::Sample,
 };
 use taillight_mac_sys::{
@@ -41,6 +41,14 @@ fn device(name: &str, last: u8, user_id: i64, online: bool) -> Device {
         post_quantum: true,
         peerapi_port: online.then_some(41641),
         ..Device::default()
+    }
+}
+
+/// Connected in a network with Tailnet Lock, as `lock` says.
+fn locked(lock: TailnetLock) -> Status {
+    Status {
+        tailnet_lock: Some(lock),
+        ..connected()
     }
 }
 
@@ -274,6 +282,22 @@ fn states() -> Vec<(&'static str, MenuState)> {
         ),
         ("stopped", up(state(State::Stopped)), None),
         ("key-expires", up(expires), None),
+        (
+            "lock-locked-out",
+            up(locked(TailnetLock {
+                locked_out: true,
+                ..TailnetLock::default()
+            })),
+            None,
+        ),
+        (
+            "lock-problem",
+            up(locked(TailnetLock {
+                problem: "the stored chain can't be read".into(),
+                ..TailnetLock::default()
+            })),
+            None,
+        ),
         ("connecting", Tunnel::Connecting, None),
         ("disconnecting", Tunnel::Disconnecting, None),
         ("disconnected", Tunnel::Down, None),
@@ -418,6 +442,28 @@ pub fn run(folder: PathBuf, args: &[String]) -> ExitCode {
                     exit_settings(&["auto"]),
                     Page::ExitNodes,
                     Some("192.168.7.9/24".into()),
+                ),
+            ),
+            (
+                "settings-lock-on",
+                Shot::Settings(
+                    settings_view(up(locked(TailnetLock {
+                        left_out: 2,
+                        ..TailnetLock::default()
+                    }))),
+                    Page::General,
+                    None,
+                ),
+            ),
+            (
+                "settings-lock-locked-out",
+                Shot::Settings(
+                    settings_view(up(locked(TailnetLock {
+                        locked_out: true,
+                        ..TailnetLock::default()
+                    }))),
+                    Page::General,
+                    None,
                 ),
             ),
             (

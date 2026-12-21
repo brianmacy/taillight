@@ -216,6 +216,31 @@ pub struct Status {
     /// Files that arrived and wait in the tunnel for the menu bar app, oldest first.
     #[serde(default)]
     pub inbox: Vec<InboxFile>,
+    /// What Tailnet Lock does on this Mac; `None` when the tailnet doesn't use it, or before it is known.
+    #[serde(default)]
+    pub tailnet_lock: Option<TailnetLock>,
+}
+
+/// What Tailnet Lock does on this Mac, while the tailnet uses it (ADR 0004). Fields are only ever added, each with a
+/// default, so that a reader of the version before skips what it doesn't know.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TailnetLock {
+    /// This Mac's key is not signed, so the devices that check leave it out: someone has to sign it from a device
+    /// that can.
+    pub locked_out: bool,
+    /// Why the chain of the lock's updates that the tunnel kept can't be used; empty if it can. Until that is put
+    /// right, every device that needs a signature is left out.
+    pub problem: String,
+    /// How many devices control sent that are left out, for a missing or bad signature.
+    pub left_out: u32,
+}
+
+impl TailnetLock {
+    /// Whether something keeps this Mac from reaching devices of the tailnet.
+    pub fn needs_attention(&self) -> bool {
+        self.locked_out || !self.problem.is_empty()
+    }
 }
 
 impl Status {
@@ -642,6 +667,10 @@ mod tests {
                     sender: "phone".into(),
                     bytes: 3,
                 }],
+                tailnet_lock: Some(TailnetLock {
+                    left_out: 1,
+                    ..TailnetLock::default()
+                }),
             })),
         ] {
             assert_eq!(decode::<Response>(&encode(&response)).unwrap(), response);
@@ -715,8 +744,47 @@ mod tests {
                 bytes: 3,
             }],
             dns_unusable: true,
+            tailnet_lock: Some(TailnetLock {
+                locked_out: true,
+                problem: "the stored chain can't be read".into(),
+                left_out: 2,
+            }),
             ..Status::default()
         }
+    }
+
+    #[test]
+    fn tailnet_lock_is_read_both_ways() {
+        // The version before skips it.
+        use previous::ipc as old;
+        let question = old::encode(&old::Request::Status);
+        let bytes = answer(&question, &Response::Status(Box::new(full_status())));
+        let Ok(old::Response::Status(read)) = old::decode(&bytes) else {
+            panic!("{:?}", old::decode::<old::Response>(&bytes))
+        };
+        assert_eq!(read.peers[0].name, "mini");
+        // A tunnel that doesn't send it: no lock.
+        let status = old::Response::Status(Box::new(old::Status {
+            state: old::State::Running,
+            ..Default::default()
+        }));
+        let Response::Status(read) = decode::<Response>(&old::encode(&status)).unwrap() else {
+            panic!("no status")
+        };
+        assert_eq!(read.tailnet_lock, None);
+        // A newer tunnel that says more about it, or leaves a field out.
+        let newer = format!(
+            r#"{{"version": {VERSION}, "response": "status", "state": "Running", "this_device": null,
+            "peers": [], "exit_node": null, "users": [], "magic_dns_suffix": "", "problem": "",
+            "tailnet_lock": {{"locked_out": true, "signing_keys": 3}}}}"#
+        );
+        let Response::Status(read) = decode::<Response>(newer.as_bytes()).unwrap() else {
+            panic!("no status")
+        };
+        let lock = read.tailnet_lock.unwrap();
+        assert!(lock.locked_out && lock.problem.is_empty() && lock.left_out == 0);
+        assert!(lock.needs_attention());
+        assert!(!TailnetLock::default().needs_attention());
     }
 
     #[test]

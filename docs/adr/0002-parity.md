@@ -35,7 +35,7 @@ MacBook has switched, before the mini does. **No** rows are left out; each says 
 | **Automatic macOS updates** | must | n/a | system extensions and VPN configurations survive updates; on-demand reconnects after the restart. Checked in the soak | 8 |
 | Taildrop, send and receive | should | none: no peer API | fork `peerapi-taildrop` | 9 |
 | App updates | should | n/a | built (ADR 0008); from Porthole's update design ([its ADR 0016](https://github.com/brianmacy/porthole/blob/main/docs/adr/0016-app-updates.md)) | 10 |
-| Tailnet Lock | no, unless the tailnet turns it on | since `.23` the fork says whether it is on, and does not check signatures | Taillight refuses such a tailnet ([ADR 0004](0004-fixes-and-security.md)) | |
+| Tailnet Lock | no, unless the tailnet turns it on | since `.27` the fork checks signatures and leaves out peers without a good one | accepted; the menu and Settings say when this Mac is locked out or its chain can't be used ([ADR 0004](0004-fixes-and-security.md#tailnet-lock)) | |
 | Several accounts or tailnets | no | | one tailnet | |
 | Mullvad exit nodes | no | | | |
 | Being an exit node or subnet router | no | | the MacBook and the mini only use them | |

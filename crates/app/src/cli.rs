@@ -234,6 +234,40 @@ pub fn key_expiry_line(status: &Status, now: u64) -> Option<String> {
     }
 }
 
+/// The menu's note on Tailnet Lock, when it keeps this Mac from devices of the network.
+pub fn tailnet_lock_note(status: &Status) -> Option<&'static str> {
+    let lock = status.tailnet_lock.as_ref()?;
+    if !lock.problem.is_empty() {
+        Some("Tailnet Lock can’t check devices: they’re left out")
+    } else if lock.locked_out {
+        Some("Tailnet Lock: sign this Mac from a trusted device")
+    } else {
+        None
+    }
+}
+
+/// What Tailnet Lock does on this Mac, as a sentence; `None` while the network doesn't use it.
+pub fn tailnet_lock_sentence(status: &Status) -> Option<String> {
+    let lock = status.tailnet_lock.as_ref()?;
+    let left_out = match lock.left_out {
+        0 => String::new(),
+        1 => " It leaves out 1 device without a valid signature.".into(),
+        n => format!(" It leaves out {n} devices without a valid signature."),
+    };
+    Some(if !lock.problem.is_empty() {
+        "Tailnet Lock is on, but this Mac can’t check devices with it, so it leaves out those that need \
+         a signature."
+            .into()
+    } else if lock.locked_out {
+        format!(
+            "Tailnet Lock is on, and this Mac isn’t signed: other devices ignore it until someone \
+             signs it from a trusted device.{left_out}"
+        )
+    } else {
+        format!("Tailnet Lock is on.{left_out}")
+    })
+}
+
 /// Seconds since the epoch.
 pub fn now() -> u64 {
     std::time::SystemTime::now()
@@ -263,6 +297,10 @@ pub fn format_status(status: &Status) -> String {
         out.push_str(": `taillight exit-node off` to go direct\n");
     }
     if let Some(line) = key_expiry_line(status, now()) {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    if let Some(line) = tailnet_lock_sentence(status) {
         out.push_str(&line);
         out.push('\n');
     }
