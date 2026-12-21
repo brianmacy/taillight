@@ -224,9 +224,10 @@ fn draw_switch(frame: NSRect, on: bool, highlighted: bool) {
     let white = NSColor::whiteColor();
     let (track, edge, knob) = match (on, highlighted) {
         (true, false) => (accent.clone(), accent, white),
+        // As the system's switch while off: a faint track, light in light mode and dark in dark mode.
         (false, false) => (
-            NSColor::systemGrayColor(),
-            NSColor::systemGrayColor(),
+            NSColor::quaternaryLabelColor(),
+            NSColor::quaternaryLabelColor(),
             white,
         ),
         // On the highlight, which has the accent's colour.
@@ -256,7 +257,14 @@ fn draw_switch(frame: NSRect, on: bool, highlighted: bool) {
         NSSize::new(KNOB, place.size.height),
     );
     knob.setFill();
-    rounded(body, place.size.height / 2.0).fill();
+    let knob_shape = rounded(body, place.size.height / 2.0);
+    knob_shape.fill();
+    // A white knob on the faint track needs an edge, as the system's has a shadow.
+    if !on && !highlighted {
+        NSColor::tertiaryLabelColor().setStroke();
+        knob_shape.setLineWidth(0.5);
+        knob_shape.stroke();
+    }
 }
 
 /// How high the bars of a second's received and sent traffic are, of `height` for both together, for
