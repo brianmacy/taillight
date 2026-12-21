@@ -1231,6 +1231,8 @@ fn build(
             &bypass,
         ],
     );
+    // The two pop-up buttons, one above the other, are as wide as each other.
+    same_width(&exit_node, &without);
     let updates = page(
         main,
         &[
