@@ -22,7 +22,7 @@ if [[ -z "$pins" ]]; then
 fi
 
 status=0
-for url in $(cut -d' ' -f1 <<<"$pins" | sort -u); do
+while read -r url; do
     newest=$(git ls-remote --tags "$url" | while read -r _ ref; do
         n="${ref#"refs/tags/$prefix"}"
         if [[ "$n" != "$ref" && "$n" =~ ^[0-9]+$ ]]; then echo "$n"; fi
@@ -45,5 +45,5 @@ for url in $(cut -d' ' -f1 <<<"$pins" | sort -u); do
     if ((status == 0)); then
         echo "every fork dependency is on ${prefix}${newest}, the newest tag"
     fi
-done
+done < <(cut -d' ' -f1 <<<"$pins" | sort -u)
 exit "$status"
