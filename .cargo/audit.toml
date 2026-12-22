@@ -1,0 +1,4 @@
+# cargo audit's exceptions: the same as deny.toml's, each with its reason there.
+[advisories]
+# curve25519-dalek: only its AVX-512 code is wrong, and Apple silicon has none. It comes in through tailscale-rs.
+ignore = ["RUSTSEC-2026-0620"]

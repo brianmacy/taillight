@@ -24,6 +24,10 @@ mostly sequential and each phase ends with its own test.
 - No Go, no GPL, AGPL or LGPL code or crates (`cargo deny check` with Porthole's `deny.toml` licences).
 - Every tailscale-rs fork dependency is on the fork's newest `0.8.0+brianmacy.N` tag: CI's `package/check-fork-tag.sh`
   fails otherwise, so Taillight never falls behind its own fork (2026-12-21).
+- CI also runs `cargo audit` (exceptions in `.cargo/audit.toml`, the same as `deny.toml`'s), `cargo vet --locked` and zizmor on
+  the workflows (2026-12-22). cargo vet imports the audits of Mozilla, Google, the Bytecode Alliance, Zcash, ISRG and Embark;
+  every other crate from crates.io is exempted in `supply-chain/config.toml`, and the fork's crates count as our own. A new or
+  changed dependency needs `cargo vet` locally: an audit (`cargo vet certify`), or `cargo vet regenerate exemptions`.
 - Configuration and data in YAML. No file names hardcoded outside YAML or one `const` per crate that names the default.
 - Tests use real implementations, not mocks. Files end with a newline.
 - Commits local, author `Brian Macy <24964308+brianmacy@users.noreply.github.com>`. No push, tag, PR, install or change on the mini

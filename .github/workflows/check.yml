@@ -19,7 +19,7 @@ env:
 
 jobs:
   rules:
-    name: Rules (format, licenses, advisories, scripts)
+    name: Rules (format, licenses, advisories, audits, scripts)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -29,12 +29,19 @@ jobs:
       - name: Tools
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-deny
+          tool: cargo-deny,cargo-audit,cargo-vet
       - name: Format
         run: cargo fmt --all --check
       # Exceptions are in deny.toml.
       - name: cargo deny
         run: cargo deny check advisories licenses bans sources
+      # The same exceptions as deny.toml, in .cargo/audit.toml.
+      - name: cargo audit
+        run: cargo audit
+      # Every crate from crates.io is audited by a source in supply-chain/config.toml, or exempted there. The fork's crates
+      # are our own. --locked: only the imports in supply-chain/imports.lock, nothing fetched.
+      - name: cargo vet
+        run: cargo vet --locked
       - name: Scripts
         run: shellcheck --severity=warning package/*.sh
       # Taillight must not fall behind its own tailscale-rs fork: every fork dependency on its newest tag.
@@ -63,3 +70,4 @@ jobs:
       # Ad hoc signed: the bundle is checked, and macOS would not run its extension.
       - name: Bundle
         run: package/build.sh
+
