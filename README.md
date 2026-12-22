@@ -52,11 +52,20 @@ stapled: drag Taillight to Applications, open it, and choose *Install* in its me
 
 ### Releasing
 
-Releases are built and signed on the owner's Mac, so that no signing key is kept on GitHub.
+Releases are built and signed on the owner's Mac, or by the *Release* workflow on GitHub once its secrets are there.
 
 1. Raise `version` in `Cargo.toml`, run `cargo update --workspace`, commit, and wait for GitHub's *Check*.
 2. `package/build.sh --release` with a `notary_profile`. Try the disk image with `package/test-update.sh`.
-3. Make a GitHub release with the tag `v<version>` and that one disk image, its name unchanged.
+3. Either make a GitHub release with the tag `v<version>` and that one disk image, its name unchanged; or push the tag
+   `v<version>` and let `.github/workflows/release.yml` build, sign and notarize the same disk image on GitHub, record a signed
+   build provenance attestation for it (`gh attestation verify Taillight-<version>-<build>.dmg --repo brianmacy/taillight`),
+   and attach it to a draft release. Check the draft, then publish it by hand.
+
+The workflow needs these secrets in the repository's environment `release`, limited to `v*` tags: the Developer ID Application
+certificate and its key as a base64 `.p12` (`DEVELOPER_ID_APPLICATION_P12`) and its password
+(`DEVELOPER_ID_APPLICATION_P12_PASSWORD`); an App Store Connect API key for notarizing (`NOTARY_API_KEY_P8`, the `.p8`'s text,
+`NOTARY_API_KEY_ID`, `NOTARY_API_ISSUER_ID`); and the Developer ID provisioning profiles of the app and of its tunnel, base64
+(`TAILLIGHT_APP_PROFILE`, `TAILLIGHT_TUNNEL_PROFILE`), which macOS needs to run the system extension.
 
 ## Using it
 

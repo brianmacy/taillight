@@ -1,6 +1,8 @@
 #!/bin/bash
 # Build Taillight.app, with its tunnel inside, in build/<build number>/. Usage: build.sh [--release]
-# Signs with what package/signing.yaml names (see signing.example.yaml), or ad hoc without it.
+# Signs with what package/signing.yaml names (see signing.example.yaml), or ad hoc without it. Notarizes with its
+# notary_profile, or with an App Store Connect API key when NOTARY_KEY_PATH, NOTARY_KEY_ID and NOTARY_ISSUER_ID are set
+# (the release workflow).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PROFILE=debug
@@ -73,16 +75,25 @@ sign --entitlements "$ENTITLEMENTS/tunnel.entitlements" "$EXT"
 sign --entitlements "$ENTITLEMENTS/app.entitlements" "$APP"
 codesign --verify --deep --strict "$APP"
 
+notarize() {
+    if [[ -n ${NOTARY_KEY_PATH:-} ]]; then
+        xcrun notarytool submit "$1" --key "$NOTARY_KEY_PATH" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait
+    else
+        xcrun notarytool submit "$1" --keychain-profile "$NOTARY_PROFILE" --wait
+    fi
+}
 # macOS activates a Developer ID system extension only if Apple has notarized it.
-if [[ -n $NOTARY_PROFILE ]]; then
+if [[ -n $NOTARY_PROFILE || -n ${NOTARY_KEY_PATH:-} ]]; then
     ZIP=$OUT/Taillight.zip
     rm -f "$ZIP"
     ditto -c -k --keepParent "$APP" "$ZIP"
-    if ! xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait; then
-        echo "Notarizing failed. \"No Keychain password item found\" usually means this shell can't read the login" >&2
-        echo "keychain (a sandbox, or ssh), not that the profile is gone: check with" >&2
-        echo "  xcrun notarytool history --keychain-profile $NOTARY_PROFILE" >&2
-        echo "from the same shell, then from Terminal, before storing it again." >&2
+    if ! notarize "$ZIP"; then
+        if [[ -z ${NOTARY_KEY_PATH:-} ]]; then
+            echo "Notarizing failed. \"No Keychain password item found\" usually means this shell can't read the login" >&2
+            echo "keychain (a sandbox, or ssh), not that the profile is gone: check with" >&2
+            echo "  xcrun notarytool history --keychain-profile $NOTARY_PROFILE" >&2
+            echo "from the same shell, then from Terminal, before storing it again." >&2
+        fi
         exit 1
     fi
     rm -f "$ZIP"
@@ -99,11 +110,11 @@ if [[ -n $NOTARY_PROFILE ]]; then
     hdiutil create -quiet -volname "Taillight $VERSION" -srcfolder "$STAGE" -fs HFS+ -format UDZO "$DMG"
     rm -rf "$STAGE"
     codesign --force "$TIMESTAMP" --sign "$IDENTITY" "$DMG"
-    xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+    notarize "$DMG"
     xcrun stapler staple "$DMG"
     spctl -a -vvv -t open --context context:primary-signature "$DMG"
     echo "Disk image: $DMG"
 elif [[ $IDENTITY != - ]]; then
-    echo "Not notarized (no notary_profile in package/signing.yaml): macOS will not install its extension" >&2
+    echo "Not notarized (no notary_profile in package/signing.yaml, nor an API key): macOS will not install its extension" >&2
 fi
 echo "Built $APP $VERSION ($BUILD), signed by ${IDENTITY/#-/ad hoc}"
