@@ -65,6 +65,18 @@ pub fn why_not_found(peers: &[Peer], wanted: &str) -> String {
     }
 }
 
+/// The peers' subnet routes that carry this Mac's traffic. A peer that Tailnet Lock lets reach only the PeerAPI
+/// routes none, and no route inside this Mac's own loopback, link-local, multicast or broadcast addresses is used
+/// (TS-2026-011): the status still shows them as the peer offers them.
+pub fn used_subnet_routes(peers: &[Peer]) -> Vec<IpNet> {
+    peers
+        .iter()
+        .filter(|p| !p.device.unsigned_peer_api_only)
+        .flat_map(|p| p.subnet_routes.iter().copied())
+        .filter(taillight_core::routes::usable_subnet_route)
+        .collect()
+}
+
 /// Works out the route preferences and the tunnel's settings.
 pub fn plan(
     settings: &Settings,
@@ -74,12 +86,7 @@ pub fn plan(
     local_networks: &[IpNet],
     tailnet_dns: &TailnetDns,
 ) -> Plan {
-    // A peer that Tailnet Lock lets reach only the PeerAPI routes no subnet for this Mac.
-    let subnet_routes: Vec<IpNet> = peers
-        .iter()
-        .filter(|p| !p.device.unsigned_peer_api_only)
-        .flat_map(|p| p.subnet_routes.iter().copied())
-        .collect();
+    let subnet_routes = used_subnet_routes(peers);
     // Wanted but none healthy, with `block`, still sends everything into the tunnel, where nothing
     // answers: no leak.
     let exit_node = choice.default_routes;
@@ -444,6 +451,33 @@ pub(crate) mod tests {
             &TailnetDns::default(),
         );
         assert!(!without.accept_subnet_routes && !without.tunnel.routes.included.contains(&subnet));
+    }
+
+    #[test]
+    fn no_peer_carries_this_macs_own_addresses() {
+        // An approved route of a peer over the cloud metadata service, loopback and multicast DNS.
+        let peers = [peer(
+            "router",
+            9,
+            false,
+            &[
+                "169.254.169.254/32",
+                "127.0.0.1/32",
+                "224.0.0.251/32",
+                "fe80::/64",
+                "192.168.60.0/24",
+            ],
+        )];
+        assert_eq!(
+            used_subnet_routes(&peers),
+            ["192.168.60.0/24".parse::<IpNet>().unwrap()]
+        );
+        let planned = plan(&settings("", true), ME, &peers, &[], &TailnetDns::default());
+        let routes = &planned.tunnel.routes;
+        for own in ["169.254.169.254", "127.0.0.1", "224.0.0.251", "fe80::1"] {
+            assert!(!routes.carries(own.parse().unwrap()), "{own}");
+        }
+        assert!(routes.carries("192.168.60.7".parse().unwrap()));
     }
 
     #[test]

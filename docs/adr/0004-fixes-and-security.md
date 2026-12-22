@@ -94,6 +94,15 @@ Decided 2026-12-21, on fork `.27`.
   Go lets every peer's first SYN to the PeerAPI port past the rules. From `.29` the fork lets it in only if the rules grant
   that peer this Mac's PeerAPI port, or the internet on TCP port 53 (Go's probe for an exit node's DNS proxy). With the
   default policy every peer may still send files; the full-path test sends one through the fork's filter.
+- **No subnet route over this Mac's own addresses (2026-12-22, after Tailscale's TS-2026-011).** Tailscale's bulletin is
+  about 4via6 routers forwarding to their own loopback, link-local and metadata addresses; Taillight routes no subnet and
+  unmaps no 4via6 address, so it does not apply as such. Its client-side counterpart did: an approved subnet route of a
+  peer inside loopback, link-local (169.254.169.254, the cloud metadata service, included), multicast or broadcast
+  space went into the tunnel's routes, so macOS sent this Mac's own traffic for those addresses to that peer.
+  `routes::usable_subnet_route` now leaves such routes out (`plan::used_subnet_routes`; the status still shows them),
+  and the receive loop drops packets from those addresses (`routes::from_host_scoped`). TS-2026-013 (eMudhra) is covered
+  by the fork, whose `ts_tls_util` has trusted no eMudhra root since its first tag, and by macOS, whose trust store has none, for
+  the updater's curl.
 - **Not covered,** as in the fork: compacting the stored chain, `DisallowedTKAStateIDs`, signing and the lock's admin commands.
   Taillight can't sign this Mac or clear a chain that can't be used; a chain that can't be used stays until the folder is
   removed. Nothing was tried against a real tailnet with the lock on: the owner's tailnet doesn't use it, and turning it on is

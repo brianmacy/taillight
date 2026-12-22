@@ -806,6 +806,8 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
                     && !peerapi.as_ref().is_some_and(|api| api.take(packet))
                     // Beyond the PeerAPI, a peer that Tailnet Lock lets reach only that reaches nothing of this Mac.
                     && !taillight_core::routes::from_one_of(packet, &peerapi_only)
+                    // No device sends from this Mac's own loopback, link-local, multicast or broadcast addresses.
+                    && !taillight_core::routes::from_host_scoped(packet)
             });
             if packets.is_empty() {
                 continue;
@@ -1372,10 +1374,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         .filter(|p| p.device.unsigned_peer_api_only)
         .flat_map(|p| [IpAddr::V4(p.device.ipv4), IpAddr::V6(p.device.ipv6)])
         .collect();
-    *lock(&shared.subnet_routes) = peers
-        .iter()
-        .flat_map(|p| p.subnet_routes.iter().copied())
-        .collect();
+    *lock(&shared.subnet_routes) = plan::used_subnet_routes(&peers);
     let plan = plan::plan(
         &settings,
         &choice,

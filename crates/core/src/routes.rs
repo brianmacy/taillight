@@ -28,6 +28,20 @@ pub fn to_beyond(packet: &[u8], subnet_routes: &[IpNet]) -> bool {
     address(packet, 16, 24).is_some_and(|destination| beyond(destination, subnet_routes))
 }
 
+/// Whether an IP packet claims to come from an address that is only ever this Mac's own (see [`HOST_SCOPED`]). No
+/// device on the tailnet sends from one, so such a packet out of the tunnel is not let in.
+pub fn from_host_scoped(packet: &[u8]) -> bool {
+    address(packet, 12, 8).is_some_and(|source| HOST_SCOPED.iter().any(|net| net.contains(&source)))
+}
+
+/// Whether another device's subnet route may carry this Mac's traffic: not one inside [`HOST_SCOPED`]. macOS would
+/// otherwise send this Mac's own traffic for those addresses, the cloud metadata service at 169.254.169.254
+/// among them, to that device. Tailscale refuses the same destinations behind 4via6 routers (TS-2026-011).
+/// A wider route that only contains them is used: this Mac's own routes for them are more specific and win.
+pub fn usable_subnet_route(net: &IpNet) -> bool {
+    !HOST_SCOPED.iter().any(|scoped| scoped.contains(net))
+}
+
 /// Whether an IP packet was sent from one of `sources`.
 pub fn from_one_of(packet: &[u8], sources: &[IpAddr]) -> bool {
     address(packet, 12, 8).is_some_and(|source| sources.contains(&source))
@@ -90,6 +104,28 @@ const LOCAL: [IpNet; 7] = [
         },
     ),
 ];
+
+/// Addresses that only ever mean this Mac itself or its own link: "this network", loopback, link-local, multicast and
+/// broadcast, in IPv4 and IPv6, and IPv4 addresses written as IPv6 ones, which no packet carries.
+pub const HOST_SCOPED: [IpNet; 10] = [
+    v4(0, 0, 0, 0, 8),
+    v4(127, 0, 0, 0, 8),
+    LINK_LOCAL[0],
+    v4(224, 0, 0, 0, 4),
+    v4(255, 255, 255, 255, 32),
+    v6(0, 128),
+    v6(1, 128),
+    LINK_LOCAL[1],
+    v6(0xff00 << 112, 8),
+    v6(0xffff << 32, 96),
+];
+
+const fn v6(address: u128, prefix: u8) -> IpNet {
+    IpNet::V6(match Ipv6Net::new(Ipv6Addr::from_bits(address), prefix) {
+        Ok(net) => net,
+        Err(_) => panic!("valid prefix"),
+    })
+}
 
 const fn v4(a: u8, b: u8, c: u8, d: u8, prefix: u8) -> IpNet {
     IpNet::V4(match Ipv4Net::new(Ipv4Addr::new(a, b, c, d), prefix) {
@@ -233,6 +269,57 @@ mod tests {
         ));
         assert!(!from_beyond(&[0x45, 0, 0], &subnets));
         assert!(!from_beyond(&[], &subnets));
+    }
+
+    #[test]
+    fn no_subnet_route_inside_this_macs_own_addresses() {
+        for own in [
+            "127.0.0.1/32",
+            "169.254.169.254/32",
+            "169.254.0.0/16",
+            "224.0.0.251/32",
+            "255.255.255.255/32",
+            "0.0.0.0/8",
+            "::1/128",
+            "fe80::/64",
+            "ff02::fb/128",
+            "::ffff:127.0.0.1/128",
+        ] {
+            assert!(!usable_subnet_route(&net(own)), "{own}");
+        }
+        for other in [
+            "192.168.50.0/24",
+            "10.0.0.0/8",
+            "2001:db8::/32",
+            "128.0.0.0/1",
+            "0.0.0.0/0",
+        ] {
+            assert!(usable_subnet_route(&net(other)), "{other}");
+        }
+    }
+
+    #[test]
+    fn packets_from_this_macs_own_addresses() {
+        let v4 = |src: [u8; 4]| {
+            let mut packet = vec![0x45; 20];
+            packet[12..16].copy_from_slice(&src);
+            packet
+        };
+        let v6 = |src: &str| {
+            let mut packet = vec![0x60; 40];
+            packet[8..24].copy_from_slice(&src.parse::<Ipv6Addr>().unwrap().octets());
+            packet
+        };
+        assert!(from_host_scoped(&v4([127, 0, 0, 1])));
+        assert!(from_host_scoped(&v4([169, 254, 169, 254])));
+        assert!(from_host_scoped(&v4([224, 0, 0, 251])));
+        assert!(from_host_scoped(&v6("::1")));
+        assert!(from_host_scoped(&v6("fe80::1")));
+        assert!(from_host_scoped(&v6("::ffff:127.0.0.1")));
+        assert!(!from_host_scoped(&v4([100, 101, 2, 3])));
+        assert!(!from_host_scoped(&v4([192, 168, 50, 7])));
+        assert!(!from_host_scoped(&v6("fd7a:115c:a1e0::1")));
+        assert!(!from_host_scoped(&[]));
     }
 
     #[test]
