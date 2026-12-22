@@ -42,6 +42,11 @@ pub fn usable_subnet_route(net: &IpNet) -> bool {
     !HOST_SCOPED.iter().any(|scoped| scoped.contains(net))
 }
 
+/// Whether an IP packet goes to one of `destinations`.
+pub fn to_one_of(packet: &[u8], destinations: &[IpAddr]) -> bool {
+    address(packet, 16, 24).is_some_and(|destination| destinations.contains(&destination))
+}
+
 /// Whether an IP packet was sent from one of `sources`.
 pub fn from_one_of(packet: &[u8], sources: &[IpAddr]) -> bool {
     address(packet, 12, 8).is_some_and(|source| sources.contains(&source))
@@ -320,6 +325,29 @@ mod tests {
         assert!(!from_host_scoped(&v4([192, 168, 50, 7])));
         assert!(!from_host_scoped(&v6("fd7a:115c:a1e0::1")));
         assert!(!from_host_scoped(&[]));
+    }
+
+    #[test]
+    fn packets_to_one_of_some_peers() {
+        let v4 = |dst: [u8; 4]| {
+            let mut packet = vec![0x45; 20];
+            packet[16..20].copy_from_slice(&dst);
+            packet
+        };
+        let v6 = |dst: &str| {
+            let mut packet = vec![0x60; 40];
+            packet[24..40].copy_from_slice(&dst.parse::<Ipv6Addr>().unwrap().octets());
+            packet
+        };
+        let cut: [IpAddr; 2] = [
+            "100.64.0.9".parse().unwrap(),
+            "fd7a:115c:a1e0::9".parse().unwrap(),
+        ];
+        assert!(to_one_of(&v4([100, 64, 0, 9]), &cut));
+        assert!(to_one_of(&v6("fd7a:115c:a1e0::9"), &cut));
+        assert!(!to_one_of(&v4([100, 64, 0, 2]), &cut));
+        assert!(!to_one_of(&v6("fd7a:115c:a1e0::2"), &cut));
+        assert!(!to_one_of(&[0x45], &cut));
     }
 
     #[test]

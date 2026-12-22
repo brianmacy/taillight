@@ -9,6 +9,7 @@ use taillight_core::{
     Settings,
     dns::TailnetDns,
     ipc::{Device, State, Status},
+    magic_dns::Records,
     tunnel_settings::{TunnelFacts, TunnelSettings, tunnel_settings},
 };
 
@@ -75,6 +76,23 @@ pub fn used_subnet_routes(peers: &[Peer]) -> Vec<IpNet> {
         .flat_map(|p| p.subnet_routes.iter().copied())
         .filter(taillight_core::routes::usable_subnet_route)
         .collect()
+}
+
+/// MagicDNS's names: this Mac's and the peers'. A peer that Tailnet Lock lets reach only the PeerAPI gets no name
+/// (#23): control may give it one of a real device, and apps would then connect to it.
+pub fn magic_dns_records(tailnet_dns: &TailnetDns, me: &Device, peers: &[Peer]) -> Records {
+    let mut records = Records::new(&tailnet_dns.magic_domains());
+    if tailnet_dns.magic_dns {
+        let named = peers
+            .iter()
+            .map(|p| &p.device)
+            .filter(|d| !d.unsigned_peer_api_only);
+        for device in std::iter::once(me).chain(named) {
+            records.add(&device.dns_name, device.ipv4.into());
+            records.add(&device.dns_name, device.ipv6.into());
+        }
+    }
+    records
 }
 
 /// Works out the route preferences and the tunnel's settings.
@@ -371,6 +389,30 @@ pub(crate) mod tests {
         // Every name is asked through the exit node.
         let dns = plan.tunnel.dns.expect("DNS settings");
         assert_eq!(dns.match_domains, [""]);
+    }
+
+    #[test]
+    fn a_peer_that_may_reach_only_the_peerapi_gets_no_magic_dns_name() {
+        let tailnet = TailnetDns {
+            magic_dns: true,
+            search_domains: vec!["example.ts.net".into()],
+            ..TailnetDns::default()
+        };
+        // Control adds an unsigned peer with a real device's name.
+        let mut impostor = peer("mini", 9, false, &[]);
+        impostor.device.unsigned_peer_api_only = true;
+        let real = peer("mini", 2, false, &[]);
+        let me = peer("mac", 1, false, &[]).device;
+        let records = magic_dns_records(&tailnet, &me, &[real, impostor]);
+        let answer = records.lookup("mini.example.ts.net").unwrap();
+        assert_eq!(
+            answer,
+            [
+                "100.64.0.2".parse::<IpAddr>().unwrap(),
+                "fd7a:115c:a1e0::2".parse().unwrap()
+            ]
+        );
+        assert!(records.lookup("mac.example.ts.net").is_some());
     }
 
     #[test]

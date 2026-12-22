@@ -29,7 +29,6 @@ use taillight_core::{
     Settings, addresses,
     dns::{PORT, Resolver, TailnetDns},
     ipc::{self, Request, Response, State, Status},
-    magic_dns::Records,
     tunnel_settings::TunnelSettings,
     udp,
 };
@@ -488,7 +487,12 @@ impl Engine {
     /// macOS calls it from the queue of its packet flow.
     pub fn packets_from_os(&self, packets: Vec<Vec<u8>>) {
         let mut for_tailnet = Vec::with_capacity(packets.len());
+        // A peer that Tailnet Lock lets reach only the PeerAPI gets nothing of this Mac's apps (#23).
+        let peerapi_only = lock(&self.shared.peerapi_only).clone();
         for packet in packets {
+            if taillight_core::routes::to_one_of(&packet, &peerapi_only) {
+                continue;
+            }
             match udp::parse(&packet).filter(dns::is_query) {
                 Some(query) => {
                     let (client, server) = (query.src, query.dst);
@@ -1413,13 +1417,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
     }
     applying?;
     let me = this_mac(peer(&me));
-    let mut records = Records::new(&tailnet_dns.magic_domains());
-    if tailnet_dns.magic_dns {
-        for device in std::iter::once(&me.device).chain(peers.iter().map(|p| &p.device)) {
-            records.add(&device.dns_name, device.ipv4.into());
-            records.add(&device.dns_name, device.ipv6.into());
-        }
-    }
+    let mut records = plan::magic_dns_records(&tailnet_dns, &me.device, &peers);
     if let Some((config, _)) = &lock(&shared.applied).dns {
         for extra in &config.extra_records {
             records.add(&extra.name, extra.address);
