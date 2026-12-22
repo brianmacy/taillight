@@ -555,8 +555,13 @@ impl Engine {
     /// queue, not from the engine's threads.
     pub fn stop(self) {
         let device = &self.shared.device;
-        if !self.runtime.block_on(device.shutdown(Some(STOP_TIMEOUT))) {
-            tracing::warn!("the device did not stop in time");
+        // Forced: the engine's tasks still hold the device through `Shared`, and a plain shutdown would only count
+        // this reference down.
+        let stopped = self
+            .runtime
+            .block_on(device.force_shutdown(Some(STOP_TIMEOUT)));
+        if stopped != tailscale::ShutdownStatus::Success {
+            tracing::warn!(?stopped, "the device did not stop in time");
         }
         self.runtime.shutdown_timeout(STOP_TIMEOUT);
     }
