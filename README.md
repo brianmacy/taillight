@@ -57,7 +57,8 @@ Releases are built and signed on the owner's Mac, or by the *Release* workflow o
 1. Raise `version` in `Cargo.toml`, run `cargo update --workspace`, commit, and wait for GitHub's *Check*.
 2. `package/build.sh --release` with a `notary_profile`. Try the disk image with `package/test-update.sh`.
 3. Either make a GitHub release with the tag `v<version>` and that one disk image, its name unchanged; or push the tag
-   `v<version>` and let `.github/workflows/release.yml` build, sign and notarize the same disk image on GitHub, record a signed
+   `v<version>` and let `.github/workflows/release.yml` build, sign and notarize the same disk image on GitHub (one job builds
+   with a pinned Rust and no secrets; another, which runs no cargo, checks the binaries' digests and signs them), record a signed
    build provenance attestation for it (`gh attestation verify Taillight-<version>-<build>.dmg --repo brianmacy/taillight`),
    and attach it to a draft release. Check the draft, then publish it by hand.
 

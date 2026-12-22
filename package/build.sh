@@ -2,7 +2,8 @@
 # Build Taillight.app, with its tunnel inside, in build/<build number>/. Usage: build.sh [--release]
 # Signs with what package/signing.yaml names (see signing.example.yaml), or ad hoc without it. Notarizes with its
 # notary_profile, or with an App Store Connect API key when NOTARY_KEY_PATH, NOTARY_KEY_ID and NOTARY_ISSUER_ID are set
-# (the release workflow).
+# (the release workflow). With BINARIES set to a folder that holds taillight and taillight-tunnel, it packages those
+# and runs no cargo: the release workflow builds them in a job without its signing keys.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PROFILE=debug
@@ -40,15 +41,20 @@ else
 fi
 VERSION=$(sed -nE '/^\[workspace.package\]/,/^\[/s/^version = "(.*)"/\1/p' Cargo.toml)
 
-cargo build ${FLAGS[@]+"${FLAGS[@]}"} --locked -p taillight-app -p taillight-tunnel
+if [[ -n ${BINARIES:-} ]]; then
+    BIN=$BINARIES
+else
+    cargo build ${FLAGS[@]+"${FLAGS[@]}"} --locked -p taillight-app -p taillight-tunnel
+    BIN=target/$PROFILE
+fi
 # deny.toml leaves out an advisory that is only about Intel.
 for program in taillight taillight-tunnel; do
-    [[ $(lipo -archs "target/$PROFILE/$program") == arm64 ]] || { echo "$program is not for Apple silicon alone" >&2; exit 1; }
+    [[ $(lipo -archs "$BIN/$program") == arm64 ]] || { echo "$program is not for Apple silicon alone" >&2; exit 1; }
 done
 rm -rf "$APP" "$ENTITLEMENTS"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$EXT/Contents/MacOS" "$ENTITLEMENTS"
-cp "target/$PROFILE/taillight" "$APP/Contents/MacOS/Taillight"
-cp "target/$PROFILE/taillight-tunnel" "$EXT/Contents/MacOS/$TUNNEL_ID"
+cp "$BIN/taillight" "$APP/Contents/MacOS/Taillight"
+cp "$BIN/taillight-tunnel" "$EXT/Contents/MacOS/$TUNNEL_ID"
 fill() { sed -e "s/@VERSION@/$VERSION/g" -e "s/@BUILD@/$BUILD/g" -e "s/@TEAM_ID@/$TEAM_ID/g" "$1" > "$2"; }
 fill package/app-Info.plist "$APP/Contents/Info.plist"
 fill package/tunnel-Info.plist "$EXT/Contents/Info.plist"
