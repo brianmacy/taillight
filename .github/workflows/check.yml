@@ -37,6 +37,9 @@ jobs:
         run: cargo deny check advisories licenses bans sources
       - name: Scripts
         run: shellcheck --severity=warning package/*.sh
+      # Taillight must not fall behind its own tailscale-rs fork: every fork dependency on its newest tag.
+      - name: Fork on its newest tag
+        run: package/check-fork-tag.sh
 
   build:
     name: Build and test (macOS)
