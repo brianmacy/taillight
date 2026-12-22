@@ -81,6 +81,9 @@ pub enum Request {
     },
     /// What the tunnel knows about the network that this Mac is in. The answer is [`Response::Network`].
     Network,
+    /// The menu, which says how each exit node is doing, is open: ping the exit nodes for a while, also with none
+    /// wanted. Otherwise they are pinged only while one is wanted. A tunnel of the version before answers an error.
+    MeasureExitNodes,
 }
 
 impl Request {
@@ -102,9 +105,13 @@ impl Request {
             Request::FileTaken { .. } => "file-taken",
             Request::Ping { .. } => "ping",
             Request::Network => "network",
+            Request::MeasureExitNodes => "measure-exit-nodes",
         }
     }
 }
+
+/// How often the app asks with [`Request::MeasureExitNodes`] while its menu is open.
+pub const MEASURE_ASK_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The tunnel's answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -596,6 +603,7 @@ mod tests {
                 address: Ipv4Addr::new(100, 64, 0, 2),
             },
             Request::Network,
+            Request::MeasureExitNodes,
         ] {
             assert_eq!(decode::<Request>(&encode(&request)).unwrap(), request);
         }

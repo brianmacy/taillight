@@ -82,6 +82,9 @@ const PROBE_RETRY: Duration = Duration::from_secs(1);
 const PROBE_STEP: Duration = Duration::from_millis(250);
 /// How often the exit nodes are pinged while one is wanted, and how long a ping waits.
 const PING_EVERY: Duration = Duration::from_secs(60);
+/// How long the exit nodes are measured after the app last asked with [`Request::MeasureExitNodes`], while none
+/// is wanted: the app asks every [`ipc::MEASURE_ASK_EVERY`] while its menu is open.
+const MEASURE_FOR: Duration = Duration::from_secs(120);
 const PING_WAIT: Duration = Duration::from_secs(2);
 /// The time between the pings of a node without a score.
 const PING_GAP: Duration = Duration::from_millis(300);
@@ -170,6 +173,8 @@ struct Shared {
     changing_peerapi: tokio::sync::Mutex<()>,
     /// Signed out since the engine started: the next sign-in starts it again.
     signed_out: AtomicBool,
+    /// Until when the exit nodes are measured with none wanted, since the app's menu asked (#25).
+    measure_until: Mutex<Option<tokio::time::Instant>>,
     /// The addresses of the peers that Tailnet Lock lets reach only the PeerAPI: their other packets are dropped.
     peerapi_only: Mutex<Vec<IpAddr>>,
     /// The keys should be in the Keychain but are still in their file.
@@ -342,6 +347,7 @@ impl Engine {
             rest: Mutex::new(Rest::default()),
             history: Mutex::default(),
             signed_out: AtomicBool::new(false),
+            measure_until: Mutex::default(),
             peerapi_only: Mutex::default(),
             keys_not_in_keychain,
         });
@@ -427,6 +433,10 @@ impl Engine {
                 .runtime
                 .block_on(ping(&self.shared, address))
                 .unwrap_or_else(|message| Response::Error { message }),
+            Request::MeasureExitNodes => {
+                *lock(&self.shared.measure_until) = Some(tokio::time::Instant::now() + MEASURE_FOR);
+                Response::Ok
+            }
             Request::Network => match self.runtime.block_on(self.shared.device.network_report()) {
                 Ok(report) => Response::Network(network_report(report)),
                 Err(e) => Response::Error {
@@ -1086,8 +1096,11 @@ async fn watch_exit_node(shared: Arc<Shared>) {
             *lock(&shared.busy_at) = now;
         }
         seen = (total, now);
-        // Also with no exit node wanted, so that the menu can say how each one is before one is chosen.
-        if ping_due(&shared, pinged_at, now) {
+        // Only while one is wanted, or the app's menu asked so that it can say how each one is before one is
+        // chosen: each ping opens a WireGuard session that tells the node's owner where this Mac is (#25).
+        let wanted = lock(&shared.settings).wants_exit_node();
+        if measuring(wanted, *lock(&shared.measure_until), now) && ping_due(&shared, pinged_at, now)
+        {
             pinged_at = Some(now);
             tokio::spawn(ping_candidates(shared.clone()));
         }
@@ -1183,6 +1196,11 @@ async fn probe_round(shared: &Arc<Shared>, wait: Duration) -> Option<bool> {
         }
     }
     answered
+}
+
+/// Whether the exit nodes are measured at all: while one is wanted, or until the time the app's menu asked for.
+fn measuring(wanted: bool, until: Option<tokio::time::Instant>, now: tokio::time::Instant) -> bool {
+    wanted || until.is_some_and(|until| now < until)
 }
 
 /// Whether the candidate exit nodes are due a ping: every [`PING_EVERY`], and at once when one has
@@ -1685,6 +1703,17 @@ mod tests {
         assert!(in_use <= Duration::from_secs(7), "{in_use:?}");
         // Idle, nobody notices a wait.
         assert_eq!(probe_pause(false, 0), PROBE_IDLE);
+    }
+
+    #[test]
+    fn exit_nodes_are_pinged_only_while_one_is_wanted_or_the_menu_asked() {
+        let now = tokio::time::Instant::now();
+        assert!(!measuring(false, None, now));
+        assert!(measuring(true, None, now));
+        assert!(measuring(false, Some(now + MEASURE_FOR), now));
+        assert!(!measuring(false, Some(now), now + Duration::from_secs(1)));
+        // Asked often enough while the menu is open, the measuring never stops in between.
+        assert!(ipc::MEASURE_ASK_EVERY < MEASURE_FOR);
     }
 
     #[test]

@@ -138,6 +138,8 @@ pub trait MenuHandler: TrafficSource + SettingsSource {
     /// Does what the user chose, calling `changed` whenever [`MenuHandler::state`] has something new to
     /// say before it is done.
     fn act(&self, action: MenuAction, changed: &dyn Fn());
+    /// The menu is open: called about every second while it is.
+    fn menu_open(&self) {}
 }
 
 /// What the main thread keeps of the menu.
@@ -309,6 +311,9 @@ pub fn run(handler: impl MenuHandler) -> ! {
             let running = state.header.graph;
             on_main(move |main| show(main, &state));
             let open = OPEN.load(Ordering::Relaxed);
+            if open {
+                handler.menu_open();
+            }
             if open && running {
                 show_traffic(&*handler);
             }

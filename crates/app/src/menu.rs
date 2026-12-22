@@ -3,11 +3,11 @@
 use std::{
     net::{Ipv4Addr, Ipv6Addr},
     sync::{LazyLock, Mutex, MutexGuard, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use taillight_core::{
-    ipc::{Device, ExitCandidate, State, Status},
+    ipc::{self, Device, ExitCandidate, Request, State, Status},
     settings::AUTO,
     taildrop,
 };
@@ -41,6 +41,8 @@ pub struct AppMenu {
     no_figures: Mutex<Option<String>>,
     /// Which way the switch is being turned, until that is done.
     turning: Mutex<Turning>,
+    /// When the tunnel was last asked to measure the exit nodes for the open menu.
+    measure_asked: Mutex<Option<Instant>>,
 }
 
 /// The switch being turned. Only the last turn counts: the user may turn it back before the first is done.
@@ -189,6 +191,15 @@ impl TrafficSource for AppMenu {
     }
 }
 
+/// Whether something done at `last` is due again at `now`, every `every`; if so, `last` becomes `now`.
+fn due(last: &mut Option<Instant>, now: Instant, every: Duration) -> bool {
+    if last.is_some_and(|at| now.duration_since(at) < every) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
 /// The tunnel now.
 pub(crate) fn tunnel() -> Tunnel {
     let manager = match Manager::load() {
@@ -238,6 +249,23 @@ impl MenuHandler for AppMenu {
             menu_state(tunnel, notice),
             &updates::menu_title(&updates::state()),
         )
+    }
+
+    fn menu_open(&self) {
+        if !due(
+            &mut lock(&self.measure_asked),
+            Instant::now(),
+            ipc::MEASURE_ASK_EVERY,
+        ) {
+            return;
+        }
+        // The tunnel pings the exit nodes only while one is wanted, or for a while after this (#25). Without an
+        // answer, or from a tunnel of the version before, the menu shows what it knows.
+        if let Ok(Some(manager)) = Manager::load()
+            && manager.status() == VpnStatus::Connected
+        {
+            let _ = run::ask(&manager, &Request::MeasureExitNodes);
+        }
     }
 
     fn act(&self, action: MenuAction, changed: &dyn Fn()) {
@@ -895,6 +923,16 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn the_open_menu_asks_for_measuring_at_most_every_so_often() {
+        let start = Instant::now();
+        let every = ipc::MEASURE_ASK_EVERY;
+        let mut last = None;
+        assert!(due(&mut last, start, every));
+        assert!(!due(&mut last, start + Duration::from_secs(1), every));
+        assert!(due(&mut last, start + every, every));
     }
 
     #[test]

@@ -275,6 +275,7 @@ mod tests {
             Request::FileTaken {
                 name: "a.txt".into(),
             },
+            Request::MeasureExitNodes,
         ] {
             let Response::Error { message } = answer(&handler, &request) else {
                 panic!("{} answered", request.name())

@@ -135,8 +135,12 @@ stays in use. It has no preference list and no direct fallback. Its blackhole wi
 
 ### Scores for `auto` (build 50)
 
-- **Measure:** always, also with Exit Node set to Off (from build 148; from build 54 only while an exit node was wanted, and
-  before that only with `auto`, which left the menu saying "Not measured yet" for every node while none was chosen), every online exit node is pinged (ICMP echo to its tailnet address, through the
+- **Measure:** while an exit node is wanted, and with none wanted only while the menu is open and for two minutes after
+  (from 0.1.7, brianmacy/taillight#25: each ping opens a WireGuard session that tells the node's owner where this Mac is
+  and that it is online, so a node that is not used should not hear from it). The open menu asks every 30 s with
+  `MeasureExitNodes`; a tunnel of the version before answers an error and keeps measuring always. Builds 148 to 0.1.6
+  measured always, so that the menu could say how each node is before one is chosen; from build 54 only while one was
+  wanted, and before that only with `auto`. Every online exit node is pinged (ICMP echo to its tailnet address, through the
   tunnel) once a minute, and at once when one has never been. A node without a score gets 3 pings 300 ms apart, so it has one within about a second (build 55;
   before, one ping a minute left it "not measured" for up to a minute). Each round is logged ("pinged an exit node"). The last 5 pings count. The DNS probe *through* a node can only go
   through the node in use, because the fork sends all default-route traffic to the one chosen exit node; measuring the others'
