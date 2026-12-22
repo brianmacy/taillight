@@ -91,8 +91,8 @@ Decided 2026-12-21, on fork `.27`.
   version before does not offer it either. Beyond the PeerAPI it reaches nothing of this Mac: the engine drops its packets
   that the PeerAPI does not take, as Go's packet filter does for such a peer. Nor does anything of this Mac reach it
   (brianmacy/taillight#23): packets from macOS to its addresses are dropped, and MagicDNS gives it no name, since control
-  may give it a real device's. The list is read with the peers, every 5 s at most; the fork letting replies on a
-  tracked flow past its filter from such a peer is the fork's to close.
+  may give it a real device's. The list is read again as soon as the peers change (`Device::peer_changes`, fork
+  `.32`), and the fork refuses replies on a tracked flow from such a peer (fork #27, `.32`).
 - **The tailnet's rules decide who opens a connection to the PeerAPI (2026-12-22, fork `.29`, brianmacy/tailscale-rs#4).**
   Go lets every peer's first SYN to the PeerAPI port past the rules. From `.29` the fork lets it in only if the rules grant
   that peer this Mac's PeerAPI port, or the internet on TCP port 53 (Go's probe for an exit node's DNS proxy). With the

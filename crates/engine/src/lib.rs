@@ -55,7 +55,8 @@ const PEERAPI_PORTS: std::ops::Range<u16> = 20000..40000;
 const KEY_EXPIRED: &str = "this Mac's key has expired: sign in again";
 /// Where the chain of Tailnet Lock's updates is kept, beside the keys (ADR 0004).
 const TAILNET_LOCK_FOLDER: &str = "tailnet-lock";
-/// How often the peers are read again; the fork has no netmap watch yet.
+/// How often the status and the Mac's networks are read again. The peers are also read as soon as they change
+/// ([`next_refresh`]).
 const REFRESH: Duration = Duration::from_secs(5);
 /// How long a login request waits for the engine to reach control.
 const LOGIN_WAIT: Duration = Duration::from_secs(15);
@@ -1071,12 +1072,21 @@ async fn follow_auth(shared: &Arc<Shared>) -> tailscale::Error {
     }
 }
 
-/// Refreshes every few seconds and after each change of the settings.
+/// Refreshes every few seconds, after each change of the settings, and as soon as the peers change: a peer that
+/// Tailnet Lock lets reach only the PeerAPI is cut off at once, not up to [`REFRESH`] later (#23).
 async fn keep_current(shared: Arc<Shared>) {
+    let mut peer_changes = None;
     loop {
-        tokio::select! {
-            () = shared.refresh.notified() => {}
-            () = tokio::time::sleep(REFRESH) => {}
+        if peer_changes.is_none() {
+            // It fails until the device's runtime is up; the next round tries again.
+            match shared.device.peer_changes().await {
+                Ok(changes) => peer_changes = Some(changes),
+                Err(e) => tracing::debug!(error = %e, "the peers' changes can't be watched yet"),
+            }
+        }
+        if !next_refresh(&shared.refresh, peer_changes.as_mut(), REFRESH).await {
+            tracing::warn!("the peers' changes stopped; reading them every few seconds");
+            peer_changes = None;
         }
         if let Err(message) = stop_unwanted_taildrop(&shared).await {
             tracing::warn!(%message, "Taildrop was not stopped");
@@ -1084,6 +1094,26 @@ async fn keep_current(shared: Arc<Shared>) {
         if let Err(message) = refresh(&shared).await {
             tracing::warn!(%message, "the routes and the status were not refreshed");
         }
+    }
+}
+
+/// Waits for a reason to refresh: a change of the settings, of the peers, or `every`. False if the peers' changes
+/// ended, as when the device's runtime stops.
+async fn next_refresh(
+    refresh: &Notify,
+    peer_changes: Option<&mut watch::Receiver<u64>>,
+    every: Duration,
+) -> bool {
+    let changed = async {
+        match peer_changes {
+            Some(changes) => changes.changed().await.is_ok(),
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        () = refresh.notified() => true,
+        () = tokio::time::sleep(every) => true,
+        ok = changed => ok,
     }
 }
 
@@ -1777,6 +1807,32 @@ mod tests {
                 url: "https://login.example/a".into()
             }
         );
+    }
+
+    /// A change of the peers wakes the refresh at once, not at the next tick; one that has ended is told apart.
+    #[tokio::test(start_paused = true)]
+    async fn the_peers_changing_wakes_the_refresh_at_once() {
+        let refresh = Notify::new();
+        let every = Duration::from_secs(5);
+        let (sender, mut changes) = watch::channel(0_u64);
+        changes.borrow_and_update();
+
+        let start = tokio::time::Instant::now();
+        sender.send_replace(1);
+        assert!(next_refresh(&refresh, Some(&mut changes), every).await);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        // Nothing changes: the tick.
+        assert!(next_refresh(&refresh, Some(&mut changes), every).await);
+        assert_eq!(start.elapsed(), every);
+
+        // Without a watch, the tick alone.
+        assert!(next_refresh(&refresh, None, every).await);
+        assert_eq!(start.elapsed(), 2 * every);
+
+        drop(sender);
+        assert!(!next_refresh(&refresh, Some(&mut changes), every).await);
+        assert_eq!(start.elapsed(), 2 * every);
     }
 
     /// A new node key keeps the machine key; the old public key waits in `renew.yaml` until the
