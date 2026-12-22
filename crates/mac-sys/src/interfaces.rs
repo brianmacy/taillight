@@ -3,6 +3,7 @@
 use std::{
     ffi::CStr,
     io,
+    mem::{MaybeUninit, size_of},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ptr,
 };
@@ -42,8 +43,8 @@ pub fn local_networks() -> io::Result<Vec<IpNet>> {
 pub fn counters() -> io::Result<Counters> {
     let mut counters = Counters::new();
     each_entry(|ifa| {
-        // SAFETY: the address is null or a sockaddr of the list, alive until it is freed.
-        let family = unsafe { ifa.ifa_addr.as_ref() }.map(|sa| libc::c_int::from(sa.sa_family));
+        // SAFETY: the address is null or a sockaddr of the list, as long as its sa_len says, alive until it is freed.
+        let family = unsafe { family(ifa.ifa_addr) };
         if family != Some(libc::AF_LINK) || ifa.ifa_data.is_null() {
             return;
         }
@@ -85,24 +86,57 @@ fn each_entry(mut look: impl FnMut(&libc::ifaddrs)) -> io::Result<()> {
     Ok(())
 }
 
+/// The family of a sockaddr, unless it is null or too short to say.
+///
+/// # Safety
+/// `sa` is null or points to a sockaddr as long as its `sa_len` says.
+unsafe fn family(sa: *const libc::sockaddr) -> Option<libc::c_int> {
+    if sa.is_null() {
+        return None;
+    }
+    // SAFETY: sa_len is the first byte, there in any sockaddr. No reference: the sockaddr may be shorter than one.
+    let len = unsafe { ptr::addr_of!((*sa).sa_len).read() };
+    if usize::from(len) < 2 {
+        return None;
+    }
+    // SAFETY: the second byte, within sa_len.
+    Some(libc::c_int::from(unsafe {
+        ptr::addr_of!((*sa).sa_family).read()
+    }))
+}
+
+/// Copies a sockaddr into a `T` as far as its `sa_len` says, and no further. BSD shortens a mask to its last non-zero
+/// byte, so what is left out is zero.
+///
+/// # Safety
+/// `sa` points to a sockaddr as long as its `sa_len` says, and `T` is a C struct of integers, valid when all zero.
+unsafe fn copy_of<T>(sa: *const libc::sockaddr) -> T {
+    let mut out = MaybeUninit::<T>::zeroed();
+    // SAFETY: the caller's promise; sa_len is the first byte.
+    let len = usize::from(unsafe { ptr::addr_of!((*sa).sa_len).read() }).min(size_of::<T>());
+    // SAFETY: `len` bytes are within the sockaddr and within `out`; bytes have no alignment.
+    unsafe { ptr::copy_nonoverlapping(sa.cast::<u8>(), out.as_mut_ptr().cast::<u8>(), len) };
+    // SAFETY: zeroed, then partly overwritten with bytes, and a C struct of integers is valid either way.
+    unsafe { out.assume_init() }
+}
+
 /// The address in a sockaddr, if it is IPv4 or IPv6.
 ///
 /// # Safety
 /// `sa` is null or points to a sockaddr as long as its `sa_len` says.
 unsafe fn address(sa: *const libc::sockaddr) -> Option<IpAddr> {
     // SAFETY: the caller's promise.
-    let family = unsafe { sa.as_ref()?.sa_family } as libc::c_int;
-    match family {
+    match unsafe { family(sa) }? {
         libc::AF_INET => {
-            // SAFETY: an AF_INET sockaddr is a sockaddr_in; read_unaligned because the list need not align it.
-            let sin = unsafe { ptr::read_unaligned(sa.cast::<libc::sockaddr_in>()) };
+            // SAFETY: an AF_INET sockaddr is a sockaddr_in, read only as far as its sa_len says.
+            let sin = unsafe { copy_of::<libc::sockaddr_in>(sa) };
             Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(
                 sin.sin_addr.s_addr,
             ))))
         }
         libc::AF_INET6 => {
             // SAFETY: an AF_INET6 sockaddr is a sockaddr_in6; as above.
-            let sin6 = unsafe { ptr::read_unaligned(sa.cast::<libc::sockaddr_in6>()) };
+            let sin6 = unsafe { copy_of::<libc::sockaddr_in6>(sa) };
             Some(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)))
         }
         _ => None,
@@ -141,6 +175,32 @@ mod tests {
         assert_eq!(net("fe80::1", "ffff:ffff:ffff:ffff::"), None);
         assert_eq!(net("10.0.0.1", "255.0.255.0"), None);
         assert_eq!(net("10.0.0.1", "ffff::"), None);
+    }
+
+    /// BSD gives masks shortened to their last non-zero byte. Nothing past `sa_len` is read: here it is 0xff, and the
+    /// version before read it, so a /16 came out as 255.255.255.255.
+    #[test]
+    fn a_shortened_mask_is_read_only_as_far_as_its_length() {
+        let mut v4 = [0xffu8; size_of::<libc::sockaddr_in>()];
+        v4[..6].copy_from_slice(&[6, libc::AF_INET as u8, 0, 0, 255, 255]);
+        // SAFETY: a sockaddr of 6 bytes in a buffer as long as a sockaddr_in.
+        let mask = unsafe { address(v4.as_ptr().cast()) };
+        assert_eq!(mask, Some("255.255.0.0".parse().unwrap()));
+
+        let mut v6 = [0xffu8; size_of::<libc::sockaddr_in6>()];
+        v6[..2].copy_from_slice(&[16, libc::AF_INET6 as u8]);
+        v6[2..8].fill(0);
+        v6[8..16].fill(0xff);
+        // SAFETY: a sockaddr of 16 bytes in a buffer as long as a sockaddr_in6.
+        let mask = unsafe { address(v6.as_ptr().cast()) };
+        assert_eq!(mask, Some("ffff:ffff:ffff:ffff::".parse().unwrap()));
+
+        // Too short to have a family, and null.
+        let short = [1u8, libc::AF_INET as u8];
+        // SAFETY: a sockaddr of 1 byte.
+        assert_eq!(unsafe { address(short.as_ptr().cast()) }, None);
+        // SAFETY: null.
+        assert_eq!(unsafe { address(ptr::null()) }, None);
     }
 
     #[test]
