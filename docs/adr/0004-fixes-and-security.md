@@ -90,6 +90,10 @@ Decided 2026-12-21, on fork `.27`.
   choice, the menu, Settings and the CLI use. The engine also says `exit_node_option: false` for such a peer, so an app of the
   version before does not offer it either. Beyond the PeerAPI it reaches nothing of this Mac: the engine drops its packets
   that the PeerAPI does not take, as Go's packet filter does for such a peer.
+- **The tailnet's rules decide who opens a connection to the PeerAPI (2026-12-22, fork `.29`, brianmacy/tailscale-rs#4).**
+  Go lets every peer's first SYN to the PeerAPI port past the rules. From `.29` the fork lets it in only if the rules grant
+  that peer this Mac's PeerAPI port, or the internet on TCP port 53 (Go's probe for an exit node's DNS proxy). With the
+  default policy every peer may still send files; the full-path test sends one through the fork's filter.
 - **Not covered,** as in the fork: compacting the stored chain, `DisallowedTKAStateIDs`, signing and the lock's admin commands.
   Taillight can't sign this Mac or clear a chain that can't be used; a chain that can't be used stays until the folder is
   removed. Nothing was tried against a real tailnet with the lock on: the owner's tailnet doesn't use it, and turning it on is
