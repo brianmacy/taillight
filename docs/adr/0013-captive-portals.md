@@ -37,7 +37,7 @@ The aim is to notice the portal, say so plainly, and give a deliberate way to si
   - **The name:** resolved by the network's own DNS server, which the tunnel reads from macOS's settings
     (`State:/Network/Service/<id>/DNS`) for the primary network service. With the default routes in the tunnel macOS
     may name the tunnel itself as primary, so then the first service in the user's order
-    (`Setup:/Network/Global/IPv4`'s `ServiceOrder`) that is up on an interface other than a tunnel, for IPv4 or IPv6,
+    (`Setup:/Network/Global/IPv4`'s `ServiceOrder`) that is up on an interface other than a VPN's (`utun`, `ipsec`, `ppp`), for IPv4 or IPv6,
     and has DNS servers, is taken instead. If none is found the tunnel logs it and checks nothing. The server and the
     answer must both be outside the tunnel's routes.
   - **The fetch:** goes outside the tunnel, as the bypass list's traffic does. What has arrived when the time is up

@@ -33,13 +33,21 @@ pub struct Service {
 }
 
 impl Service {
-    /// Whether its DNS servers are the network's: it is up on an interface that isn't a tunnel, and has some.
+    /// Whether its DNS servers are the network's: it is up on an interface that isn't a VPN's, and has some.
     fn usable(&self) -> bool {
         self.interface
             .as_deref()
-            .is_some_and(|interface| !interface.is_empty() && !interface.starts_with("utun"))
+            .is_some_and(|interface| !interface.is_empty() && !is_vpn(interface))
             && !self.resolvers.is_empty()
     }
+}
+
+/// Interfaces of VPNs, this tunnel's and others': network extensions (`utun`), IPsec (`ipsec`) and PPP-based ones
+/// such as L2TP and PPTP (`ppp`). Their DNS servers aren't the network's.
+fn is_vpn(interface: &str) -> bool {
+    ["utun", "ipsec", "ppp"]
+        .iter()
+        .any(|prefix| interface.starts_with(prefix))
 }
 
 /// The network's DNS servers: the primary service's if it is usable, else those of the first usable service in `order`.
@@ -159,12 +167,23 @@ mod tests {
     #[test]
     fn a_tunnel_or_no_primary_falls_back_to_the_service_order() {
         let tunnel = service("vpn", Some("utun4"), &["100.100.100.100"]);
+        let ipsec = service("ipsec", Some("ipsec0"), &["10.8.0.1"]);
+        let l2tp = service("l2tp", Some("ppp0"), &["10.9.0.1"]);
         let off = service("ethernet", None, &["192.168.1.1"]);
         let no_dns = service("thunderbolt", Some("bridge0"), &[]);
         let wifi = service("wifi", Some("en0"), &["10.0.6.1"]);
-        let order = [tunnel.clone(), off, no_dns, wifi.clone()];
+        let order = [
+            tunnel.clone(),
+            ipsec.clone(),
+            l2tp,
+            off,
+            no_dns,
+            wifi.clone(),
+        ];
         assert_eq!(choose(Some(&tunnel), &order), wifi.resolvers);
         assert_eq!(choose(None, &order), wifi.resolvers);
+        // Another VPN as primary is passed over the same way.
+        assert_eq!(choose(Some(&ipsec), &order), wifi.resolvers);
     }
 
     /// An IPv6-only network counts: its interface comes from its IPv6 state.

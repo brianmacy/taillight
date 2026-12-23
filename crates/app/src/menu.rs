@@ -246,12 +246,8 @@ impl MenuHandler for AppMenu {
         };
         let portal = up.is_some_and(|s| s.captive_portal == Some(CaptivePortal::Found));
         if portal && !std::mem::replace(&mut *lock(&self.portal), portal) {
-            notification::post(
-                "captive-portal",
-                "This network wants a sign-in",
-                "Taillight keeps blocking internet traffic until you sign in. Choose Sign In to This Network in the \
-                 Taillight menu.",
-            );
+            let forbidden = up.is_some_and(|s| s.portal_window_forbidden);
+            notification::post("captive-portal", PORTAL_FOUND, portal_advice(forbidden));
         }
         *lock(&self.portal) = portal;
         *lock(&self.portal_window) = up.is_some_and(|s| s.portal_window_left.is_some());
@@ -730,6 +726,16 @@ fn portal_note(status: &Status) -> Option<&'static str> {
 }
 
 const PORTAL_FOUND: &str = "This network wants a sign-in";
+
+/// What the notification of a portal says to do: what the menu offers, which is no window if a company forbids it.
+fn portal_advice(window_forbidden: bool) -> &'static str {
+    if window_forbidden {
+        "Taillight keeps blocking internet traffic. To sign in, choose Turn Off Exit Node in the Taillight menu."
+    } else {
+        "Taillight keeps blocking internet traffic until you sign in. Choose Sign In to This Network in the Taillight \
+         menu."
+    }
+}
 const PORTAL_MAYBE: &str = "No internet through the exit node. This network may want a sign-in";
 
 /// What can be done about a captive portal, first in the menu (ADR 0013).
@@ -1640,6 +1646,10 @@ mod tests {
         );
         assert_eq!(forbidden.header.notes, [PORTAL_FOUND]);
         assert_eq!(lines(&forbidden.entries)[0], "Turn Off Exit Node");
+        // The notification points at what the menu offers.
+        assert!(portal_advice(false).contains("Sign In to This Network"));
+        assert!(portal_advice(true).contains("Turn Off Exit Node"));
+        assert!(!portal_advice(true).contains("Sign In to This Network"));
 
         let maybe = menu_state(
             Tunnel::Up(Box::new(blocked(CaptivePortal::Maybe, false))),
