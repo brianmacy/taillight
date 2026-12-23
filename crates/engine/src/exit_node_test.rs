@@ -245,9 +245,9 @@ fn echo_reply(packet: &[u8], ours: Ipv4Addr) -> Option<Vec<u8>> {
     Some(reply)
 }
 
-/// The engine, signed in to a control server on this machine, with two exit nodes.
+/// The engine, as the tunnel keeps it, signed in to a control server on this machine, with two exit nodes.
 struct Setup {
-    engine: Engine,
+    engine: Keeper,
     mac: Arc<Mac>,
     from_tailnet: mpsc::Receiver<Vec<u8>>,
     nodes: [ExitNode; 2],
@@ -281,17 +281,18 @@ fn setup(when_no_exit_node: &str) -> Setup {
          exit_node_resolvers: [{RESOLVER}]\nbypass: []\n"
     );
     let url = control.url.clone();
-    let engine = Engine::start_with(
-        mac.clone(),
-        Some(&settings),
-        state_dir.path(),
-        |config| {
-            config.control_server_url = url;
-            config.udp_port = mac_port;
-        },
-        Box::new(|what| panic!("{what} broke")),
-    )
-    .unwrap();
+    let engine = Keeper::default();
+    engine
+        .start_with(
+            mac.clone(),
+            Some(&settings),
+            state_dir.path(),
+            move |config| {
+                config.control_server_url = url.clone();
+                config.udp_port = mac_port;
+            },
+        )
+        .unwrap();
 
     control_rt.block_on(control.wait_for(|requests| requests.streams == 1));
     let described = describe_mac(&keys, control.disco_key(), mac_port);
@@ -305,8 +306,10 @@ fn setup(when_no_exit_node: &str) -> Setup {
     for node in &nodes {
         node.knows(&described);
     }
-    wait_for_status(&engine, "running with both exit nodes", |s| {
-        s.state == State::Running && s.peers.len() == 2
+    engine.on_engine(|engine| {
+        wait_for_status(engine, "running with both exit nodes", |s| {
+            s.state == State::Running && s.peers.len() == 2
+        });
     });
     Setup {
         engine,
@@ -355,8 +358,21 @@ impl Setup {
         self.nodes[i].carried.load(Ordering::Relaxed)
     }
 
+    /// The answer to a request from the app.
+    fn ask(&self, request: &Request) -> Response {
+        ipc::decode(&self.engine.message(&ipc::encode(request))).unwrap()
+    }
+
+    /// The status; `None` between two engines.
+    fn try_status(&self) -> Option<Status> {
+        match self.ask(&Request::Status) {
+            Response::Status(status) => Some(*status),
+            _ => None,
+        }
+    }
+
     fn status(&self) -> Status {
-        self.engine.status()
+        self.try_status().expect("an engine runs")
     }
 }
 
@@ -526,7 +542,7 @@ fn window_goes_direct() {
     assert_eq!(setup.status().portal_window_left, None, "no window unasked");
 
     assert_eq!(
-        setup.engine.answer(Request::PortalWindow { open: true }),
+        setup.ask(&Request::PortalWindow { open: true }),
         Response::Ok
     );
     let start = Instant::now();
@@ -557,11 +573,64 @@ fn a_forbidden_window_is_refused() {
 
 fn window_forbidden() {
     let setup = setup("block\ncaptive_portal_window: false");
-    let Response::Error { message } = setup.engine.answer(Request::PortalWindow { open: true })
-    else {
+    let Response::Error { message } = setup.ask(&Request::PortalWindow { open: true }) else {
         panic!("a forbidden window opened");
     };
     assert!(message.contains("turned off"), "{message}");
     assert_eq!(setup.status().portal_window_left, None);
+    setup.engine.stop();
+}
+
+/// A window doesn't outlive its engine (ADR 0013): when the engine breaks, what stands in for it and the engine that
+/// takes over have no window, and internet traffic is blocked throughout.
+#[test]
+fn a_window_ends_with_its_engine() {
+    with_watchdog(window_ends_with_its_engine);
+}
+
+fn window_ends_with_its_engine() {
+    let setup = setup("block");
+    setup.until("through the first node", PATIENCE, |s, reached| {
+        reached && s.carried(0) > 0
+    });
+    for node in &setup.nodes {
+        node.forwarding.store(false, Ordering::Relaxed);
+    }
+    setup.until("blocking", PATIENCE, |s, reached| {
+        !reached && s.status().blocking
+    });
+    assert_eq!(
+        setup.ask(&Request::PortalWindow { open: true }),
+        Response::Ok
+    );
+    let start = Instant::now();
+    while setup.mac.default_routes_in_tunnel() {
+        assert!(start.elapsed() < PATIENCE, "the window didn't go direct");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    setup
+        .engine
+        .on_engine(|engine| engine.shared.broken("a test"));
+    let start = Instant::now();
+    while !setup.mac.default_routes_in_tunnel() {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "block didn't come back with the engine broken"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Held, then another engine: never a window, never a way around the tunnel.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        assert!(
+            setup.mac.default_routes_in_tunnel(),
+            "internet traffic got out"
+        );
+        if let Some(status) = setup.try_status() {
+            assert_eq!(status.portal_window_left, None, "{status:?}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
     setup.engine.stop();
 }

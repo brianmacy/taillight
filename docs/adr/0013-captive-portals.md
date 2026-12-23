@@ -91,7 +91,9 @@ The last sentence goes once the live test below shows that macOS ends them.
   3. the user's *End Sign-In*;
   4. the app quits, however AppKit quits it (its `willTerminate` notification). If the app crashes, the time limit
      still ends the window;
-  5. the tunnel stops or restarts;
+  5. the tunnel stops or restarts, or its engine breaks: what stands in for it (`Held`) and the engine that takes over
+     start without a window and apply `block` from the settings. Only if macOS refused those settings would the
+     window's routes stay, and the status would then say that nothing blocks;
   6. the Mac goes to sleep;
   7. the Mac's networks change.
 
