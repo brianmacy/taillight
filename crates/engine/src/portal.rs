@@ -159,8 +159,6 @@ pub(crate) async fn check(shared: &Shared, by_itself: bool, deadline: Instant) -
     }
 }
 
-/// The first IPv4 address of [`portal::HOST`], as `resolver` answers by `deadline`. Datagrams from others, or that
-/// don't answer this query, are passed over.
 /// Apple's host through each of the network's `resolvers` in turn, each given up to [`portal::CHECK_TIMEOUT`], until
 /// one answers or `deadline` comes: one resolver that is down or one lost packet doesn't hide a portal.
 async fn resolve_with_any(resolvers: &[SocketAddr], deadline: Instant) -> Option<IpAddr> {
@@ -176,7 +174,8 @@ async fn resolve_with_any(resolvers: &[SocketAddr], deadline: Instant) -> Option
     None
 }
 
-/// Apple's host through `resolver`, by `deadline`; the query is sent again halfway there if no answer came.
+/// The first IPv4 address of [`portal::HOST`], as `resolver` answers by `deadline`. Datagrams from others, or that
+/// don't answer this query, are passed over. The query is sent again halfway to `deadline` if no answer came.
 async fn resolve(resolver: SocketAddr, deadline: Instant) -> Option<IpAddr> {
     let query = magic_dns::address_query(rand_id(), portal::HOST)?;
     let socket = UdpSocket::bind(SocketAddr::new(unspecified(resolver.ip()), 0))
