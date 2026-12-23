@@ -69,3 +69,12 @@ tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "net"] }
 tracing = "0.1"
 thiserror = "2"
+
+# Measured on an M-series Mac (full_path_test::throughput, two runs each): the same packets per second with or
+# without LTO, within noise; fat LTO with one codegen unit makes the tunnel 33% smaller (33.5 → 22.6 MB) and the
+# app 29% (5.7 → 4.1 MB), for about 80 s more per release build. Thin LTO changed neither.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+# The engine's fault guard (crates/engine/src/faults.rs) catches a panic in a task and runs it again.
+panic = "unwind"

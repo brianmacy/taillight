@@ -521,3 +521,80 @@ fn idle_harness_alone() {
     std::thread::sleep(IDLE_FOR);
     eprintln!("IDLE-END");
 }
+
+/// Packets each way in [`throughput`], and their UDP payload.
+const BULK_PACKETS: usize = 200_000;
+const BULK_PAYLOAD: usize = 1200;
+/// How many packets macOS hands over at once, about what `readPackets` gives under load.
+const BULK_BATCH: usize = 64;
+
+/// For measuring, not for CI: UDP packets from macOS to the peer and from the peer to macOS, as fast as the
+/// engine takes them; prints how many arrived each way and how fast. Both ends run in this process, so it compares
+/// builds of the engine, not networks.
+#[test]
+#[ignore = "a measurement: run alone, in the build being measured"]
+fn throughput() {
+    let Tailnet {
+        engine,
+        net,
+        from_tailnet,
+    } = tailnet();
+    // First until the two have found each other, so that the count starts with a path.
+    packets_flow_both_ways(&engine, &net.runtime, &net.peer, &from_tailnet, b"warm");
+    let socket = net.runtime.block_on(net.peer.bind(PEER_PORT));
+    let peer_at = SocketAddr::new(net.peer.address().into(), PEER_PORT);
+    let mac_at = SocketAddr::new(MAC.into(), MAC_PORT);
+    let payload = vec![0x5a; BULK_PAYLOAD];
+    let report = |way: &str, arrived: usize, took: Duration| {
+        let rate = arrived as f64 / took.as_secs_f64();
+        eprintln!(
+            "THROUGHPUT {way}: {arrived}/{BULK_PACKETS} in {took:.2?}, {:.0} packets/s, {:.0} Mbit/s",
+            rate,
+            rate * (BULK_PAYLOAD * 8) as f64 / 1e6
+        );
+    };
+
+    // macOS to the peer: how fast the engine takes them, which includes sealing and sending them on. The peer's own
+    // receiving can't keep up with it and drops most, so what arrives is only a check that they went.
+    let arrived = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = arrived.clone();
+    let counting = net.runtime.spawn(async move {
+        while let Ok(Ok((_, bytes))) =
+            tokio::time::timeout(Duration::from_secs(1), socket.recv_from_bytes()).await
+        {
+            if bytes.len() == BULK_PAYLOAD {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        socket
+    });
+    let packet = udp::build(mac_at, peer_at, &payload).unwrap();
+    let start = Instant::now();
+    for _ in 0..BULK_PACKETS / BULK_BATCH {
+        engine.packets_from_os(vec![packet.clone(); BULK_BATCH]);
+    }
+    report("taken from macOS", BULK_PACKETS, start.elapsed());
+    let socket = net.runtime.block_on(counting).unwrap();
+    eprintln!(
+        "THROUGHPUT of which the peer took {}",
+        arrived.load(Ordering::Relaxed)
+    );
+
+    // The peer to macOS: macOS counts until nothing comes for a second.
+    let sending = net.runtime.spawn(async move {
+        for _ in 0..BULK_PACKETS {
+            socket.send_to(mac_at, &payload).await.unwrap();
+        }
+    });
+    let start = Instant::now();
+    let (mut arrived, mut last) = (0, start);
+    while let Ok(packet) = from_tailnet.recv_timeout(Duration::from_secs(1)) {
+        if udp::parse(&packet).is_some_and(|d| d.payload.len() == BULK_PAYLOAD) {
+            arrived += 1;
+            last = Instant::now();
+        }
+    }
+    net.runtime.block_on(sending).unwrap();
+    report("to macOS", arrived, last - start);
+    engine.stop();
+}
