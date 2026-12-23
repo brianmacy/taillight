@@ -47,7 +47,7 @@ const CONNECT_WAIT: Duration = Duration::from_secs(3);
 
 /// How long the packets of a connection that ended are still taken: the stack gives up on closing it
 /// after this time.
-const CLOSING: Duration = Duration::from_secs(60);
+pub(crate) const CLOSING: Duration = Duration::from_secs(60);
 
 type Client = SendRequest<Full<Bytes>>;
 

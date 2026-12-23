@@ -638,10 +638,10 @@ fn packets_from_a_peerapi_only_peer_or_a_host_scoped_source_are_dropped() {
     engine.stop();
 }
 
-/// A plain resolver on a peer, through the tunnel, that cuts its answer off over UDP is asked again over TCP, on the
-/// engine's own netstack, and its full answer is taken (#30).
+/// A plain resolver on a peer, through the tunnel, that cuts its answer off over UDP: the cut-off answer is given to a
+/// UDP client as it is, and the client's query over TCP is asked over TCP, on the engine's own netstack (#30).
 #[test]
-fn a_cut_off_answer_from_a_resolver_on_the_tailnet_is_asked_for_over_tcp() {
+fn a_resolver_on_the_tailnet_is_asked_over_tcp_through_the_tunnel() {
     use simple_dns::{
         CLASS, Name, Packet, PacketFlag, QCLASS, QTYPE, Question, ResourceRecord, TYPE, rdata,
     };
@@ -730,11 +730,21 @@ fn a_cut_off_answer_from_a_resolver_on_the_tailnet_is_asked_for_over_tcp() {
     let query = query.build_bytes_vec().unwrap();
     let shared = engine.shared.clone();
     let send = move |packet| shared.send_or_drop(vec![packet]);
-    let answer = net
-        .runtime
-        .block_on(async { tokio::time::timeout(PATIENCE, dns.answer(&send, &query, false)).await })
-        .expect("an answer in time")
-        .expect("an answer");
+    let ask = |over_tcp| {
+        net.runtime
+            .block_on(async {
+                tokio::time::timeout(PATIENCE, dns.answer(&send, &query, over_tcp)).await
+            })
+            .expect("an answer in time")
+            .expect("an answer")
+    };
+    // Over UDP, the cut-off answer as it is: the client asks again over TCP.
+    assert!(
+        Packet::parse(&ask(false))
+            .unwrap()
+            .has_flags(PacketFlag::TRUNCATION)
+    );
+    let answer = ask(true);
     let answer = Packet::parse(&answer).unwrap();
     assert!(!answer.has_flags(PacketFlag::TRUNCATION));
     assert!(matches!(
@@ -745,5 +755,29 @@ fn a_cut_off_answer_from_a_resolver_on_the_tailnet_is_asked_for_over_tcp() {
         over_udp.load(Ordering::Relaxed) >= 1,
         "asked over UDP first"
     );
+
+    // 100 more over TCP: every connection's last packets from the resolver go to the stack, which closes it, and
+    // none to macOS.
+    while from_tailnet.try_recv().is_ok() {}
+    for _ in 0..100 {
+        assert!(
+            !Packet::parse(&ask(true))
+                .unwrap()
+                .has_flags(PacketFlag::TRUNCATION)
+        );
+    }
+    let start = Instant::now();
+    while let Some(left) = Duration::from_secs(2).checked_sub(start.elapsed()) {
+        let Ok(packet) = from_tailnet.recv_timeout(left) else {
+            break;
+        };
+        let header = taillight_core::routes::Header::parse(&packet);
+        assert!(
+            !header.is_some_and(
+                |h| h.protocol == taillight_core::routes::TCP && h.source == IpAddr::from(peer)
+            ),
+            "a TCP packet of the resolver reached macOS"
+        );
+    }
     engine.stop();
 }

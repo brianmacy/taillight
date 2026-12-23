@@ -223,6 +223,55 @@ pub fn answer(records: &Records, query: &[u8]) -> Answer {
     }
 }
 
+/// The most bytes one DNS message to macOS may have over UDP through the tunnel: its MTU of 1280, less the IP and UDP
+/// headers, for IPv4 and IPv6.
+const TUNNEL_MTU: usize = 1280;
+
+/// `reply` as it may go back over UDP to the client that sent `query`, over IPv6 if `v6`: as it is if it fits the
+/// client's limit (512 bytes, or its EDNS size if larger, RFC 6891 6.2.3) and one packet of the tunnel, else a minimal
+/// reply with TC set, so that the client asks again over TCP. The minimal reply is the header, the question and the
+/// reply's OPT record if the query had EDNS and it fits (RFC 6891 7), as Go's forwarder does; just the header if the
+/// reply can't be read.
+pub fn fit_for_udp(reply: Vec<u8>, query: &[u8], v6: bool) -> Vec<u8> {
+    let edns = Packet::parse(query)
+        .ok()
+        .and_then(|query| query.opt().map(|opt| opt.udp_packet_size));
+    let room = TUNNEL_MTU - if v6 { 40 } else { 20 } - 8;
+    let limit = edns
+        .map_or(512, |size| usize::from(size).max(512))
+        .min(room);
+    if reply.len() <= limit || reply.len() < 12 {
+        return reply;
+    }
+    let header_only = || {
+        let mut out = reply[..12].to_vec();
+        out[2] |= 0x02;
+        out[4..12].fill(0);
+        out
+    };
+    let Ok(parsed) = Packet::parse(&reply) else {
+        return header_only();
+    };
+    let minimal = |with_opt: bool| {
+        let mut out = Packet::new_reply(parsed.id());
+        out.questions = parsed.questions.clone();
+        *out.rcode_mut() = parsed.rcode();
+        if with_opt {
+            *out.opt_mut() = parsed.opt().cloned();
+        }
+        out.build_bytes_vec()
+            .ok()
+            .filter(|bytes| bytes.len() <= limit)
+    };
+    let Some(mut out) = minimal(edns.is_some()).or_else(|| minimal(false)) else {
+        return header_only();
+    };
+    // The reply's own flags and code, with TC.
+    out[2..4].copy_from_slice(&reply[2..4]);
+    out[2] |= 0x02;
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use simple_dns::Question;
@@ -388,5 +437,103 @@ mod tests {
         response.set_flags(PacketFlag::RECURSION_DESIRED);
         let response = response.build_bytes_vec().unwrap();
         assert_eq!(answer(&records, &response), Answer::Drop);
+    }
+
+    /// A reply with `n` addresses for the question of `query`.
+    fn many(query: &[u8], n: usize) -> Vec<u8> {
+        let query = Packet::parse(query).unwrap();
+        let mut reply = Packet::new_reply(query.id());
+        reply.set_flags(PacketFlag::RECURSION_AVAILABLE);
+        reply.questions = query.questions.clone();
+        *reply.opt_mut() = query.opt().cloned();
+        for i in 0..n {
+            reply.answers.push(ResourceRecord::new(
+                query.questions[0].qname.clone(),
+                CLASS::IN,
+                60,
+                RData::A(A {
+                    address: Ipv4Addr::new(192, 0, 2, i as u8).into(),
+                }),
+            ));
+        }
+        reply.build_bytes_vec_compressed().unwrap()
+    }
+
+    fn with_edns(size: Option<u16>) -> Vec<u8> {
+        let asked = address_query(9, "big.example.com").unwrap();
+        let mut query = Packet::parse(&asked).unwrap();
+        if let Some(size) = size {
+            *query.opt_mut() = Some(simple_dns::rdata::OPT {
+                opt_codes: vec![],
+                udp_packet_size: size,
+                version: 0,
+            });
+        }
+        query.build_bytes_vec().unwrap()
+    }
+
+    /// A reply too large for the client or the tunnel becomes header and question with TC, keeping the OPT record
+    /// for a client with EDNS; one that fits is left as it is.
+    #[test]
+    fn a_reply_too_large_for_udp_is_cut_to_its_question() {
+        for (edns, v6) in [
+            (None, false),
+            (Some(1232), false),
+            (Some(4096), false),
+            (Some(4096), true),
+        ] {
+            let query = with_edns(edns);
+            let large = many(&query, 180);
+            assert!(large.len() > 2900, "{}", large.len());
+            let fitted = fit_for_udp(large.clone(), &query, v6);
+            assert!(fitted.len() <= 512, "{edns:?}: {}", fitted.len());
+            let fitted = Packet::parse(&fitted).unwrap();
+            assert!(fitted.has_flags(
+                PacketFlag::TRUNCATION | PacketFlag::RESPONSE | PacketFlag::RECURSION_AVAILABLE
+            ));
+            assert_eq!(fitted.id(), 9);
+            assert_eq!(
+                fitted.questions[0].qname.to_string(),
+                "big.example.com",
+                "the question, and only it"
+            );
+            assert_eq!(fitted.questions.len(), 1);
+            assert!(fitted.answers.is_empty());
+            assert_eq!(fitted.opt().map(|opt| opt.udp_packet_size), edns);
+        }
+        // About 1000 bytes: too large without EDNS, fine with 1232.
+        let middle = |edns| {
+            let query = with_edns(edns);
+            let reply = many(&query, 60);
+            (reply.clone(), fit_for_udp(reply, &query, false))
+        };
+        let (reply, fitted) = middle(Some(1232));
+        assert_eq!(fitted, reply);
+        let (_, fitted) = middle(None);
+        assert!(
+            Packet::parse(&fitted)
+                .unwrap()
+                .has_flags(PacketFlag::TRUNCATION)
+        );
+        // 4096 is more than the tunnel carries in one packet.
+        let query = with_edns(Some(4096));
+        let reply = many(&query, 80);
+        assert!(reply.len() > 1252);
+        assert!(
+            Packet::parse(&fit_for_udp(reply, &query, false))
+                .unwrap()
+                .has_flags(PacketFlag::TRUNCATION)
+        );
+    }
+
+    #[test]
+    fn a_reply_that_cant_be_read_keeps_only_its_header() {
+        let query = with_edns(None);
+        let mut junk = many(&query, 100);
+        junk.truncate(600);
+        let fitted = fit_for_udp(junk.clone(), &query, false);
+        assert_eq!(fitted.len(), 12);
+        assert_eq!(fitted[2], junk[2] | 0x02);
+        assert_eq!(&fitted[4..12], &[0; 8]);
     }
 }
