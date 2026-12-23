@@ -1,5 +1,9 @@
 //! Taillight's system extension: the packet tunnel macOS starts when the VPN connects.
 
+// deny.toml leaves out RUSTSEC-2026-0620, which is only about Intel's AVX-512: no Intel build may exist (#8).
+#[cfg(not(target_arch = "aarch64"))]
+compile_error!("Taillight is for Apple silicon only: see deny.toml");
+
 mod log;
 
 use std::{
