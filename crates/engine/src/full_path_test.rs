@@ -22,7 +22,7 @@ use super::*;
 
 /// The engine's tailnet address, as the test control server gives it.
 pub(super) const MAC: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
-const MAC_V6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1);
+pub(super) const MAC_V6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1);
 /// The ports of the packets between macOS and the peer.
 const MAC_PORT: u16 = 5353;
 const PEER_PORT: u16 = 4242;
@@ -59,7 +59,11 @@ impl Os for Mac {
 }
 
 /// Waits until `done` is true of the engine's status.
-fn wait_for_status(engine: &Engine, what: &str, done: impl Fn(&Status) -> bool) -> Status {
+pub(super) fn wait_for_status(
+    engine: &Engine,
+    what: &str,
+    done: impl Fn(&Status) -> bool,
+) -> Status {
     let start = Instant::now();
     loop {
         let status = engine.status();
@@ -131,7 +135,7 @@ pub(super) struct Net {
     mac_port: u16,
 }
 
-fn runtime() -> tokio::runtime::Runtime {
+pub(super) fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -190,7 +194,7 @@ impl Net {
 }
 
 /// The node control describes this Mac as.
-fn describe_mac(keys: &NodeState, disco_key: Value, udp_port: u16) -> Value {
+pub(super) fn describe_mac(keys: &NodeState, disco_key: Value, udp_port: u16) -> Value {
     let addresses = [format!("{MAC}/32"), format!("{MAC_V6}/128")];
     json!({
         "ID": 1,
@@ -300,7 +304,7 @@ fn tailnet() -> Tailnet {
 }
 
 /// Runs `test` on a thread of its own, and fails if it takes longer than [`WATCHDOG`].
-fn with_watchdog(test: fn()) {
+pub(super) fn with_watchdog(test: fn()) {
     let (done, finished) = mpsc::channel();
     let thread = std::thread::spawn(move || {
         test();

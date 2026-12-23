@@ -351,6 +351,7 @@ impl Engine {
                 Device::new(&config, None).await
             })
             .map_err(|e| format!("the engine did not start: {e}"))?;
+        note_exit_node_resolvers(&settings);
         let shared = Arc::new(Shared {
             os,
             device,
@@ -478,6 +479,7 @@ impl Engine {
             Request::Apply { settings_yaml } => match Settings::from_yaml(&settings_yaml) {
                 Ok((settings, _)) => {
                     debug_log::set(&settings.debug_log);
+                    note_exit_node_resolvers(&settings);
                     *lock(&self.shared.settings) = settings;
                     self.shared.refresh.notify_one();
                     Response::Ok
@@ -1186,6 +1188,16 @@ async fn keep_current(shared: Arc<Shared>) {
     }
 }
 
+/// Says in the log when Taillight's default resolvers stand in for an empty `exit_node_resolvers`.
+fn note_exit_node_resolvers(settings: &Settings) {
+    if settings.exit_node_resolvers_defaulted() {
+        tracing::warn!(
+            resolvers = ?settings.exit_node_resolvers_in_use(),
+            "exit_node_resolvers is empty: the defaults are asked through the exit node"
+        );
+    }
+}
+
 /// Waits for a reason to refresh: a change of the settings, of the peers, or `every`. False if the peers' changes
 /// ended, as when the device's runtime stops.
 async fn next_refresh(
@@ -1303,16 +1315,13 @@ async fn wait_or_new_exit_node(shared: &Shared, last: Option<&str>, pause: Durat
 /// One round of probes through the exit node in use, to all its resolvers at once: whether any
 /// answered, or `None` if none could be asked through it.
 async fn probe_round(shared: &Arc<Shared>, wait: Duration) -> Option<bool> {
-    let resolvers = lock(&shared.settings).exit_node_resolvers.clone();
+    let targets = probe_targets(&lock(&shared.settings));
     let mut probes = tokio::task::JoinSet::new();
-    for ip in resolvers {
+    for target in targets {
         let shared = shared.clone();
         probes.spawn(async move {
             let send = |packet| shared.send_or_drop(vec![packet]);
-            shared
-                .dns
-                .probe(&send, SocketAddr::new(ip, PORT), wait)
-                .await
+            shared.dns.probe(&send, target, wait).await
         });
     }
     let mut answered = None;
@@ -1324,6 +1333,15 @@ async fn probe_round(shared: &Arc<Shared>, wait: Duration) -> Option<bool> {
         }
     }
     answered
+}
+
+/// Where a round of probes through the exit node asks: its resolvers, Taillight's defaults if the list is empty.
+fn probe_targets(settings: &Settings) -> Vec<SocketAddr> {
+    settings
+        .exit_node_resolvers_in_use()
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, PORT))
+        .collect()
 }
 
 /// Whether the exit nodes are measured at all: while one is wanted, or until the time the app's menu asked for.
@@ -1554,7 +1572,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         tailnet: tailnet_dns,
         exit_node: plan.exit_node_label.is_some(),
         exit_node_resolvers: settings
-            .exit_node_resolvers
+            .exit_node_resolvers_in_use()
             .iter()
             .map(|ip| Resolver::Plain(SocketAddr::new(*ip, PORT)))
             .collect(),
@@ -1590,6 +1608,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         key_expiry,
         blocking: leaving.blocking,
         dns_unusable,
+        exit_node_resolvers_defaulted: settings.exit_node_resolvers_defaulted(),
         taildrop,
         tailnet_lock,
         ..plan::status(
@@ -1758,6 +1777,8 @@ fn peer(node: &NodeInfo) -> Peer {
 }
 
 #[cfg(test)]
+mod exit_node_test;
+#[cfg(test)]
 mod full_path_test;
 #[cfg(test)]
 mod keeper_test;
@@ -1828,6 +1849,27 @@ mod tests {
         assert!(in_use <= Duration::from_secs(7), "{in_use:?}");
         // Idle, nobody notices a wait.
         assert_eq!(probe_pause(false, 0), PROBE_IDLE);
+    }
+
+    /// An empty `exit_node_resolvers` still leaves the probe something to ask, so a node that stops forwarding is
+    /// failed; before, it was never judged.
+    #[test]
+    fn the_probe_asks_the_default_resolvers_when_none_are_set() {
+        let (empty, _) =
+            Settings::from_yaml("exit_nodes: [auto]\nexit_node_resolvers: []").unwrap();
+        let defaults: Vec<SocketAddr> = Settings::defaults()
+            .exit_node_resolvers
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, PORT))
+            .collect();
+        assert!(!defaults.is_empty());
+        assert_eq!(probe_targets(&empty), defaults);
+        let (own, _) =
+            Settings::from_yaml("exit_nodes: [auto]\nexit_node_resolvers: [1.1.1.1]").unwrap();
+        assert_eq!(
+            probe_targets(&own),
+            ["1.1.1.1:53".parse::<SocketAddr>().unwrap()]
+        );
     }
 
     #[test]

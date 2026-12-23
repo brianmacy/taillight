@@ -185,6 +185,24 @@ impl Settings {
     pub fn wants_exit_node(&self) -> bool {
         !self.exit_nodes.is_empty()
     }
+
+    /// Whether `exit_node_resolvers` is empty while an exit node is wanted, so that Taillight's own defaults are asked
+    /// instead ([`Settings::exit_node_resolvers_in_use`]).
+    pub fn exit_node_resolvers_defaulted(&self) -> bool {
+        self.wants_exit_node() && self.exit_node_resolvers.is_empty()
+    }
+
+    /// The resolvers asked through the exit node: for names the tailnet doesn't route, and for the probe that tells
+    /// whether the node forwards (ADR 0007). An empty list takes Taillight's own defaults while an exit node is wanted:
+    /// with none, every other name would go to the Mac's own resolvers outside the tunnel, and a node that stopped
+    /// forwarding would never be failed. Not refused, because a refused setting could keep the tunnel from starting.
+    pub fn exit_node_resolvers_in_use(&self) -> Vec<IpAddr> {
+        if self.exit_node_resolvers_defaulted() {
+            Settings::defaults().exit_node_resolvers
+        } else {
+            self.exit_node_resolvers.clone()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -222,6 +240,28 @@ mod tests {
                     "149.112.112.112".parse().unwrap()
                 ],
             }
+        );
+    }
+
+    #[test]
+    fn no_exit_node_resolvers_take_the_defaults_while_an_exit_node_is_wanted() {
+        let defaults = Settings::defaults().exit_node_resolvers;
+        assert!(!defaults.is_empty());
+        let (empty, _) =
+            Settings::from_yaml("exit_nodes: [auto]\nexit_node_resolvers: []").unwrap();
+        assert!(empty.exit_node_resolvers.is_empty());
+        assert!(empty.exit_node_resolvers_defaulted());
+        assert_eq!(empty.exit_node_resolvers_in_use(), defaults);
+        // Without an exit node nothing is asked through one, and an own list is kept as it is.
+        let (none, _) = Settings::from_yaml("exit_node_resolvers: []").unwrap();
+        assert!(!none.exit_node_resolvers_defaulted());
+        assert!(none.exit_node_resolvers_in_use().is_empty());
+        let (own, _) =
+            Settings::from_yaml("exit_nodes: [auto]\nexit_node_resolvers: [1.1.1.1]").unwrap();
+        assert!(!own.exit_node_resolvers_defaulted());
+        assert_eq!(
+            own.exit_node_resolvers_in_use(),
+            ["1.1.1.1".parse::<IpAddr>().unwrap()]
         );
     }
 

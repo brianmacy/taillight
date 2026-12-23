@@ -580,6 +580,8 @@ impl Trouble {
 
 /// The note while the keys stay in their file although they should be in the Keychain.
 const KEYS_NOT_IN_KEYCHAIN: &str = "This Mac’s keys couldn’t move to the Keychain";
+const EXIT_NODE_RESOLVERS_DEFAULTED: &str =
+    "No DNS servers set for the exit node: using Taillight’s defaults";
 
 /// The header while the tunnel is up.
 fn up_header(status: &Status) -> Header {
@@ -626,6 +628,9 @@ fn up_header(status: &Status) -> Header {
         header
             .notes
             .push("Your network’s DNS servers can’t be used".into());
+    }
+    if status.exit_node_resolvers_defaulted {
+        header.notes.push(EXIT_NODE_RESOLVERS_DEFAULTED.into());
     }
     if let Some(note) = cli::tailnet_lock_note(status) {
         // Connected, but devices that check signatures don't take this Mac, or this Mac doesn't take them.
@@ -1483,6 +1488,17 @@ mod tests {
             state.header.notes,
             ["Your network’s DNS servers can’t be used"]
         );
+    }
+
+    #[test]
+    fn no_resolvers_for_the_exit_node_are_said() {
+        let status = Status {
+            state: State::Running,
+            exit_node_resolvers_defaulted: true,
+            ..Status::default()
+        };
+        let state = menu_state(Tunnel::Up(Box::new(status)), None);
+        assert_eq!(state.header.notes, [EXIT_NODE_RESOLVERS_DEFAULTED]);
     }
 
     #[test]

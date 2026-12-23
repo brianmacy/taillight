@@ -73,7 +73,7 @@ impl Start {
 }
 
 impl Keeper {
-    /// Starts the engine as [`Engine::start`]. With `block`, a failure to start keeps internet traffic in the tunnel
+    /// Starts the engine. With `block`, a failure to start keeps internet traffic in the tunnel
     /// rather than letting it out directly.
     pub fn start(
         &self,

@@ -1,0 +1,506 @@
+//! Exit nodes end to end, offline (docs/exit-node-acceptance.md, rows 1 to 6): the whole engine, as the tunnel runs it,
+//! against a control server and two exit nodes on this machine. Each exit node is a device of the fork that offers
+//! both default routes and takes its traffic as raw packets, as taillightd does; this test answers for the internet
+//! behind it, and can make it stop forwarding (it stays in the netmap and keeps its path, as a node whose uplink
+//! died) or go away altogether.
+
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+use serde_json::{Value, json};
+use taillight_core::{
+    ipc::{State, Status},
+    udp,
+};
+use tailscale::testing::{TestControl, free_port};
+use ts_keys::NodeState;
+
+use super::{
+    full_path_test::{MAC, PATIENCE, describe_mac, runtime, wait_for_status, with_watchdog},
+    *,
+};
+
+/// Where the "internet" is, behind the exit nodes (RFC 5737).
+const INTERNET: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), 4000);
+/// The port of this Mac's "app".
+const APP_PORT: u16 = 5000;
+/// The resolver that the probe through the exit node asks.
+const RESOLVER: &str = "192.0.2.53";
+/// The longest any wait for a recovery from both nodes down may take: a second backoff, 60 s, and a fail-over.
+const RECOVERY: Duration = Duration::from_secs(90);
+/// ADR 0007's pass mark for a fail-over: traffic through the next node within 10 s of the failure.
+const FAIL_OVER: Duration = Duration::from_secs(10);
+
+/// macOS, as far as the engine sees it: packets for the Mac arrive on a channel, and the settings it took are kept.
+struct Mac {
+    to_mac: Mutex<mpsc::Sender<Vec<u8>>>,
+    settings: Mutex<Option<TunnelSettings>>,
+}
+
+impl Os for Mac {
+    fn set_settings(&self, settings: &TunnelSettings) -> Result<(), String> {
+        *self.settings.lock().unwrap() = Some(settings.clone());
+        Ok(())
+    }
+
+    fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), String> {
+        let to_mac = self.to_mac.lock().unwrap();
+        for packet in packets {
+            to_mac.send(packet.clone()).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// A network of its own: with none, the engine takes this Mac to be offline and counts no missed probe.
+    fn local_networks(&self) -> Result<Vec<IpNet>, String> {
+        Ok(vec!["192.168.77.0/24".parse().unwrap()])
+    }
+
+    fn counters(&self) -> Result<taillight_core::traffic::Counters, String> {
+        Ok(Default::default())
+    }
+
+    fn host_name(&self) -> Option<String> {
+        Some("test-mac".into())
+    }
+}
+
+impl Mac {
+    /// Whether the tunnel's settings that macOS took send internet traffic into the tunnel.
+    fn default_routes_in_tunnel(&self) -> bool {
+        self.settings.lock().unwrap().as_ref().is_some_and(|s| {
+            s.routes.included.contains(&"0.0.0.0/0".parse().unwrap())
+                && s.routes.included.contains(&"::/0".parse().unwrap())
+        })
+    }
+}
+
+/// An exit node on this machine.
+struct ExitNode {
+    id: u8,
+    keys: NodeState,
+    port: u16,
+    control: TestControl,
+    device: Option<Device>,
+    /// Whether it forwards: when not, it still answers pings to its own address, as a node with a dead uplink does.
+    forwarding: Arc<AtomicBool>,
+    /// The packets for the internet that it has answered.
+    carried: Arc<AtomicU64>,
+}
+
+impl ExitNode {
+    /// Starts node `id`, `100.64.0.<id>`, with a control server of its own, answering for the internet.
+    fn start(rt: &tokio::runtime::Runtime, id: u8) -> Self {
+        let keys = NodeState::generate();
+        let (control, port) =
+            rt.block_on(async { (TestControl::start().await, free_port().await) });
+        let url = control.url.clone();
+        let device = rt
+            .block_on(async {
+                let config = Config {
+                    key_state: (&keys).into(),
+                    control_server_url: url,
+                    udp_port: port,
+                    advertise_routes: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+                    ..Config::default()
+                };
+                Device::new(&config, None).await
+            })
+            .unwrap();
+        rt.block_on(control.wait_for(|requests| requests.streams == 1));
+        let tunnel = rt.block_on(device.packet_tunnel()).unwrap();
+        let forwarding = Arc::new(AtomicBool::new(true));
+        let carried = Arc::new(AtomicU64::new(0));
+        rt.spawn(answer(
+            tunnel,
+            Ipv4Addr::new(100, 64, 0, id),
+            forwarding.clone(),
+            carried.clone(),
+        ));
+        Self {
+            id,
+            keys,
+            port,
+            control,
+            device: Some(device),
+            forwarding,
+            carried,
+        }
+    }
+
+    fn address(&self) -> Ipv4Addr {
+        Ipv4Addr::new(100, 64, 0, self.id)
+    }
+
+    /// The node as control describes it: an exit node, offering both default routes.
+    fn describe(&self) -> Value {
+        let own = [
+            format!("{}/32", self.address()),
+            format!("fd7a:115c:a1e0::{}/128", self.id),
+        ];
+        let allowed = [
+            own[0].clone(),
+            own[1].clone(),
+            "0.0.0.0/0".into(),
+            "::/0".into(),
+        ];
+        json!({
+            "ID": self.id,
+            "StableID": format!("n{}", self.id),
+            "Name": format!("exit{}.example.ts.net.", self.id),
+            "User": 1,
+            "Cap": 152,
+            "Key": self.keys.node_keys.public,
+            "DiscoKey": self.control.disco_key(),
+            "Addresses": own,
+            "AllowedIPs": allowed,
+            "PrimaryRoutes": ["0.0.0.0/0", "::/0"],
+            "HomeDERP": 1,
+            "Online": true,
+            "Endpoints": [format!("127.0.0.1:{}", self.port)],
+        })
+    }
+
+    /// Tells the node of this Mac, with every port open both ways.
+    fn knows(&self, mac: &Value) {
+        let every_port = json!({"First": 0, "Last": u16::MAX});
+        self.control.send(&json!({
+            "Node": self.describe(),
+            "Peers": [mac],
+            "PacketFilter": [{"SrcIPs": ["*"], "DstPorts": [{"IP": "*", "Ports": every_port}]}],
+        }));
+    }
+
+    /// Takes the node away: its device shuts down, so nothing of it answers any more.
+    fn go_away(&mut self, rt: &tokio::runtime::Runtime) {
+        if let Some(device) = self.device.take() {
+            rt.block_on(device.force_shutdown(Some(Duration::from_secs(5))));
+        }
+    }
+}
+
+/// What an exit node does with the packets it gets: echoes UDP to the internet (which also answers the probe's DNS
+/// query, by its id), and answers pings to its own address. While not forwarding, only the pings are answered.
+async fn answer(
+    tunnel: PacketTunnel,
+    ours: Ipv4Addr,
+    forwarding: Arc<AtomicBool>,
+    carried: Arc<AtomicU64>,
+) {
+    let PacketTunnel {
+        sender,
+        mut receiver,
+    } = tunnel;
+    while let Some(packets) = receiver.recv().await {
+        let mut replies = Vec::new();
+        for packet in &packets {
+            if let Some(reply) = echo_reply(packet, ours) {
+                replies.push(reply);
+            } else if let Some(datagram) = udp::parse(packet)
+                && datagram.dst.ip() != IpAddr::V4(ours)
+                && forwarding.load(Ordering::Relaxed)
+                && let Some(reply) = udp::build(datagram.dst, datagram.src, datagram.payload)
+            {
+                carried.fetch_add(1, Ordering::Relaxed);
+                replies.push(reply);
+            }
+        }
+        if !replies.is_empty() && sender.send(replies).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// The reply to an ICMP echo request to `ours`: addresses swapped, type 0, checksum adjusted.
+fn echo_reply(packet: &[u8], ours: Ipv4Addr) -> Option<Vec<u8>> {
+    const IPV4_HEADER: usize = 20;
+    if packet.len() < IPV4_HEADER + 8 || packet[0] != 0x45 || packet[9] != 1 {
+        return None;
+    }
+    if packet[16..20] != ours.octets() || packet[IPV4_HEADER] != 8 {
+        return None;
+    }
+    let mut reply = packet.to_vec();
+    reply[12..16].copy_from_slice(&packet[16..20]);
+    reply[16..20].copy_from_slice(&packet[12..16]);
+    reply[IPV4_HEADER] = 0;
+    reply[IPV4_HEADER + 2..IPV4_HEADER + 4].copy_from_slice(&[0, 0]);
+    let icmp = &reply[IPV4_HEADER..];
+    let mut sum: u32 = icmp
+        .chunks(2)
+        .map(|c| u32::from(u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)])))
+        .sum();
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let checksum = !(sum as u16);
+    reply[IPV4_HEADER + 2..IPV4_HEADER + 4].copy_from_slice(&checksum.to_be_bytes());
+    Some(reply)
+}
+
+/// The engine, signed in to a control server on this machine, with two exit nodes.
+struct Setup {
+    engine: Engine,
+    mac: Arc<Mac>,
+    from_tailnet: mpsc::Receiver<Vec<u8>>,
+    nodes: [ExitNode; 2],
+    rt: tokio::runtime::Runtime,
+    _control_rt: tokio::runtime::Runtime,
+    _state_dir: tempfile::TempDir,
+}
+
+/// Starts it all with `when_no_exit_node`, and waits until the engine is Running with both nodes as peers.
+fn setup(when_no_exit_node: &str) -> Setup {
+    let rt = runtime();
+    let control_rt = runtime();
+    let control = control_rt.block_on(TestControl::start());
+    let nodes = [ExitNode::start(&rt, 2), ExitNode::start(&rt, 3)];
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let keys = NodeState::generate();
+    rt.block_on(tailscale::config::save_key_file(
+        state_dir.path().join(keys::KEY_FILE),
+        &(&keys).into(),
+    ))
+    .unwrap();
+    let mac_port = rt.block_on(free_port());
+    let (to_mac, from_tailnet) = mpsc::channel();
+    let mac = Arc::new(Mac {
+        to_mac: Mutex::new(to_mac),
+        settings: Mutex::new(None),
+    });
+    let settings = format!(
+        "exit_nodes: [\"100.64.0.2\", \"100.64.0.3\"]\nwhen_no_exit_node: {when_no_exit_node}\n\
+         exit_node_resolvers: [{RESOLVER}]\nbypass: []\n"
+    );
+    let url = control.url.clone();
+    let engine = Engine::start_with(
+        mac.clone(),
+        Some(&settings),
+        state_dir.path(),
+        |config| {
+            config.control_server_url = url;
+            config.udp_port = mac_port;
+        },
+        Box::new(|what| panic!("{what} broke")),
+    )
+    .unwrap();
+
+    control_rt.block_on(control.wait_for(|requests| requests.streams == 1));
+    let described = describe_mac(&keys, control.disco_key(), mac_port);
+    let every_port = json!({"First": 0, "Last": u16::MAX});
+    control.send(&json!({
+        "Node": described,
+        "Peers": [nodes[0].describe(), nodes[1].describe()],
+        "PacketFilter": [{"SrcIPs": ["*"], "DstPorts": [{"IP": "*", "Ports": every_port}]}],
+        "UserProfiles": [{"ID": 1, "LoginName": "someone@example.com", "DisplayName": "Someone"}],
+    }));
+    for node in &nodes {
+        node.knows(&described);
+    }
+    wait_for_status(&engine, "running with both exit nodes", |s| {
+        s.state == State::Running && s.peers.len() == 2
+    });
+    Setup {
+        engine,
+        mac,
+        from_tailnet,
+        nodes,
+        rt,
+        _control_rt: control_rt,
+        _state_dir: state_dir,
+    }
+}
+
+impl Setup {
+    /// Sends one datagram from an app on this Mac to the internet, and says whether its echo came back within 1 s.
+    fn reaches_the_internet(&self, word: &[u8]) -> bool {
+        let from = SocketAddr::new(MAC.into(), APP_PORT);
+        while self.from_tailnet.try_recv().is_ok() {}
+        self.engine
+            .packets_from_os(vec![udp::build(from, INTERNET, word).unwrap()]);
+        let until = Instant::now() + Duration::from_secs(1);
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            let Ok(packet) = self.from_tailnet.recv_timeout(left) else {
+                return false;
+            };
+            if udp::parse(&packet).is_some_and(|d| d.src == INTERNET && d.payload == word) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Sends to the internet every half second, as an app does, until `done` or `limit`; returns how long it took.
+    fn until(&self, what: &str, limit: Duration, done: impl Fn(&Self, bool) -> bool) -> Duration {
+        let start = Instant::now();
+        loop {
+            let reached = self.reaches_the_internet(b"ping");
+            if done(self, reached) {
+                return start.elapsed();
+            }
+            assert!(start.elapsed() < limit, "{what}: not after {limit:?}");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    fn carried(&self, i: usize) -> u64 {
+        self.nodes[i].carried.load(Ordering::Relaxed)
+    }
+
+    fn status(&self) -> Status {
+        self.engine.status()
+    }
+}
+
+/// Rows 1 and 3: the first node stops forwarding but stays in the netmap; traffic goes through the second within
+/// [`FAIL_OVER`], and back through the first once it has worked again for [`failover::FAIL_BACK`].
+#[test]
+fn an_exit_node_that_stops_forwarding_is_left_and_taken_back() {
+    with_watchdog(stops_forwarding_and_comes_back);
+}
+
+fn stops_forwarding_and_comes_back() {
+    let setup = setup("block");
+    setup.until("through the first node", PATIENCE, |s, reached| {
+        reached && s.carried(0) > 0
+    });
+    let before = setup.carried(1);
+
+    setup.nodes[0].forwarding.store(false, Ordering::Relaxed);
+    let took = setup.until("through the second node", PATIENCE, |s, reached| {
+        reached && s.carried(1) > before
+    });
+    assert!(took <= FAIL_OVER, "fail-over took {took:?}");
+    let status = setup.status();
+    assert_eq!(
+        status.exit_node_id.as_deref(),
+        Some("n3"),
+        "{:?}",
+        status.exit_node
+    );
+
+    setup.nodes[0].forwarding.store(true, Ordering::Relaxed);
+    let first = setup.carried(0);
+    let back = Instant::now();
+    // The engine's pings are once a minute: fail-back takes the hold and up to one ping round more.
+    while setup.status().exit_node_id.as_deref() != Some("n2") {
+        assert!(
+            back.elapsed() < failover::FAIL_BACK + Duration::from_secs(70),
+            "no fail-back after {:?}: {:?}",
+            back.elapsed(),
+            setup.status().exit_node
+        );
+        assert!(
+            setup.reaches_the_internet(b"meanwhile"),
+            "lost while waiting to fail back"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    assert!(
+        back.elapsed() >= failover::FAIL_BACK,
+        "failed back after {:?}",
+        back.elapsed()
+    );
+    setup.until("through the first node again", RECOVERY, |s, reached| {
+        reached && s.carried(0) > first
+    });
+    setup.engine.stop();
+}
+
+/// Row 2: the first node goes away altogether; traffic goes through the second within [`FAIL_OVER`].
+#[test]
+fn an_exit_node_that_goes_away_is_left() {
+    with_watchdog(goes_away);
+}
+
+fn goes_away() {
+    let mut setup = setup("block");
+    setup.until("through the first node", PATIENCE, |s, reached| {
+        reached && s.carried(0) > 0
+    });
+    let before = setup.carried(1);
+    let Setup { nodes, rt, .. } = &mut setup;
+    nodes[0].go_away(rt);
+    let took = setup.until("through the second node", PATIENCE, |s, reached| {
+        reached && s.carried(1) > before
+    });
+    assert!(took <= FAIL_OVER, "fail-over took {took:?}");
+    setup.engine.stop();
+}
+
+/// Row 5: both stop forwarding under `block`. Nothing gets out, the default routes stay in the tunnel, the status says
+/// it blocks; when one forwards again it is used without anyone doing anything.
+#[test]
+fn both_exit_nodes_down_blocks_and_recovers() {
+    with_watchdog(both_down_block);
+}
+
+fn both_down_block() {
+    let setup = setup("block");
+    setup.until("through the first node", PATIENCE, |s, reached| {
+        reached && s.carried(0) > 0
+    });
+    for node in &setup.nodes {
+        node.forwarding.store(false, Ordering::Relaxed);
+    }
+    setup.until("blocking", PATIENCE, |s, reached| {
+        !reached && s.status().blocking
+    });
+    assert!(setup.mac.default_routes_in_tunnel());
+    for _ in 0..5 {
+        assert!(!setup.reaches_the_internet(b"blocked"));
+        assert!(setup.mac.default_routes_in_tunnel());
+    }
+    setup.nodes[1].forwarding.store(true, Ordering::Relaxed);
+    let took = setup.until("through the second node", RECOVERY, |s, reached| {
+        reached && !s.status().blocking
+    });
+    // Each node is tried again when its backoff ends: 30 s after its first failure, 60 s after a second. While both
+    // were down, each may have had its second already, so the one that works is used within its second backoff.
+    assert!(
+        took <= 2 * failover::FIRST_BACKOFF + FAIL_OVER,
+        "recovery took {took:?}"
+    );
+    setup.engine.stop();
+}
+
+/// Row 6: both stop forwarding under `direct`. The default routes leave the tunnel, so apps go out the normal way;
+/// when one forwards again they come back into it.
+#[test]
+fn both_exit_nodes_down_goes_direct_and_recovers() {
+    with_watchdog(both_down_direct);
+}
+
+fn both_down_direct() {
+    let setup = setup("direct");
+    setup.until("through the first node", PATIENCE, |s, reached| {
+        reached && s.carried(0) > 0
+    });
+    assert!(setup.mac.default_routes_in_tunnel());
+    for node in &setup.nodes {
+        node.forwarding.store(false, Ordering::Relaxed);
+    }
+    let start = Instant::now();
+    while setup.mac.default_routes_in_tunnel() {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "the default routes stayed in the tunnel"
+        );
+        setup.reaches_the_internet(b"direct?");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(!setup.status().blocking);
+    setup.nodes[0].forwarding.store(true, Ordering::Relaxed);
+    setup.until("through the first node again", RECOVERY, |s, reached| {
+        reached && s.mac.default_routes_in_tunnel()
+    });
+    setup.engine.stop();
+}

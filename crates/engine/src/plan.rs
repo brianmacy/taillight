@@ -108,7 +108,7 @@ pub fn plan(
     // Wanted but none healthy, with `block`, still sends everything into the tunnel, where nothing
     // answers: no leak.
     let exit_node = choice.default_routes;
-    let dns = tailnet_dns.settings(exit_node, &settings.exit_node_resolvers);
+    let dns = tailnet_dns.settings(exit_node, &settings.exit_node_resolvers_in_use());
     let facts = TunnelFacts {
         addresses,
         exit_node,
@@ -474,6 +474,16 @@ pub(crate) mod tests {
                 "{wanted}: every name comes to the tunnel"
             );
         }
+        // An emptied exit_node_resolvers doesn't let names out: the defaults stand in.
+        let emptied = Settings {
+            exit_node_resolvers: Vec::new(),
+            ..settings("mini", true)
+        };
+        let plan_emptied = plan(&emptied, ME, &peers(), &[], &tailnet);
+        assert_eq!(
+            plan_emptied.tunnel.dns.expect("DNS settings").match_domains[0],
+            ""
+        );
         let direct = Settings {
             when_no_exit_node: WhenNoExitNode::Direct,
             ..settings("gone", true)
