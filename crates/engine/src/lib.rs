@@ -627,10 +627,15 @@ impl Engine {
         let peerapi_only = lock(&self.shared.peerapi_only).clone();
         let subnets = lock(&self.shared.subnet_routes).clone();
         let mut exit_node_bytes = 0;
+        // The same destination, packet after packet, in a bulk flow: asked once.
+        let mut to = LastAnswer::default();
         for &packet in packets {
             // Read once; each check below needs what it says, so a packet it can't read passes on as before.
             if let Some(header) = Header::parse(packet) {
-                if peerapi_only.contains(&header.destination) {
+                let (refused, beyond) = to.get(header.destination, |to| {
+                    (peerapi_only.contains(&to), is_beyond(to, &subnets))
+                });
+                if refused {
                     continue;
                 }
                 if dns::is_magic_dns(header.destination) {
@@ -648,7 +653,7 @@ impl Engine {
                         continue;
                     }
                 }
-                if is_beyond(header.destination, &subnets) {
+                if beyond {
                     exit_node_bytes += packet.len();
                 }
             }
@@ -1126,6 +1131,8 @@ fn pass_to_os(shared: &Shared, mut packets: Vec<Vec<u8>>) {
     let peerapi_only = lock(&shared.peerapi_only).clone();
     let subnets = lock(&shared.subnet_routes).clone();
     let (mut beyond, mut exit_node_bytes) = (0, 0);
+    // The same source, packet after packet, in a bulk flow: asked once.
+    let mut from = LastAnswer::default();
     packets.retain(|packet| {
         // Read once; each taker is asked only for its own protocol, and checks without a lock whether it waits.
         let header = Header::parse(packet);
@@ -1143,10 +1150,16 @@ fn pass_to_os(shared: &Shared, mut packets: Vec<Vec<u8>>) {
         };
         // Beyond the PeerAPI, a peer that Tailnet Lock lets reach only that reaches nothing of this Mac. No device
         // sends from this Mac's own loopback, link-local, multicast or broadcast addresses.
-        if peerapi_only.contains(&header.source) || is_host_scoped(header.source) {
+        let (refused, from_beyond) = from.get(header.source, |from| {
+            (
+                peerapi_only.contains(&from) || is_host_scoped(from),
+                is_beyond(from, &subnets),
+            )
+        });
+        if refused {
             return false;
         }
-        if is_beyond(header.source, &subnets) {
+        if from_beyond {
             beyond += 1;
             exit_node_bytes += packet.len();
         }
@@ -1169,6 +1182,27 @@ fn pass_to_os(shared: &Shared, mut packets: Vec<Vec<u8>>) {
     shared.traffic.moved();
     if let Err(message) = written {
         tracing::warn!(%message, "packets for macOS were not taken");
+    }
+}
+
+/// What a batch's checks said of the last address they were asked about. It lives as long as one batch, whose
+/// settings (subnet routes, PeerAPI-only peers) are read once at its start, so the address is all an answer depends on.
+#[derive(Default)]
+struct LastAnswer<T> {
+    last: Option<(IpAddr, T)>,
+}
+
+impl<T: Copy> LastAnswer<T> {
+    /// The answer for `address`: the last one if it was for the same address, else what `ask` says.
+    fn get(&mut self, address: IpAddr, ask: impl FnOnce(IpAddr) -> T) -> T {
+        match self.last {
+            Some((last, answer)) if last == address => answer,
+            _ => {
+                let answer = ask(address);
+                self.last = Some((address, answer));
+                answer
+            }
+        }
     }
 }
 
@@ -2080,6 +2114,22 @@ mod keeper_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A batch asks once per run of the same address, and again for another.
+    #[test]
+    fn a_batch_asks_once_per_run_of_one_address() {
+        let (a, b): (IpAddr, IpAddr) = ("100.64.0.2".parse().unwrap(), "9.9.9.9".parse().unwrap());
+        let mut asked = Vec::new();
+        let mut last = LastAnswer::default();
+        for address in [a, a, a, b, b, a] {
+            last.get(address, |address| {
+                asked.push(address);
+                address == b
+            });
+        }
+        assert_eq!(asked, [a, b, a]);
+        assert!(!last.get(a, |_| true), "a's answer, kept from the last ask");
+    }
 
     #[test]
     fn tailnet_lock_status_says_what_keeps_this_mac_apart() {

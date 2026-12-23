@@ -602,3 +602,38 @@ fn throughput() {
     report("to macOS", arrived, last - start);
     engine.stop();
 }
+
+/// Out of the tunnel, `pass_to_os` keeps what a peer may send this Mac and drops the rest: anything from a peer that
+/// Tailnet Lock lets reach only the PeerAPI (#23), and anything claiming one of this Mac's own addresses.
+#[test]
+fn packets_from_a_peerapi_only_peer_or_a_host_scoped_source_are_dropped() {
+    let Tailnet {
+        engine,
+        net: _net,
+        from_tailnet,
+    } = tailnet();
+    let mac = SocketAddr::new(MAC.into(), MAC_PORT);
+    let from = |source: &str| {
+        let source = SocketAddr::new(source.parse().unwrap(), PEER_PORT);
+        udp::build(source, mac, source.ip().to_string().as_bytes()).unwrap()
+    };
+    *lock(&engine.shared.peerapi_only) = vec!["100.64.0.7".parse().unwrap()];
+    // Twice each, so that the batch's answer for the last address is used too.
+    let packets = [
+        "100.64.0.7",
+        "100.64.0.7",
+        "127.0.0.1",
+        "169.254.169.254",
+        "100.64.0.9",
+        "100.64.0.9",
+    ]
+    .map(from)
+    .to_vec();
+    pass_to_os(&engine.shared, packets);
+    let mut arrived = Vec::new();
+    while let Ok(packet) = from_tailnet.recv_timeout(Duration::from_millis(500)) {
+        arrived.push(String::from_utf8(udp::parse(&packet).unwrap().payload.to_vec()).unwrap());
+    }
+    assert_eq!(arrived, ["100.64.0.9", "100.64.0.9"]);
+    engine.stop();
+}

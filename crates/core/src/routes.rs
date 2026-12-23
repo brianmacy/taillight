@@ -55,31 +55,21 @@ impl Header {
     }
 }
 
-/// Whether `address` is beyond the tailnet and its subnet routes, as [`from_beyond`] and [`to_beyond`] ask.
+/// Whether `address` is beyond the tailnet and its subnet routes. A packet from such an address, while an exit node is
+/// in use, can only have come through the exit node, so it shows the node forwards (ADR 0007); one to such an address
+/// goes through the exit node.
 pub fn is_beyond(address: IpAddr, subnet_routes: &[IpNet]) -> bool {
-    beyond(address, subnet_routes)
+    let tailnet = match address {
+        IpAddr::V4(v4) => TAILNET_V4.contains(&v4),
+        IpAddr::V6(v6) => TAILNET_V6.contains(&v6),
+    };
+    !tailnet && !subnet_routes.iter().any(|net| net.contains(&address))
 }
 
-/// Whether `address` is only ever this Mac's own, as [`from_host_scoped`] asks.
+/// Whether `address` is only ever this Mac's own (see [`HOST_SCOPED`]). No device on the tailnet sends from one, so a
+/// packet out of the tunnel that claims to is not let in.
 pub fn is_host_scoped(address: IpAddr) -> bool {
     HOST_SCOPED.iter().any(|net| net.contains(&address))
-}
-
-/// Whether an IP packet came from beyond the tailnet and its subnet routes: while an exit node is
-/// in use, only the exit node can have sent it, so it shows the node forwards (ADR 0007).
-pub fn from_beyond(packet: &[u8], subnet_routes: &[IpNet]) -> bool {
-    address(packet, 12, 8).is_some_and(|source| beyond(source, subnet_routes))
-}
-
-/// Whether an IP packet goes beyond the tailnet and its subnet routes: through the exit node.
-pub fn to_beyond(packet: &[u8], subnet_routes: &[IpNet]) -> bool {
-    address(packet, 16, 24).is_some_and(|destination| beyond(destination, subnet_routes))
-}
-
-/// Whether an IP packet claims to come from an address that is only ever this Mac's own (see [`HOST_SCOPED`]). No
-/// device on the tailnet sends from one, so such a packet out of the tunnel is not let in.
-pub fn from_host_scoped(packet: &[u8]) -> bool {
-    address(packet, 12, 8).is_some_and(is_host_scoped)
 }
 
 /// Whether another device's subnet route may carry this Mac's traffic: not one inside [`HOST_SCOPED`]. macOS would
@@ -88,38 +78,6 @@ pub fn from_host_scoped(packet: &[u8]) -> bool {
 /// A wider route that only contains them is used: this Mac's own routes for them are more specific and win.
 pub fn usable_subnet_route(net: &IpNet) -> bool {
     !HOST_SCOPED.iter().any(|scoped| scoped.contains(net))
-}
-
-/// Whether an IP packet goes to one of `destinations`.
-pub fn to_one_of(packet: &[u8], destinations: &[IpAddr]) -> bool {
-    address(packet, 16, 24).is_some_and(|destination| destinations.contains(&destination))
-}
-
-/// Whether an IP packet was sent from one of `sources`.
-pub fn from_one_of(packet: &[u8], sources: &[IpAddr]) -> bool {
-    address(packet, 12, 8).is_some_and(|source| sources.contains(&source))
-}
-
-/// The address at `v4` in an IPv4 header or at `v6` in an IPv6 one; `None` for anything else.
-fn address(packet: &[u8], v4: usize, v6: usize) -> Option<IpAddr> {
-    match packet.first().map(|b| b >> 4) {
-        Some(4) if packet.len() >= 20 => {
-            Some(Ipv4Addr::from(<[u8; 4]>::try_from(&packet[v4..v4 + 4]).ok()?).into())
-        }
-        Some(6) if packet.len() >= 40 => {
-            Some(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[v6..v6 + 16]).ok()?).into())
-        }
-        _ => None,
-    }
-}
-
-/// Neither in the tailnet nor in one of its subnet routes.
-fn beyond(address: IpAddr, subnet_routes: &[IpNet]) -> bool {
-    let tailnet = match address {
-        IpAddr::V4(v4) => TAILNET_V4.contains(&v4),
-        IpAddr::V6(v6) => TAILNET_V6.contains(&v6),
-    };
-    !tailnet && !subnet_routes.iter().any(|net| net.contains(&address))
 }
 
 /// Whether two networks share any address.
@@ -299,6 +257,27 @@ pub fn tunnel_routes(inputs: &RouteInputs) -> Routes {
 
 #[cfg(test)]
 mod tests {
+    /// What the engine asks of a packet, through [`Header`] as it does.
+    fn from_beyond(packet: &[u8], subnets: &[IpNet]) -> bool {
+        Header::parse(packet).is_some_and(|h| is_beyond(h.source, subnets))
+    }
+
+    fn to_beyond(packet: &[u8], subnets: &[IpNet]) -> bool {
+        Header::parse(packet).is_some_and(|h| is_beyond(h.destination, subnets))
+    }
+
+    fn from_host_scoped(packet: &[u8]) -> bool {
+        Header::parse(packet).is_some_and(|h| is_host_scoped(h.source))
+    }
+
+    fn to_one_of(packet: &[u8], destinations: &[IpAddr]) -> bool {
+        Header::parse(packet).is_some_and(|h| destinations.contains(&h.destination))
+    }
+
+    fn from_one_of(packet: &[u8], sources: &[IpAddr]) -> bool {
+        Header::parse(packet).is_some_and(|h| sources.contains(&h.source))
+    }
+
     #[test]
     fn packets_from_beyond_the_tailnet_and_its_subnets() {
         let v4 = |src: [u8; 4]| {
