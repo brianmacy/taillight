@@ -162,6 +162,16 @@ impl Dns {
         server: SocketAddr,
         query: &[u8],
     ) -> Option<Vec<u8>> {
+        let reply = self.answer(send, query).await?;
+        udp::build(server, client, &reply)
+    }
+
+    /// Answers a query to MagicDNS, over UDP or TCP: the reply's bytes, if there is one.
+    pub async fn answer(
+        &self,
+        send: &(dyn Fn(Vec<u8>) -> Result<(), String> + Sync),
+        query: &[u8],
+    ) -> Option<Vec<u8>> {
         let Ok(_permit) = self.in_flight.clone().try_acquire_owned() else {
             tracing::warn!("too many DNS queries at once; one was dropped");
             return None;
@@ -189,7 +199,7 @@ impl Dns {
                 }
             }
         };
-        udp::build(server, client, &reply)
+        Some(reply)
     }
 
     /// Asks `resolver`, through the tunnel, for the root's name servers: the probe through the exit node

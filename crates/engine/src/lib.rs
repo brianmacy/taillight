@@ -3,6 +3,7 @@
 
 pub mod debug_log;
 pub mod dns;
+mod dns_tcp;
 mod doh;
 mod failover;
 mod faults;
@@ -200,6 +201,8 @@ struct Shared {
     stopping: watch::Sender<bool>,
     /// A captive portal on this network, and the user's window to sign in to it (ADR 0013).
     portal: Mutex<portal::Portal>,
+    /// MagicDNS over TCP, from the first such connection on.
+    dns_tcp: Mutex<Option<Arc<dns_tcp::DnsTcp>>>,
 }
 
 /// The Mac's sleep, as macOS tells the tunnel, and its own networks, as last seen.
@@ -394,6 +397,7 @@ impl Engine {
             faults: Faults::new(on_broken),
             stopping: watch::Sender::new(false),
             portal: Mutex::default(),
+            dns_tcp: Mutex::default(),
         });
         // Before macOS counts the tunnel as up, so that nothing leaves meanwhile.
         hold_back(&shared, &Phase::Starting)?;
@@ -570,6 +574,13 @@ impl Engine {
             if taillight_core::routes::to_one_of(&packet, &peerapi_only) {
                 continue;
             }
+            // Never into the tailnet: answered here, or dropped if that can't start.
+            if dns_tcp::is_for_magic_dns(&packet) {
+                if let Some(dns_tcp) = self.dns_tcp() {
+                    dns_tcp.take(&packet);
+                }
+                continue;
+            }
             match udp::parse(&packet).filter(dns::is_query) {
                 Some(query) => {
                     let (client, server) = (query.src, query.dst);
@@ -607,6 +618,42 @@ impl Engine {
                 .record(count, bytes, exit_node_bytes, took, sent.is_err());
             if let Err(message) = sent {
                 tracing::debug!(%message, "packets from macOS were not taken");
+            }
+        }
+    }
+
+    /// MagicDNS over TCP, started if it doesn't run.
+    fn dns_tcp(&self) -> Option<Arc<dns_tcp::DnsTcp>> {
+        let mut running = lock(&self.shared.dns_tcp);
+        if let Some(dns_tcp) = running.as_ref().filter(|it| it.runs()) {
+            return Some(dns_tcp.clone());
+        }
+        let weak = Arc::downgrade(&self.shared);
+        let answer = move |query: Vec<u8>| {
+            let weak = weak.clone();
+            async move {
+                let shared = weak.upgrade()?;
+                let send = |packet| shared.send_or_drop(vec![packet]);
+                shared.dns.answer(&send, &query).await
+            }
+        };
+        let weak = Arc::downgrade(&self.shared);
+        let out = move |packet: Vec<u8>| {
+            if let Some(shared) = weak.upgrade()
+                && let Err(message) = shared.os.write_packets(&[packet])
+            {
+                tracing::debug!(%message, "a packet of MagicDNS over TCP was not taken");
+            }
+        };
+        match self.runtime.block_on(dns_tcp::DnsTcp::start(answer, out)) {
+            Ok(dns_tcp) => {
+                let dns_tcp = Arc::new(dns_tcp);
+                *running = Some(dns_tcp.clone());
+                Some(dns_tcp)
+            }
+            Err(message) => {
+                tracing::warn!(%message, "MagicDNS over TCP can't start");
+                None
             }
         }
     }

@@ -409,3 +409,84 @@ fn full_path_with_taildrop() {
 
     engine.stop();
 }
+
+/// A query macOS asks MagicDNS over TCP, as it does after a cut-off answer, is answered by the engine through its
+/// packet path, and nothing of it goes into the tailnet.
+#[test]
+fn magic_dns_answers_over_tcp() {
+    with_watchdog(magic_dns_over_tcp);
+}
+
+fn magic_dns_over_tcp() {
+    use ts_netstack_smoltcp::{
+        netcore::{self, HasChannel, NetstackControl},
+        netsock::CreateSocket,
+    };
+
+    let Tailnet {
+        engine,
+        net: _net,
+        from_tailnet,
+    } = tailnet();
+    let mac_runtime = runtime();
+    let (mut mac, pipe) = ts_netstack_smoltcp::piped(netcore::Config::default());
+    let channel = mac.command_channel();
+    let ts_netstack_smoltcp::WakingPipe {
+        rx: mut from_mac,
+        tx: to_mac,
+    } = pipe;
+    mac_runtime.spawn(async move { mac.run_tokio().await });
+    mac_runtime
+        .block_on(channel.set_ips([IpAddr::from(MAC)]))
+        .unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|threads| {
+        // macOS's packets go to the engine, and the engine's to macOS.
+        let (done, engine, mac_runtime) = (&done, &engine, &mac_runtime);
+        threads.spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                if let Ok(Ok(Some(packet))) = mac_runtime.block_on(async {
+                    tokio::time::timeout(Duration::from_millis(100), from_mac.recv_async())
+                        .await
+                        .map(Ok::<_, ()>)
+                }) {
+                    engine.packets_from_os(vec![packet.to_vec()]);
+                }
+            }
+        });
+        threads.spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                if let Ok(packet) = from_tailnet.recv_timeout(Duration::from_millis(100)) {
+                    to_mac.send(&packet);
+                }
+            }
+        });
+        let reply = mac_runtime.block_on(async {
+            let magic = SocketAddr::new(taillight_core::dns::MAGIC_DNS_V4.into(), 53);
+            let mut stream = channel
+                .tcp_connect(SocketAddr::from((MAC, 50053)), magic)
+                .await
+                .unwrap();
+            // A query for www.example.com, type A, id 0x4242.
+            let mut query = vec![0x42, 0x42, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+            for label in ["www", "example", "com"] {
+                query.push(u8::try_from(label.len()).unwrap());
+                query.extend_from_slice(label.as_bytes());
+            }
+            query.extend_from_slice(&[0, 0, 1, 0, 1]);
+            let mut message = u16::try_from(query.len()).unwrap().to_be_bytes().to_vec();
+            message.extend_from_slice(&query);
+            stream.write_all(&message).await.unwrap();
+            let mut length = [0; 2];
+            stream.read_exact(&mut length).await.unwrap();
+            let mut reply = vec![0; usize::from(u16::from_be_bytes(length))];
+            stream.read_exact(&mut reply).await.unwrap();
+            reply
+        });
+        done.store(true, Ordering::Relaxed);
+        // The same id, and marked as a reply.
+        assert_eq!(reply[..2], [0x42, 0x42]);
+        assert!(reply[2] & 0x80 != 0, "{reply:?}");
+    });
+    engine.stop();
+}
