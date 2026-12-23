@@ -124,7 +124,10 @@ stays in use. It has no preference list and no direct fallback. Its blackhole wi
   after 1 s. Two rounds in a row without an answer fail the node: a broken node is noticed within 6 s of being chosen, and a node
   that breaks in use within 7 s while anything is sent (build 54; build 53 took 18 s in the live test, as it waited a full
   period first, called a curl every 5 s idle, and asked the resolvers one after the other). A resolver on the bypass list is not asked; with none left the
-  node is not judged.
+  node is not judged. An empty `exit_node_resolvers` takes Taillight's defaults while an exit node is wanted (2026-12-23):
+  before, it left the probe nothing to ask, so a node that stopped forwarding was never failed, and names went to the Mac's
+  own resolvers outside the tunnel. It is not refused, because a refused setting could keep the tunnel from starting. The
+  menu, `taillight status` and the log say so.
 - Sleep (build 66): while the Mac sleeps, and for 15 s after it wakes, an unanswered round does not count against the node, so
   the Wi-Fi coming back after a wake is not taken for a failed exit node. An answered round counts as always.
 - Network changes (build 67): the same 15 s after the Mac's own networks change (Wi-Fi to a hotspot or Ethernet), and no

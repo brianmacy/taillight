@@ -214,6 +214,10 @@ pub struct Status {
     /// Whether the tailnet's DNS is wanted but none of its resolvers can be used, so other ones are asked.
     #[serde(default)]
     pub dns_unusable: bool,
+    /// `exit_node_resolvers` is empty while an exit node is wanted, so Taillight's own defaults are asked through it.
+    /// A field with a default: a reader of the version before skips it.
+    #[serde(default)]
+    pub exit_node_resolvers_defaulted: bool,
     /// The node's keys should be in the Keychain, but the Keychain could not take them, so they are still in their
     /// file (ADR 0012). A field with a default: a reader of the version before skips it.
     #[serde(default)]
@@ -692,6 +696,7 @@ mod tests {
                 problem: String::new(),
                 key_expiry: None,
                 blocking: true,
+                exit_node_resolvers_defaulted: true,
                 taildrop: true,
                 peerapi_port: Some(41000),
                 dns_unusable: false,

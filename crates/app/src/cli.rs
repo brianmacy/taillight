@@ -296,6 +296,9 @@ pub fn format_status(status: &Status) -> String {
         });
         out.push_str(": `taillight exit-node off` to go direct\n");
     }
+    if status.exit_node_resolvers_defaulted {
+        out.push_str("exit_node_resolvers is empty: Taillight's default resolvers are asked through the exit node\n");
+    }
     if let Some(line) = key_expiry_line(status, now()) {
         out.push_str(&line);
         out.push('\n');

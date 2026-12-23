@@ -143,6 +143,8 @@ names stay with the Mac's own resolvers. While an exit node is on, or when the t
 there and goes where the traffic goes: through the exit node to `exit_node_resolvers` (Quad9 by default) unless the tailnet names
 resolvers. Resolvers given as `https://` addresses, such as NextDNS and Cloudflare, are asked over HTTPS; their own address comes
 from the tailnet or from `exit_node_resolvers`. Resolvers over TLS (`tls://`) are skipped, and the menu says so when none is left.
+An empty `exit_node_resolvers` takes the defaults while an exit node is on, so that names still go through it and the node's
+health can still be checked; the menu, `taillight status` and the log say so.
 
 **Logs.** The tunnel writes its errors, the app's requests (not the frequent status), each peer's change of path (direct or
 DERP) and any crash to the system log, which keeps them. In zsh, `log` alone is a built-in command that prints nothing, hence the
