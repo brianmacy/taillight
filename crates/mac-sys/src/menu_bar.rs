@@ -4,6 +4,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     path::PathBuf,
+    ptr::NonNull,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -13,6 +14,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use block2::RcBlock;
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
@@ -20,7 +22,8 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSApplicationActivationPolicy,
+    NSAccessibility, NSAlert, NSAlertFirstButtonReturn, NSApplication,
+    NSApplicationActivationPolicy, NSApplicationWillTerminateNotification,
     NSAttributedStringNSStringDrawing, NSColor, NSControlStateValueOn, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSMenu, NSMenuDelegate, NSMenuItem, NSModalResponseOK,
     NSMutableParagraphStyle, NSOpenPanel, NSParagraphStyleAttributeName, NSPasteboard,
@@ -28,9 +31,10 @@ use objc2_app_kit::{
     NSVariableStatusItemLength,
 };
 use objc2_foundation::{
-    NSArray, NSDictionary, NSMutableAttributedString, NSObject, NSObjectProtocol, NSRange,
-    NSString, ns_string,
+    NSArray, NSDictionary, NSMutableAttributedString, NSNotification, NSNotificationCenter,
+    NSObject, NSObjectProtocol, NSRange, NSString, ns_string,
 };
+use taillight_core::portal;
 
 use crate::{
     firefly,
@@ -129,6 +133,13 @@ pub enum MenuAction {
         /// The files.
         files: Vec<PathBuf>,
     },
+    /// Check this network for a captive portal once, as the user asked (ADR 0013).
+    CheckForPortal,
+    /// Ask whether to open a window to sign in to a captive portal: the menu bar asks, then hands on
+    /// [`MenuAction::PortalWindow`] with `true`.
+    ConfirmPortalWindow,
+    /// Open (`true`) or end (`false`) the window to sign in to a captive portal.
+    PortalWindow(bool),
 }
 
 /// The app's side of the menu and the windows. All are called on threads other than the main thread.
@@ -140,6 +151,8 @@ pub trait MenuHandler: TrafficSource + SettingsSource {
     fn act(&self, action: MenuAction, changed: &dyn Fn());
     /// The menu is open: called about every second while it is.
     fn menu_open(&self) {}
+    /// The app is about to quit, by any way AppKit quits it: called on the main thread, and quitting waits for it.
+    fn quitting(&self) {}
 }
 
 /// What the main thread keeps of the menu.
@@ -285,6 +298,12 @@ impl Target {
                 }
                 MenuAction::SendFiles { target, files }
             }
+            MenuAction::ConfirmPortalWindow => {
+                if !confirm_portal_window(self.mtm()) {
+                    return;
+                }
+                MenuAction::PortalWindow(true)
+            }
             other => other,
         };
         let changed = self.ivars().changed.clone();
@@ -305,6 +324,7 @@ pub fn run(handler: impl MenuHandler) -> ! {
     let app = NSApplication::sharedApplication(main);
     let handler: Arc<dyn MenuHandler> = Arc::new(handler);
     let changes = start(main, handler.clone(), NSPasteboard::generalPasteboard());
+    on_quit(handler.clone());
     thread::spawn(move || {
         loop {
             let state = handler.state();
@@ -500,6 +520,37 @@ fn fill(main: MainThreadMarker, ui: &Ui, entries: &[MenuEntry]) {
     ui.menu.addItem(&quit);
     // An open menu keeps the height of the items taken out until it is asked for its size.
     ui.menu.size();
+}
+
+/// Asks before a window to sign in to a captive portal opens, saying what it does and risks (ADR 0013). Return does
+/// nothing, so that nobody opens one by accident; Escape cancels.
+fn confirm_portal_window(main: MainThreadMarker) -> bool {
+    NSApplication::sharedApplication(main).activate();
+    let alert = NSAlert::new(main);
+    alert.setMessageText(&NSString::from_str(portal::CONFIRM_TITLE));
+    alert.setInformativeText(&NSString::from_str(portal::CONFIRM_TEXT));
+    let open = alert.addButtonWithTitle(ns_string!("Sign In"));
+    open.setKeyEquivalent(ns_string!(""));
+    let cancel = alert.addButtonWithTitle(ns_string!("Cancel"));
+    cancel.setKeyEquivalent(ns_string!("\u{1b}"));
+    alert.window().setInitialFirstResponder(Some(&cancel));
+    alert.runModal() == NSAlertFirstButtonReturn
+}
+
+/// Calls the handler's [`MenuHandler::quitting`] when AppKit is about to quit the app, however it was asked to.
+fn on_quit(handler: Arc<dyn MenuHandler>) {
+    let block = RcBlock::new(move |_: NonNull<NSNotification>| handler.quitting());
+    // SAFETY: AppKit's own notification name, posted on the main thread, where the block may run: no queue is given.
+    let observer = unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(NSApplicationWillTerminateNotification),
+            None,
+            None,
+            &block,
+        )
+    };
+    // Observed for as long as the app runs.
+    std::mem::forget(observer);
 }
 
 /// The files the user chooses in an Open panel to send to `target`; none if they cancel.

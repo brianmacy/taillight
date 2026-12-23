@@ -7,7 +7,7 @@ use std::{
 };
 
 use taillight_core::{
-    ipc::{self, Device, ExitCandidate, Request, State, Status},
+    ipc::{self, CaptivePortal, Device, ExitCandidate, Request, State, Status},
     settings::AUTO,
     taildrop,
 };
@@ -48,6 +48,10 @@ pub struct AppMenu {
     turning: Mutex<Turning>,
     /// When the tunnel was last asked to measure the exit nodes for the open menu.
     measure_asked: Mutex<Option<Instant>>,
+    /// Whether the last state had a captive portal, to notify once when one is found (ADR 0013).
+    portal: Mutex<bool>,
+    /// Whether the last state had a window open to sign in to it, to end the window when the app quits.
+    portal_window: Mutex<bool>,
 }
 
 /// The switch being turned. Only the last turn counts: the user may turn it back before the first is done.
@@ -236,6 +240,21 @@ impl MenuHandler for AppMenu {
             // One id: the later one replaces the earlier.
             notification::post("blocking", title, body);
         }
+        let up = match &tunnel {
+            Tunnel::Up(status) => Some(status.as_ref()),
+            _ => None,
+        };
+        let portal = up.is_some_and(|s| s.captive_portal == Some(CaptivePortal::Found));
+        if portal && !std::mem::replace(&mut *lock(&self.portal), portal) {
+            notification::post(
+                "captive-portal",
+                "This network wants a sign-in",
+                "Taillight keeps blocking internet traffic until you sign in. Choose Sign In to This Network in the \
+                 Taillight menu.",
+            );
+        }
+        *lock(&self.portal) = portal;
+        *lock(&self.portal_window) = up.is_some_and(|s| s.portal_window_left.is_some());
         let silent = match &tunnel {
             Tunnel::Unknown(why) => Some(why.clone()),
             _ => None,
@@ -269,6 +288,19 @@ impl MenuHandler for AppMenu {
             && manager.status() == VpnStatus::Connected
         {
             let _ = run::ask(&manager, &Request::MeasureExitNodes);
+        }
+    }
+
+    fn quitting(&self) {
+        // Block always wins: a window to sign in to a portal doesn't outlive the app (ADR 0013).
+        if !*lock(&self.portal_window) {
+            return;
+        }
+        if let Err(why) = run::installed().and_then(|m| run::end_portal_window(&m)) {
+            log_failure(
+                "the window to sign in to this network could not be ended",
+                &why,
+            );
         }
     }
 
@@ -310,7 +342,21 @@ impl MenuHandler for AppMenu {
             | MenuAction::Settings
             | MenuAction::Updates
             | MenuAction::Copy(_)
-            | MenuAction::ChooseFiles(_) => Ok(None),
+            | MenuAction::ChooseFiles(_)
+            | MenuAction::ConfirmPortalWindow => Ok(None),
+            MenuAction::CheckForPortal => run::installed()
+                .and_then(|m| run::check_for_portal(&m))
+                .map(|()| None),
+            MenuAction::PortalWindow(true) => run::installed()
+                .and_then(|m| run::open_portal_window(&m))
+                // Known at once, not at the next state, so that quitting right away still ends it.
+                .inspect(|()| *lock(&self.portal_window) = true)
+                .map(|()| {
+                    Some("Sign in in your browser. Taillight blocks again within 5 minutes.".into())
+                }),
+            MenuAction::PortalWindow(false) => run::installed()
+                .and_then(|m| run::end_portal_window(&m))
+                .map(|()| None),
             MenuAction::SendFiles { target, files } => run::installed()
                 .and_then(|m| run::ask_status(&m))
                 .and_then(|status| run::send_files(&status, &target, &files))
@@ -355,11 +401,18 @@ fn failure(action: &MenuAction) -> String {
         MenuAction::SendFiles { target, .. } => {
             format!("Not everything was sent to {target}. Check that it is online, then try again.")
         }
+        MenuAction::CheckForPortal => "This network could not be checked. Try again.".into(),
+        MenuAction::PortalWindow(true) => {
+            "Taillight could not let you sign in to this network. Turn off the exit node instead."
+                .into()
+        }
+        MenuAction::PortalWindow(false) => "The sign-in could not be ended. Try again.".into(),
         MenuAction::Traffic
         | MenuAction::Settings
         | MenuAction::Updates
         | MenuAction::Copy(_)
-        | MenuAction::ChooseFiles(_) => "That did not work. Try again.".into(),
+        | MenuAction::ChooseFiles(_)
+        | MenuAction::ConfirmPortalWindow => "That did not work. Try again.".into(),
     }
 }
 
@@ -587,6 +640,18 @@ const EXIT_NODE_RESOLVERS_DEFAULTED: &str =
 fn up_header(status: &Status) -> Header {
     let on = Some(true);
     let mut header = match status.state {
+        State::Running if status.portal_window_left.is_some() => {
+            let left = status.portal_window_left.unwrap_or_default();
+            header(
+                "Signing in to this network",
+                &format!(
+                    "{}:{:02} left, then Taillight blocks again",
+                    left / 60,
+                    left % 60
+                ),
+                on,
+            )
+        }
         State::Running if status.blocking => Header {
             alert: true,
             ..header(
@@ -632,6 +697,10 @@ fn up_header(status: &Status) -> Header {
     if status.exit_node_resolvers_defaulted {
         header.notes.push(EXIT_NODE_RESOLVERS_DEFAULTED.into());
     }
+    if let Some(note) = portal_note(status) {
+        header.alert = true;
+        header.notes.push(note.into());
+    }
     if let Some(note) = cli::tailnet_lock_note(status) {
         // Connected, but devices that check signatures don't take this Mac, or this Mac doesn't take them.
         header.alert = true;
@@ -649,11 +718,53 @@ fn way_out() -> MenuEntry {
     ))
 }
 
+/// What the menu says of a captive portal, if anything (ADR 0013).
+fn portal_note(status: &Status) -> Option<&'static str> {
+    if status.portal_window_left.is_some() {
+        return None;
+    }
+    match status.captive_portal? {
+        CaptivePortal::Found => Some(PORTAL_FOUND),
+        CaptivePortal::Maybe => Some(PORTAL_MAYBE),
+    }
+}
+
+const PORTAL_FOUND: &str = "This network wants a sign-in";
+const PORTAL_MAYBE: &str = "No internet through the exit node. This network may want a sign-in";
+
+/// What can be done about a captive portal, first in the menu (ADR 0013).
+fn portal_entries(status: &Status) -> Vec<MenuEntry> {
+    if status.portal_window_left.is_some() {
+        return vec![MenuEntry::Item(item(
+            "End Sign-In",
+            "",
+            MenuAction::PortalWindow(false),
+        ))];
+    }
+    match status.captive_portal {
+        Some(CaptivePortal::Found) if !status.portal_window_forbidden => {
+            vec![MenuEntry::Item(item(
+                "Sign In to This Network…",
+                "",
+                MenuAction::ConfirmPortalWindow,
+            ))]
+        }
+        Some(CaptivePortal::Maybe) => vec![MenuEntry::Item(item(
+            "Check This Network",
+            "",
+            MenuAction::CheckForPortal,
+        ))],
+        _ => Vec::new(),
+    }
+}
+
 /// The entries while this Mac is on the network.
 fn running_entries(status: &Status) -> Vec<MenuEntry> {
-    let mut entries = Vec::new();
+    let mut entries = portal_entries(status);
     if status.blocking {
         entries.push(way_out());
+    }
+    if !entries.is_empty() {
         entries.push(MenuEntry::Separator);
     }
     if let Some(me) = &status.this_device {
@@ -1499,6 +1610,61 @@ mod tests {
         };
         let state = menu_state(Tunnel::Up(Box::new(status)), None);
         assert_eq!(state.header.notes, [EXIT_NODE_RESOLVERS_DEFAULTED]);
+    }
+
+    /// Row 13 (ADR 0013): a portal is said, and signing in to it comes first, unless a company forbids it; a portal
+    /// that can only be guessed offers the check; an open window offers its end and says when block comes back.
+    #[test]
+    fn a_captive_portal_is_said_and_offered_first() {
+        let blocked = |portal, forbidden| Status {
+            state: State::Running,
+            blocking: true,
+            captive_portal: Some(portal),
+            portal_window_forbidden: forbidden,
+            ..Status::default()
+        };
+        let state = menu_state(
+            Tunnel::Up(Box::new(blocked(CaptivePortal::Found, false))),
+            None,
+        );
+        assert!(state.header.alert);
+        assert_eq!(state.header.notes, [PORTAL_FOUND]);
+        assert_eq!(
+            lines(&state.entries)[..2],
+            ["Sign In to This Network…", "Turn Off Exit Node"]
+        );
+
+        let forbidden = menu_state(
+            Tunnel::Up(Box::new(blocked(CaptivePortal::Found, true))),
+            None,
+        );
+        assert_eq!(forbidden.header.notes, [PORTAL_FOUND]);
+        assert_eq!(lines(&forbidden.entries)[0], "Turn Off Exit Node");
+
+        let maybe = menu_state(
+            Tunnel::Up(Box::new(blocked(CaptivePortal::Maybe, false))),
+            None,
+        );
+        assert_eq!(maybe.header.notes, [PORTAL_MAYBE]);
+        assert_eq!(
+            lines(&maybe.entries)[..2],
+            ["Check This Network", "Turn Off Exit Node"]
+        );
+
+        let window = Status {
+            state: State::Running,
+            captive_portal: Some(CaptivePortal::Found),
+            portal_window_left: Some(185),
+            ..Status::default()
+        };
+        let state = menu_state(Tunnel::Up(Box::new(window)), None);
+        assert_eq!(state.header.title, "Signing in to this network");
+        assert_eq!(
+            state.header.detail,
+            "3:05 left, then Taillight blocks again"
+        );
+        assert!(state.header.notes.is_empty());
+        assert_eq!(lines(&state.entries)[0], "End Sign-In");
     }
 
     #[test]

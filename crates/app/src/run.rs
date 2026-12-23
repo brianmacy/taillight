@@ -12,7 +12,7 @@ use taillight_core::{
     Settings,
     ipc::{self, Request, Response, State, Status},
     layer::{self, Layer},
-    login_offer, taildrop,
+    login_offer, portal, taildrop,
     traffic::Sample,
 };
 use taillight_mac_sys::{
@@ -22,7 +22,7 @@ use taillight_mac_sys::{
 };
 
 use crate::{
-    cli::{self, BypassCommand, Command},
+    cli::{self, BypassCommand, Command, PortalCommand},
     edit,
     menu::{lock, log_failure},
     updates,
@@ -122,6 +122,7 @@ fn execute(command: Command) -> Result<(), String> {
             Ok(())
         }
         Command::Bypass(command) => bypass(command),
+        Command::Portal(command) => portal_command(command),
         Command::Routes(on) => {
             let settings = Settings {
                 accept_routes: on,
@@ -448,6 +449,86 @@ fn ask_twice(manager: &Manager, request: &Request) -> Result<Response, String> {
         std::thread::sleep(Duration::from_millis(200));
         ask(manager, request)
     })
+}
+
+/// The tunnel's answer to a request that changes something: `Ok` or why not.
+fn ask_ok(manager: &Manager, request: &Request) -> Result<(), String> {
+    match ask(manager, request)? {
+        Response::Ok => Ok(()),
+        Response::Error { message } => Err(message),
+        other => Err(format!("unexpected answer: {other:?}")),
+    }
+}
+
+/// `taillight portal …`: check, sign in after asking, or end (ADR 0013).
+fn portal_command(command: PortalCommand) -> Result<(), String> {
+    let manager = connected()?;
+    match command {
+        PortalCommand::Check => {
+            check_for_portal(&manager)?;
+            let status = ask_status(&manager)?;
+            println!(
+                "{}",
+                match status.captive_portal {
+                    Some(ipc::CaptivePortal::Found) =>
+                        "this network wants a sign-in: `taillight portal sign-in`",
+                    _ => "no sign-in wanted: this network lets this Mac out",
+                }
+            );
+            Ok(())
+        }
+        PortalCommand::SignIn => {
+            println!("{}\n\n{}", portal::CONFIRM_TITLE, portal::CONFIRM_TEXT);
+            print!("Type yes to go on: ");
+            std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
+            let mut answer = String::new();
+            std::io::stdin()
+                .read_line(&mut answer)
+                .map_err(|e| e.to_string())?;
+            if answer.trim() != "yes" {
+                println!("Nothing changed");
+                return Ok(());
+            }
+            open_portal_window(&manager)?;
+            println!(
+                "Sign in in your browser; Taillight blocks again within 5 minutes, or with `taillight portal end`"
+            );
+            Ok(())
+        }
+        PortalCommand::End => {
+            end_portal_window(&manager)?;
+            println!("Blocking again while no exit node works");
+            Ok(())
+        }
+    }
+}
+
+/// Checks this network for a captive portal once (ADR 0013).
+pub(crate) fn check_for_portal(manager: &Manager) -> Result<(), String> {
+    ask_ok(manager, &Request::CheckForPortal)
+}
+
+/// Opens the window to sign in to a captive portal, after the user confirmed, and Apple's page in the browser: never
+/// an address the network gave (ADR 0013).
+pub(crate) fn open_portal_window(manager: &Manager) -> Result<(), String> {
+    ask_ok(manager, &Request::PortalWindow { open: true })?;
+    let opened = match std::process::Command::new("/usr/bin/open")
+        .arg(portal::SIGN_IN_PAGE)
+        .status()
+    {
+        Ok(status) if status.success() => return Ok(()),
+        Ok(status) => format!("the browser could not be opened: {status}"),
+        Err(e) => format!("the browser could not be opened: {e}"),
+    };
+    // Without the page, the window is of no use: block again at once.
+    end_portal_window(manager)
+        .map_err(|e| format!("{opened}; and the window could not be ended: {e}"))?;
+    Err(opened)
+}
+
+/// Ends the window to sign in to a captive portal, so that `block` is back.
+pub(crate) fn end_portal_window(manager: &Manager) -> Result<(), String> {
+    ask_ok(manager, &Request::PortalWindow { open: false })
 }
 
 pub(crate) fn ask_status(manager: &Manager) -> Result<Status, String> {

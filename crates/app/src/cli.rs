@@ -6,7 +6,7 @@ use std::{
 };
 
 use taillight_core::{
-    ipc::{Device, ExitCandidate, NetworkReport, State, Status, User},
+    ipc::{CaptivePortal, Device, ExitCandidate, NetworkReport, State, Status, User},
     traffic::{Line, Sample, stats},
 };
 
@@ -34,6 +34,9 @@ usage: taillight <command>
   bypass add ENTRY   add a network (17.0.0.0/8, 2620:149::/32) or `local`
   bypass remove ENTRY
   bypass reload      apply the settings file after editing it by hand
+  portal check       check whether this network wants a sign-in (a captive portal); see docs/adr/0013-captive-portals.md
+  portal sign-in     after asking, go direct for up to 5 minutes to sign in to this network
+  portal end         end that now, and block again
   routes on|off      use other devices' subnet routes
   dns on|off         use the tailnet's DNS settings and MagicDNS; off only to find a fault
   defaults           the defaults your company set with MDM, or why they are not used
@@ -89,6 +92,8 @@ pub enum Command {
     ExitNodeList,
     /// Show or change the bypass list.
     Bypass(BypassCommand),
+    /// A captive portal on this network (ADR 0013).
+    Portal(PortalCommand),
     /// Use other devices' subnet routes, or not.
     Routes(bool),
     /// Use the tailnet's DNS settings, or not.
@@ -112,6 +117,17 @@ pub enum Command {
     UpdateInstall,
     /// Print the version.
     Version,
+}
+
+/// What to do about a captive portal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortalCommand {
+    /// Check this network once.
+    Check,
+    /// After asking, open the window to sign in.
+    SignIn,
+    /// End the window.
+    End,
 }
 
 /// What to do with the bypass list.
@@ -171,6 +187,9 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             ))
         }
         ["bypass", "list"] => Ok(Command::Bypass(BypassCommand::List)),
+        ["portal", "check"] => Ok(Command::Portal(PortalCommand::Check)),
+        ["portal", "sign-in"] => Ok(Command::Portal(PortalCommand::SignIn)),
+        ["portal", "end"] => Ok(Command::Portal(PortalCommand::End)),
         ["bypass", "add", entry] => Ok(Command::Bypass(BypassCommand::Add(entry.to_string()))),
         ["bypass", "remove", entry] => {
             Ok(Command::Bypass(BypassCommand::Remove(entry.to_string())))
@@ -298,6 +317,26 @@ pub fn format_status(status: &Status) -> String {
     }
     if status.exit_node_resolvers_defaulted {
         out.push_str("exit_node_resolvers is empty: Taillight's default resolvers are asked through the exit node\n");
+    }
+    if let Some(left) = status.portal_window_left {
+        out.push_str(&format!(
+            "signing in to this network: {}:{:02} left, then blocking again; `taillight portal end` to end it now\n",
+            left / 60,
+            left % 60
+        ));
+    } else {
+        match status.captive_portal {
+            Some(CaptivePortal::Found) if status.portal_window_forbidden => {
+                out.push_str("this network wants a sign-in: `taillight exit-node off` to go direct\n");
+            }
+            Some(CaptivePortal::Found) => {
+                out.push_str("this network wants a sign-in: `taillight portal sign-in`\n");
+            }
+            Some(CaptivePortal::Maybe) => out.push_str(
+                "no internet through the exit node; this network may want a sign-in: `taillight portal check`\n",
+            ),
+            None => {}
+        }
     }
     if let Some(line) = key_expiry_line(status, now()) {
         out.push_str(&line);
@@ -596,6 +635,9 @@ mod tests {
             ("exit-node off", Command::ExitNode(vec![])),
             ("exit-node list", Command::ExitNodeList),
             ("bypass list", Command::Bypass(BypassCommand::List)),
+            ("portal check", Command::Portal(PortalCommand::Check)),
+            ("portal sign-in", Command::Portal(PortalCommand::SignIn)),
+            ("portal end", Command::Portal(PortalCommand::End)),
             (
                 "bypass add 17.0.0.0/8",
                 Command::Bypass(BypassCommand::Add("17.0.0.0/8".into())),
