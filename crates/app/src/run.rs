@@ -505,8 +505,26 @@ fn portal_command(command: PortalCommand) -> Result<(), String> {
 
 /// Checks this network for a captive portal once (ADR 0013).
 pub(crate) fn check_for_portal(manager: &Manager) -> Result<(), String> {
-    ask_ok(manager, &Request::CheckForPortal)
+    ask_ok(manager, &Request::CheckForPortal)?;
+    // The tunnel checks in the background and says how it went in the status; one of the version before has already
+    // checked when it answers, and says nothing.
+    let until = std::time::Instant::now() + PORTAL_CHECK_PATIENCE;
+    loop {
+        match ask_status(manager)?.portal_check {
+            Some(ipc::PortalCheck::Checking) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            Some(ipc::PortalCheck::Checking | ipc::PortalCheck::NoAnswer) => {
+                return Err("the network didn't answer the check".into());
+            }
+            Some(ipc::PortalCheck::Portal | ipc::PortalCheck::Open) | None => return Ok(()),
+        }
+    }
 }
+
+/// How long the app waits for a check the user asked for: the tunnel ends it after twice
+/// [`portal::CHECK_TIMEOUT`].
+const PORTAL_CHECK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Opens the window to sign in to a captive portal, after the user confirmed, and Apple's page in the browser: never
 /// an address the network gave (ADR 0013).

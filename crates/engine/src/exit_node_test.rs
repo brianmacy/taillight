@@ -42,6 +42,8 @@ const FAIL_OVER: Duration = Duration::from_secs(10);
 struct Mac {
     to_mac: Mutex<mpsc::Sender<Vec<u8>>>,
     settings: Mutex<Option<TunnelSettings>>,
+    /// The network's DNS server, as the captive portal check finds it: one that never answers, as a portal's may not.
+    silent_resolver: std::net::UdpSocket,
 }
 
 impl Os for Mac {
@@ -59,6 +61,10 @@ impl Os for Mac {
     }
 
     /// A network of its own: with none, the engine takes this Mac to be offline and counts no missed probe.
+    fn network_resolvers(&self) -> Vec<SocketAddr> {
+        self.silent_resolver.local_addr().into_iter().collect()
+    }
+
     fn local_networks(&self) -> Result<Vec<IpNet>, String> {
         Ok(vec!["192.168.77.0/24".parse().unwrap()])
     }
@@ -275,6 +281,7 @@ fn setup(when_no_exit_node: &str) -> Setup {
     let mac = Arc::new(Mac {
         to_mac: Mutex::new(to_mac),
         settings: Mutex::new(None),
+        silent_resolver: std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
     });
     let settings = format!(
         "exit_nodes: [\"100.64.0.2\", \"100.64.0.3\"]\nwhen_no_exit_node: {when_no_exit_node}\n\
@@ -633,4 +640,56 @@ fn window_ends_with_its_engine() {
         std::thread::sleep(Duration::from_millis(100));
     }
     setup.engine.stop();
+}
+
+/// A check in a window ends with the window, however long the network takes, so `block` comes back on time (ADR 0013).
+#[test]
+fn a_check_ends_by_its_deadline() {
+    with_watchdog(check_ends_by_its_deadline);
+}
+
+fn check_ends_by_its_deadline() {
+    let setup = setup("block");
+    let start = Instant::now();
+    let outcome = setup.engine.on_engine(|engine| {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        engine
+            .runtime
+            .block_on(portal::check(&engine.shared, false, deadline))
+    });
+    assert_eq!(outcome, portal::Outcome::NothingToSay);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+    setup.engine.stop();
+}
+
+/// A check the user asks for is started, not waited for: the answer comes at once, and a stop during it doesn't wait
+/// for the network (#10).
+#[test]
+fn a_stop_during_a_check_returns_at_once() {
+    with_watchdog(stop_during_a_check);
+}
+
+fn stop_during_a_check() {
+    let setup = setup("block");
+    let start = Instant::now();
+    assert_eq!(setup.ask(&Request::CheckForPortal), Response::Ok);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "the answer waited for the check"
+    );
+    assert_eq!(
+        setup.status().portal_check,
+        Some(ipc::PortalCheck::Checking)
+    );
+    let start = Instant::now();
+    setup.engine.stop();
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "the stop waited: {:?}",
+        start.elapsed()
+    );
 }

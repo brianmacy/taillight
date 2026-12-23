@@ -122,9 +122,9 @@ pub trait Os: Send + Sync + 'static {
     fn secrets(&self) -> Option<Box<dyn Secrets>> {
         None
     }
-    /// The DNS servers of the network the Mac is on, not the tunnel's, for the captive portal check (ADR 0013).
-    /// Empty if they can't be told, and then nothing is checked by itself.
-    fn network_resolvers(&self) -> Vec<IpAddr> {
+    /// The DNS servers of the network the Mac is on, not the tunnel's, for the captive portal check (ADR 0013), with
+    /// their port. Empty if they can't be told, and then nothing is checked.
+    fn network_resolvers(&self) -> Vec<SocketAddr> {
         Vec::new()
     }
 }
@@ -481,12 +481,11 @@ impl Engine {
                 *lock(&self.shared.measure_until) = Some(tokio::time::Instant::now() + MEASURE_FOR);
                 Response::Ok
             }
-            Request::CheckForPortal => {
-                match self.runtime.block_on(portal::check_as_asked(&self.shared)) {
-                    Ok(()) => Response::Ok,
-                    Err(message) => Response::Error { message },
-                }
-            }
+            // Started, not waited for: the Keeper's lock is held while a request is answered (#10).
+            Request::CheckForPortal => match portal::start_check(&self.shared, &self.runtime) {
+                Ok(()) => Response::Ok,
+                Err(message) => Response::Error { message },
+            },
             Request::PortalWindow { open: true } => match portal::open_window(&self.shared) {
                 Ok(()) => Response::Ok,
                 Err(message) => Response::Error { message },
@@ -528,6 +527,7 @@ impl Engine {
             let portal = lock(&self.shared.portal);
             status.captive_portal = portal.found;
             status.portal_window_left = portal.window_left(tokio::time::Instant::now());
+            status.portal_check = portal.asked;
         }
         status.portal_window_forbidden = !lock(&self.shared.settings).captive_portal_window;
         status.inbox = peerapi.map(|api| api.inbox()).unwrap_or_default();

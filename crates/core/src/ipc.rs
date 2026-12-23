@@ -45,6 +45,20 @@ pub enum CaptivePortal {
     Maybe,
 }
 
+/// How the last check for a captive portal that the user asked for went (ADR 0013).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortalCheck {
+    /// It runs.
+    Checking,
+    /// The network wants a sign-in.
+    Portal,
+    /// The network lets this Mac out.
+    Open,
+    /// The network didn't answer.
+    NoAnswer,
+}
+
 /// What the app asks of the tunnel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "request", rename_all = "snake_case")]
@@ -251,6 +265,10 @@ pub struct Status {
     /// with a default: a reader of the version before skips it.
     #[serde(default)]
     pub portal_window_forbidden: bool,
+    /// How the last check for a captive portal that the user asked for went. A field with a default: a reader of the
+    /// version before skips it.
+    #[serde(default)]
+    pub portal_check: Option<PortalCheck>,
     /// The node's keys should be in the Keychain, but the Keychain could not take them, so they are still in their
     /// file (ADR 0012). A field with a default: a reader of the version before skips it.
     #[serde(default)]
@@ -790,6 +808,7 @@ mod tests {
                 captive_portal: Some(CaptivePortal::Found),
                 portal_window_left: Some(299),
                 portal_window_forbidden: true,
+                portal_check: Some(PortalCheck::NoAnswer),
                 taildrop: true,
                 peerapi_port: Some(41000),
                 dns_unusable: false,

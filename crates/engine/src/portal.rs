@@ -12,14 +12,14 @@ use std::{
 };
 
 use taillight_core::{
-    ipc::CaptivePortal,
+    ipc::{CaptivePortal, PortalCheck},
     magic_dns,
     portal::{self, Verdict},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
-    time::{Instant, timeout},
+    time::{Instant, timeout_at},
 };
 
 use taillight_core::Settings;
@@ -35,6 +35,8 @@ pub(crate) struct Portal {
     window_until: Option<Instant>,
     /// When the check last ran by itself.
     checked_at: Option<Instant>,
+    /// How the last check the user asked for went.
+    pub(crate) asked: Option<PortalCheck>,
 }
 
 impl Portal {
@@ -115,9 +117,9 @@ pub(crate) enum Outcome {
     NothingToSay,
 }
 
-/// Checks this network once: the name through the network's own resolver, then Apple's page. `by_itself` allows only
-/// what the tunnel's routes send outside anyway.
-pub(crate) async fn check(shared: &Shared, by_itself: bool) -> Outcome {
+/// Checks this network once, by `deadline` at the latest: the name through the network's own resolver, then Apple's
+/// page. `by_itself` allows only what the tunnel's routes send outside anyway.
+pub(crate) async fn check(shared: &Shared, by_itself: bool, deadline: Instant) -> Outcome {
     let goes_outside = |address: IpAddr| {
         !by_itself
             || lock(&shared.applied)
@@ -127,12 +129,16 @@ pub(crate) async fn check(shared: &Shared, by_itself: bool) -> Outcome {
     };
     let resolvers = shared.os.network_resolvers();
     let Some(&resolver) = resolvers.first() else {
+        tracing::warn!(
+            "no DNS server of this Mac's network is known, so it can't be checked for a captive portal"
+        );
         return Outcome::NothingToSay;
     };
-    if !goes_outside(resolver) {
+    if !goes_outside(resolver.ip()) {
         return Outcome::NotByItself;
     }
-    let Some(address) = resolve(resolver).await else {
+    let step = |now: Instant| deadline.min(now + portal::CHECK_TIMEOUT);
+    let Some(address) = resolve(resolver, step(Instant::now())).await else {
         return Outcome::NothingToSay;
     };
     // Apple's host is never on a private network: an answer there is the network's own, as portals give. It is not
@@ -143,48 +149,71 @@ pub(crate) async fn check(shared: &Shared, by_itself: bool) -> Outcome {
     if !goes_outside(address) {
         return Outcome::NotByItself;
     }
-    match fetch(address).await {
+    match fetch(SocketAddr::new(address, 80), step(Instant::now())).await {
         Some(verdict) => Outcome::Checked(verdict),
         None => Outcome::NothingToSay,
     }
 }
 
-/// The first IPv4 address of [`portal::HOST`], as `resolver` answers.
-async fn resolve(resolver: IpAddr) -> Option<IpAddr> {
+/// The first IPv4 address of [`portal::HOST`], as `resolver` answers by `deadline`. Datagrams from others, or that
+/// don't answer this query, are passed over.
+async fn resolve(resolver: SocketAddr, deadline: Instant) -> Option<IpAddr> {
     let query = magic_dns::address_query(rand_id(), portal::HOST)?;
-    let socket = UdpSocket::bind(SocketAddr::new(unspecified(resolver), 0))
+    let socket = UdpSocket::bind(SocketAddr::new(unspecified(resolver.ip()), 0))
         .await
         .ok()?;
-    socket
-        .send_to(&query, SocketAddr::new(resolver, 53))
-        .await
-        .ok()?;
-    let mut reply = [0; 1500];
-    let (n, from) = timeout(portal::CHECK_TIMEOUT, socket.recv_from(&mut reply))
-        .await
-        .ok()?
-        .ok()?;
-    let reply = &reply[..n];
-    (from.ip() == resolver && reply.len() >= 12 && reply[..2] == query[..2])
-        .then(|| magic_dns::addresses_in(reply).into_iter().next())
-        .flatten()
+    socket.send_to(&query, resolver).await.ok()?;
+    let answer = async {
+        let mut reply = [0; 1500];
+        loop {
+            let (n, from) = socket.recv_from(&mut reply).await.ok()?;
+            let reply = &reply[..n];
+            if from == resolver && reply.len() >= 12 && reply[..2] == query[..2] {
+                return magic_dns::addresses_in(reply).into_iter().next();
+            }
+        }
+    };
+    timeout_at(deadline, answer).await.ok().flatten()
 }
 
-/// Apple's page at `address`, read up to [`portal::MAX_REPLY`] within [`portal::CHECK_TIMEOUT`].
-async fn fetch(address: IpAddr) -> Option<Verdict> {
-    let read = async {
-        let mut stream = TcpStream::connect(SocketAddr::new(address, 80))
-            .await
-            .ok()?;
-        stream.write_all(&portal::request()).await.ok()?;
-        let mut reply = Vec::new();
-        let mut limited = (&mut stream).take(portal::MAX_REPLY as u64 + 1);
-        limited.read_to_end(&mut reply).await.ok()?;
-        let cut_off = reply.len() > portal::MAX_REPLY;
-        reply.truncate(portal::MAX_REPLY);
-        Some(portal::verdict(&reply, cut_off))
+/// What Apple's page at `address` came to by `deadline`, reading at most [`portal::MAX_REPLY`]. What arrived by then
+/// counts, also from a portal that keeps the connection open: any bytes that aren't Apple's page are a portal, and
+/// none at all are no answer.
+async fn fetch(address: SocketAddr, deadline: Instant) -> Option<Verdict> {
+    let mut reply = Vec::new();
+    if timeout_at(deadline, read_reply(address, &mut reply))
+        .await
+        .is_err()
+    {
+        tracing::debug!(
+            bytes = reply.len(),
+            "the check's connection was still open at its deadline"
+        );
+    }
+    if reply.is_empty() {
+        return None;
+    }
+    let cut_off = reply.len() > portal::MAX_REPLY;
+    reply.truncate(portal::MAX_REPLY);
+    Some(portal::verdict(&reply, cut_off))
+}
+
+/// Sends the check's request to `address` and reads the reply into `reply`, until it ends or passes
+/// [`portal::MAX_REPLY`]. A connection that fails leaves what came before.
+async fn read_reply(address: SocketAddr, reply: &mut Vec<u8>) {
+    let Ok(mut stream) = TcpStream::connect(address).await else {
+        return;
     };
-    timeout(portal::CHECK_TIMEOUT, read).await.ok().flatten()
+    if stream.write_all(&portal::request()).await.is_err() {
+        return;
+    }
+    let mut buffer = [0; 4096];
+    while reply.len() <= portal::MAX_REPLY {
+        match stream.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => reply.extend_from_slice(&buffer[..n]),
+        }
+    }
 }
 
 fn unspecified(like: IpAddr) -> IpAddr {
@@ -203,7 +232,7 @@ fn rand_id() -> u16 {
 /// its time is up or the portal has let the Mac out.
 pub(crate) async fn watch(shared: Arc<Shared>) {
     loop {
-        // Often enough to close a window soon, and at its end exactly; checks outside one are spaced by `checked_at`.
+        // Often enough to close a window soon, and at its end exactly (a check in it ends then too); checks outside one are spaced by `checked_at`.
         let tick = Instant::now() + portal::CHECK_EVERY_IN_WINDOW;
         let wake = lock(&shared.portal)
             .window_until
@@ -215,10 +244,12 @@ pub(crate) async fn watch(shared: Arc<Shared>) {
             end_window(&shared, "the settings no longer allow it");
             continue;
         }
-        if lock(&shared.portal).window_until.is_some() {
+        let window_until = lock(&shared.portal).window_until;
+        if let Some(until) = window_until {
+            // Bounded by the window's end: `block` comes back on time, whatever the network does.
             if !lock(&shared.portal).window_open(now) {
                 end_window(&shared, "its time was up");
-            } else if check(&shared, false).await == Outcome::Checked(Verdict::Open) {
+            } else if check(&shared, false, until).await == Outcome::Checked(Verdict::Open) {
                 lock(&shared.portal).found = None;
                 end_window(&shared, "the network lets this Mac out now");
             }
@@ -240,7 +271,8 @@ pub(crate) async fn watch(shared: Arc<Shared>) {
             continue;
         }
         lock(&shared.portal).checked_at = Some(now);
-        let found = match check(&shared, true).await {
+        let deadline = now + 2 * portal::CHECK_TIMEOUT;
+        let found = match check(&shared, true, deadline).await {
             Outcome::Checked(Verdict::Portal) => Some(CaptivePortal::Found),
             Outcome::Checked(Verdict::Open) => None,
             Outcome::NotByItself => Some(CaptivePortal::Maybe),
@@ -253,20 +285,36 @@ pub(crate) async fn watch(shared: Arc<Shared>) {
     }
 }
 
-/// The user asked for a check: it may go outside by the click, but only if checks are allowed at all.
-pub(crate) async fn check_as_asked(shared: &Shared) -> Result<(), String> {
+/// The user asked for a check: it may go outside by the click, but only if checks are allowed at all. It runs as a
+/// task, so that nothing waits for the network; the status says how it went ([`PortalCheck`]).
+pub(crate) fn start_check(
+    shared: &Arc<Shared>,
+    runtime: &tokio::runtime::Runtime,
+) -> Result<(), String> {
     if !lock(&shared.settings).captive_portal_check {
         return Err("checking for a network's portal is turned off for this Mac".into());
     }
-    let found = match check(shared, false).await {
-        Outcome::Checked(Verdict::Portal) => Some(CaptivePortal::Found),
-        Outcome::Checked(Verdict::Open) => None,
-        Outcome::NotByItself | Outcome::NothingToSay => {
-            return Err("the network didn't answer the check".into());
-        }
-    };
-    tracing::warn!(?found, "captive portal, as the user asked");
-    lock(&shared.portal).found = found;
+    lock(&shared.portal).asked = Some(PortalCheck::Checking);
+    let shared = shared.clone();
+    runtime.spawn(async move {
+        let deadline = Instant::now() + 2 * portal::CHECK_TIMEOUT;
+        let (asked, found) = match check(&shared, false, deadline).await {
+            Outcome::Checked(Verdict::Portal) => (PortalCheck::Portal, Some(CaptivePortal::Found)),
+            Outcome::Checked(Verdict::Open) => (PortalCheck::Open, None),
+            Outcome::NotByItself | Outcome::NothingToSay => {
+                let mut portal = lock(&shared.portal);
+                portal.asked = Some(PortalCheck::NoAnswer);
+                tracing::warn!(
+                    "the network didn't answer the captive portal check the user asked for"
+                );
+                return;
+            }
+        };
+        tracing::warn!(?found, "captive portal, as the user asked");
+        let mut portal = lock(&shared.portal);
+        portal.asked = Some(asked);
+        portal.found = found;
+    });
     Ok(())
 }
 
@@ -287,6 +335,51 @@ mod tests {
         assert_eq!(portal.window_left(later), None);
         assert!(portal.end_window("its time was up"));
         assert!(!portal.end_window("again"), "only once");
+    }
+
+    /// A server on this machine that accepts, sends `reply`, and keeps the connection open.
+    async fn keeps_open(reply: &'static [u8]) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(reply).await.unwrap();
+            // Holds it open until the test ends.
+            std::future::pending::<()>().await;
+            drop(stream);
+        });
+        address
+    }
+
+    /// A portal that answers but never closes is told by what arrived; one that says nothing is no answer; and the
+    /// deadline holds either way.
+    #[tokio::test]
+    async fn what_arrived_by_the_deadline_is_judged() {
+        let soon = || Instant::now() + std::time::Duration::from_millis(300);
+        let portal_page =
+            keeps_open(b"HTTP/1.1 302 Found\r\nLocation: http://portal.example/\r\n\r\n").await;
+        let start = Instant::now();
+        assert_eq!(fetch(portal_page, soon()).await, Some(Verdict::Portal));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+
+        let apples = keeps_open(
+            b"HTTP/1.1 200 OK\r\n\r\n<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>",
+        )
+        .await;
+        assert_eq!(fetch(apples, soon()).await, Some(Verdict::Open));
+
+        let silent = keeps_open(b"").await;
+        assert_eq!(fetch(silent, soon()).await, None);
+    }
+
+    /// A resolver that never answers doesn't hold the check past its deadline.
+    #[tokio::test]
+    async fn a_silent_resolver_is_given_up_at_the_deadline() {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let start = Instant::now();
+        let deadline = start + std::time::Duration::from_millis(300);
+        assert_eq!(resolve(silent.local_addr().unwrap(), deadline).await, None);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]

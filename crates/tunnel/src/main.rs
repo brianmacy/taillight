@@ -74,8 +74,12 @@ impl Os for MacOs {
         host::host_name()
     }
 
-    fn network_resolvers(&self) -> Vec<std::net::IpAddr> {
+    fn network_resolvers(&self) -> Vec<std::net::SocketAddr> {
+        let dns = 53;
         network_dns::network_resolvers()
+            .into_iter()
+            .map(|ip| std::net::SocketAddr::new(ip, dns))
+            .collect()
     }
 
     fn secrets(&self) -> Option<Box<dyn Secrets>> {
