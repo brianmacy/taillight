@@ -6,6 +6,7 @@
 //! answer is taken out of the packets for macOS by port. Any other resolver is asked from an
 //! ordinary socket, which macOS keeps out of the tunnel. Resolvers over HTTPS: see [`crate::doh`].
 
+use crate::watched::Watched;
 use std::{
     collections::HashMap,
     hash::{BuildHasher, RandomState},
@@ -74,7 +75,7 @@ type Waiting = HashMap<u16, (SocketAddr, oneshot::Sender<Vec<u8>>)>;
 /// The engine's DNS.
 pub struct Dns {
     view: Mutex<Arc<View>>,
-    waiting: Mutex<Waiting>,
+    waiting: Watched<Waiting>,
     next_port: AtomicU16,
     in_flight: Arc<Semaphore>,
     /// Resolvers that didn't answer, and when: they are asked last for [`FAILING_FOR`].
@@ -85,20 +86,23 @@ pub struct Dns {
 
 /// Whether a datagram is a query to MagicDNS.
 pub fn is_query(datagram: &udp::Datagram) -> bool {
-    let to = datagram.dst.ip();
-    datagram.dst.port() == PORT
-        && (to == IpAddr::V4(MAGIC_DNS_V4) || to == IpAddr::V6(MAGIC_DNS_V6))
+    datagram.dst.port() == PORT && is_magic_dns(datagram.dst.ip())
+}
+
+/// Whether `address` is one of MagicDNS's.
+pub fn is_magic_dns(address: IpAddr) -> bool {
+    address == IpAddr::V4(MAGIC_DNS_V4) || address == IpAddr::V6(MAGIC_DNS_V6)
 }
 
 /// A port waited on; given back when dropped, also when the query is given up.
 struct Claim<'a> {
-    waiting: &'a Mutex<Waiting>,
+    waiting: &'a Watched<Waiting>,
     port: u16,
 }
 
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        lock(self.waiting).remove(&self.port);
+        self.waiting.with(|waiting| waiting.remove(&self.port));
     }
 }
 
@@ -118,7 +122,7 @@ impl Default for Dns {
     fn default() -> Self {
         Self {
             view: Mutex::default(),
-            waiting: Mutex::default(),
+            waiting: Watched::default(),
             next_port: AtomicU16::new(*PORTS.start()),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
             failing: Mutex::default(),
@@ -136,21 +140,22 @@ impl Dns {
     /// Takes a resolver's answer to a query sent through the tunnel out of the packets for macOS.
     /// Returns whether it was one.
     pub fn take_reply(&self, packet: &[u8]) -> bool {
-        let mut waiting = lock(&self.waiting);
-        if waiting.is_empty() {
+        if !self.waiting.any() {
             return false;
         }
         let Some(datagram) = udp::parse(packet) else {
             return false;
         };
         let port = datagram.dst.port();
-        if !matches!(waiting.get(&port), Some((resolver, _)) if *resolver == datagram.src) {
-            return false;
-        }
-        if let Some((_, reply)) = waiting.remove(&port) {
-            let _ = reply.send(datagram.payload.to_vec());
-        }
-        true
+        self.waiting.with(|waiting| {
+            if !matches!(waiting.get(&port), Some((resolver, _)) if *resolver == datagram.src) {
+                return false;
+            }
+            if let Some((_, reply)) = waiting.remove(&port) {
+                let _ = reply.send(datagram.payload.to_vec());
+            }
+            true
+        })
     }
 
     /// Answers a query macOS sent from `client` to `server` (one of MagicDNS's addresses). Returns
@@ -396,22 +401,24 @@ impl Dns {
     }
 
     fn claim(&self, resolver: SocketAddr) -> Option<(Claim<'_>, oneshot::Receiver<Vec<u8>>)> {
-        let mut waiting = lock(&self.waiting);
         let span = PORTS.end() - PORTS.start() + 1;
-        for _ in 0..span {
-            let offset = self.next_port.fetch_add(1, Ordering::Relaxed) % span;
-            let port = PORTS.start() + offset;
-            if let std::collections::hash_map::Entry::Vacant(entry) = waiting.entry(port) {
-                let (sender, receiver) = oneshot::channel();
-                entry.insert((resolver, sender));
-                let claim = Claim {
-                    waiting: &self.waiting,
-                    port,
-                };
-                return Some((claim, receiver));
+        let (port, receiver) = self.waiting.with(|waiting| {
+            for _ in 0..span {
+                let offset = self.next_port.fetch_add(1, Ordering::Relaxed) % span;
+                let port = PORTS.start() + offset;
+                if let std::collections::hash_map::Entry::Vacant(entry) = waiting.entry(port) {
+                    let (sender, receiver) = oneshot::channel();
+                    entry.insert((resolver, sender));
+                    return Some((port, receiver));
+                }
             }
-        }
-        None
+            None
+        })?;
+        let claim = Claim {
+            waiting: &self.waiting,
+            port,
+        };
+        Some((claim, receiver))
     }
 
     async fn ask_through_tunnel(
@@ -740,7 +747,7 @@ mod tests {
 
         // No answer is a failed probe, and the port is free again.
         assert_eq!(dns.probe(&send, resolver, wait).await, Some(false));
-        assert!(lock(&dns.waiting).is_empty());
+        assert!(!dns.waiting.any());
 
         // A resolver on the bypass list is not reached through the exit node: no verdict.
         let bypassed = Routes {
@@ -848,6 +855,6 @@ mod tests {
         let answer = asking.await.unwrap().unwrap();
         assert_eq!(read(&answer).2, RCODE::Refused);
         // The port is free again.
-        assert!(lock(&dns.waiting).is_empty());
+        assert!(!dns.waiting.any());
     }
 }

@@ -4,6 +4,7 @@
 //! routes carry, as all do while an exit node is on, is reached over a TCP/IP stack inside the tunnel;
 //! any other from an ordinary socket, which macOS keeps out of the tunnel.
 
+use crate::watched::Watched;
 use std::{
     collections::{HashMap, HashSet},
     hash::{BuildHasher, RandomState},
@@ -129,7 +130,7 @@ impl Open {
 /// A packet's way into the tunnel.
 pub type Out = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
 /// The stack's connections, as `(resolver, this device)`.
-type Flows = Arc<Mutex<HashSet<(SocketAddr, SocketAddr)>>>;
+type Flows = Arc<Watched<HashSet<(SocketAddr, SocketAddr)>>>;
 /// The connection to one resolver; locked while connecting, so that queries share it.
 type Slot = Arc<tokio::sync::Mutex<Option<Open>>>;
 
@@ -335,16 +336,17 @@ struct Flow {
 
 impl Drop for Flow {
     fn drop(&mut self) {
-        lock(&self.flows).remove(&self.ends);
+        self.flows.with(|flows| flows.remove(&self.ends));
     }
 }
 
 impl Tunnel {
     fn take(&self, packet: &[u8]) -> bool {
-        if lock(&self.flows).is_empty() {
+        if !self.flows.any() {
             return false;
         }
-        let ours = tcp_ends(packet).is_some_and(|ends| lock(&self.flows).contains(&ends));
+        let ours =
+            tcp_ends(packet).is_some_and(|ends| self.flows.with(|flows| flows.contains(&ends)));
         if ours && let Some(stack) = lock(&self.running).as_ref() {
             stack.give(packet);
         }
@@ -368,7 +370,7 @@ impl Tunnel {
             flows: self.flows.clone(),
             ends: (to, from),
         };
-        lock(&self.flows).insert(flow.ends);
+        self.flows.with(|flows| flows.insert(flow.ends));
         let stream = stack
             .channel
             .tcp_connect(from, to)

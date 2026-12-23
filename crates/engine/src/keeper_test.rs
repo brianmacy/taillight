@@ -28,13 +28,13 @@ impl Os for Mac {
         Ok(())
     }
 
-    fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), String> {
+    fn write_packets(&self, packets: Vec<Vec<u8>>) -> Result<(), String> {
         if self.panics.load(Ordering::Relaxed) {
             panic!("a fault in the engine");
         }
         for packet in packets {
             lock(&self.packets)
-                .send(packet.clone())
+                .send(packet)
                 .map_err(|e| e.to_string())?;
         }
         Ok(())

@@ -2,6 +2,8 @@
 
 pub mod backups;
 pub mod company;
+#[cfg(feature = "counting-alloc")]
+pub mod counting_alloc;
 pub mod dates;
 mod firefly;
 pub mod host;

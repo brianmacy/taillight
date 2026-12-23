@@ -24,8 +24,8 @@ use super::*;
 pub(super) const MAC: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
 pub(super) const MAC_V6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1);
 /// The ports of the packets between macOS and the peer.
-const MAC_PORT: u16 = 5353;
-const PEER_PORT: u16 = 4242;
+pub(super) const MAC_PORT: u16 = 5353;
+pub(super) const PEER_PORT: u16 = 4242;
 /// The longest any step may take.
 pub(super) const PATIENCE: Duration = Duration::from_secs(40);
 
@@ -37,10 +37,14 @@ impl Os for Mac {
         Ok(())
     }
 
-    fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), String> {
+    fn write_packets(&self, packets: Vec<Vec<u8>>) -> Result<(), String> {
+        // As macOS takes them: what allocations_test counts is the engine's, not this channel's.
+        if taillight_mac_sys::counting_alloc::counting() {
+            return Ok(());
+        }
         let to_mac = self.0.lock().unwrap();
         for packet in packets {
-            to_mac.send(packet.clone()).map_err(|e| e.to_string())?;
+            to_mac.send(packet).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -114,7 +118,7 @@ fn packets_flow_both_ways(
 
     // macOS to the tailnet.
     let reply = udp::build(mac_at, peer_at, b"reply").unwrap();
-    engine.packets_from_os(vec![reply]);
+    engine.packets_from_os(&[&reply]);
     let (from, payload) = peer_runtime
         .block_on(async { tokio::time::timeout(PATIENCE, socket.recv_from_bytes()).await })
         .expect("macOS's packet reached the peer")
@@ -273,14 +277,14 @@ fn tailnet_without_control() {
 }
 
 /// The engine signed in to the tailnet of `net`.
-struct Tailnet {
-    engine: Engine,
-    net: Net,
-    from_tailnet: mpsc::Receiver<Vec<u8>>,
+pub(super) struct Tailnet {
+    pub(super) engine: Engine,
+    pub(super) net: Net,
+    pub(super) from_tailnet: mpsc::Receiver<Vec<u8>>,
 }
 
 /// Starts the engine and its peer, and waits until the engine is Running with the peer in its status.
-fn tailnet() -> Tailnet {
+pub(super) fn tailnet() -> Tailnet {
     let net = Net::start();
     let (to_mac, from_tailnet) = mpsc::channel();
     let engine = Engine::start_with(
@@ -451,7 +455,7 @@ fn magic_dns_over_tcp() {
                         .await
                         .map(Ok::<_, ()>)
                 }) {
-                    engine.packets_from_os(vec![packet.to_vec()]);
+                    engine.packets_from_os(&[&packet]);
                 }
             }
         });
@@ -571,7 +575,7 @@ fn throughput() {
     let packet = udp::build(mac_at, peer_at, &payload).unwrap();
     let start = Instant::now();
     for _ in 0..BULK_PACKETS / BULK_BATCH {
-        engine.packets_from_os(vec![packet.clone(); BULK_BATCH]);
+        engine.packets_from_os(&[&packet[..]; BULK_BATCH]);
     }
     report("taken from macOS", BULK_PACKETS, start.elapsed());
     let socket = net.runtime.block_on(counting).unwrap();

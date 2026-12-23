@@ -3,17 +3,14 @@
 use std::{
     collections::HashMap,
     net::Ipv4Addr,
-    sync::{
-        Mutex,
-        atomic::{AtomicU16, Ordering},
-    },
+    sync::atomic::{AtomicU16, Ordering},
     time::Duration,
 };
 
 use taillight_core::icmp::{self, Echo};
 use tokio::{sync::oneshot, time::Instant};
 
-use crate::lock;
+use crate::watched::Watched;
 
 /// The identifier of Taillight's echo requests.
 const ID: u16 = 0x544c;
@@ -21,7 +18,7 @@ const ID: u16 = 0x544c;
 /// The pings waiting for their answers.
 #[derive(Debug, Default)]
 pub struct Pinger {
-    waiting: Mutex<HashMap<Echo, oneshot::Sender<Instant>>>,
+    waiting: Watched<HashMap<Echo, oneshot::Sender<Instant>>>,
     next_seq: AtomicU16,
 }
 
@@ -41,7 +38,7 @@ impl Pinger {
             seq: self.next_seq.fetch_add(1, Ordering::Relaxed),
         };
         let (answered, answer) = oneshot::channel();
-        lock(&self.waiting).insert(echo, answered);
+        self.waiting.with(|waiting| waiting.insert(echo, answered));
         let sent = Instant::now();
         let round_trip = match send(icmp::request(ours, echo)) {
             Ok(()) => tokio::time::timeout(wait, answer)
@@ -51,20 +48,19 @@ impl Pinger {
                 .map(|at| at.duration_since(sent)),
             Err(_) => None,
         };
-        lock(&self.waiting).remove(&echo);
+        self.waiting.with(|waiting| waiting.remove(&echo));
         round_trip
     }
 
     /// Takes an answer to one of our pings out of the packets for macOS. Returns whether it was one.
     pub fn take_reply(&self, packet: &[u8]) -> bool {
-        let mut waiting = lock(&self.waiting);
-        if waiting.is_empty() {
+        if !self.waiting.any() {
             return false;
         }
         let Some(echo) = icmp::reply(packet).filter(|e| e.id == ID) else {
             return false;
         };
-        match waiting.remove(&echo) {
+        match self.waiting.with(|waiting| waiting.remove(&echo)) {
             Some(answered) => {
                 let _ = answered.send(Instant::now());
                 true
@@ -116,6 +112,6 @@ mod tests {
         // macOS's own pings, and other packets, are left for macOS.
         assert!(!pinger.take_reply(&answer(&request)), "nothing is waiting");
         assert_eq!(pinger.ping(&send, OURS, PEER, wait).await, None);
-        assert!(lock(&pinger.waiting).is_empty());
+        assert!(!pinger.waiting.any());
     }
 }

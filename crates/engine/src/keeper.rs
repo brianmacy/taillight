@@ -160,7 +160,7 @@ impl Keeper {
     }
 
     /// Packets from macOS, as [`Engine::packets_from_os`]. Without an engine they are dropped.
-    pub fn packets_from_os(&self, packets: Vec<Vec<u8>>) {
+    pub fn packets_from_os(&self, packets: &[&[u8]]) {
         self.with_engine(|engine| engine.packets_from_os(packets));
     }
 

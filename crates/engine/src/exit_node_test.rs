@@ -52,10 +52,10 @@ impl Os for Mac {
         Ok(())
     }
 
-    fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), String> {
+    fn write_packets(&self, packets: Vec<Vec<u8>>) -> Result<(), String> {
         let to_mac = self.to_mac.lock().unwrap();
         for packet in packets {
-            to_mac.send(packet.clone()).map_err(|e| e.to_string())?;
+            to_mac.send(packet).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -335,7 +335,7 @@ impl Setup {
         let from = SocketAddr::new(MAC.into(), APP_PORT);
         while self.from_tailnet.try_recv().is_ok() {}
         self.engine
-            .packets_from_os(vec![udp::build(from, INTERNET, word).unwrap()]);
+            .packets_from_os(&[&udp::build(from, INTERNET, word).unwrap()]);
         let until = Instant::now() + Duration::from_secs(1);
         while let Some(left) = until.checked_duration_since(Instant::now()) {
             let Ok(packet) = self.from_tailnet.recv_timeout(left) else {

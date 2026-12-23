@@ -17,6 +17,7 @@ pub mod plan;
 mod portal;
 mod stack;
 mod traffic;
+mod watched;
 
 use std::{
     hash::{Hash, Hasher},
@@ -123,8 +124,8 @@ const SETTLE: Duration = Duration::from_secs(15);
 pub trait Os: Send + Sync + 'static {
     /// Applies the tunnel's network settings; may block until macOS has.
     fn set_settings(&self, settings: &TunnelSettings) -> Result<(), String>;
-    /// Hands packets from the tailnet to macOS.
-    fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), String>;
+    /// Hands packets from the tailnet to macOS, which keeps them as long as it needs: no copy is made of them.
+    fn write_packets(&self, packets: Vec<Vec<u8>>) -> Result<(), String>;
     /// The Mac's own networks, for `local` in the bypass list.
     fn local_networks(&self) -> Result<Vec<IpNet>, String>;
     /// What the Mac's network interfaces have sent and received, for the traffic's graph.
@@ -212,7 +213,7 @@ struct Shared {
     /// When this Mac last sent more than [`BUSY_RATE`] packets a second.
     busy_at: Mutex<tokio::time::Instant>,
     /// The peers' subnet routes, so that what comes from them is not taken for the exit node's.
-    subnet_routes: Mutex<Vec<IpNet>>,
+    subnet_routes: Mutex<Arc<Vec<IpNet>>>,
     /// Packets received from beyond the tailnet and its subnet routes: through the exit node.
     from_beyond: AtomicU64,
     /// Whether the Mac sleeps, and whether its networks are settled.
@@ -294,7 +295,7 @@ impl Shared {
 
     /// Puts packets into the tunnel, and waits while the tailnet's side is full, as Go's reader of a TUN
     /// device does: the packets that come meanwhile wait in macOS's tunnel. See [`Shared::bounded`].
-    async fn send(&self, packets: Vec<Vec<u8>>) -> Result<(), String> {
+    async fn send<P: AsRef<[u8]>>(&self, packets: Vec<P>) -> Result<(), String> {
         let sender = self.sender()?;
         self.bounded(sender.send(packets))
             .await?
@@ -427,7 +428,7 @@ impl Engine {
             failover: Mutex::new(failover::Failover::default()),
             pinger: ping::Pinger::default(),
             busy_at: Mutex::new(tokio::time::Instant::now()),
-            subnet_routes: Mutex::new(Vec::new()),
+            subnet_routes: Mutex::default(),
             from_beyond: AtomicU64::new(0),
             peerapi: Mutex::new(None),
             changing_peerapi: tokio::sync::Mutex::new(()),
@@ -612,56 +613,49 @@ impl Engine {
     /// It waits while the tailnet's side is full, at most [`SEND_WAIT`], so it must not be called from the engine's own
     /// threads: macOS calls it from the queue of its packet flow. A panic would end the extension, and what was blocked
     /// would leave directly until macOS starts it again; [`Faults::guard`] keeps it to these packets.
-    pub fn packets_from_os(&self, packets: Vec<Vec<u8>>) {
+    pub fn packets_from_os(&self, packets: &[&[u8]]) {
         let faults = &self.shared.faults;
         faults.guard(&faults.from_mac, "packets from macOS", || {
             self.pass_from_os(packets);
         });
     }
 
-    fn pass_from_os(&self, packets: Vec<Vec<u8>>) {
+    fn pass_from_os(&self, packets: &[&[u8]]) {
+        use taillight_core::routes::{Header, TCP, UDP, is_beyond};
         let mut for_tailnet = Vec::with_capacity(packets.len());
         // A peer that Tailnet Lock lets reach only the PeerAPI gets nothing of this Mac's apps (#23).
         let peerapi_only = lock(&self.shared.peerapi_only).clone();
-        for packet in packets {
-            if taillight_core::routes::to_one_of(&packet, &peerapi_only) {
-                continue;
-            }
-            // Never into the tailnet: answered here, or dropped if that can't start.
-            if dns_tcp::is_for_magic_dns(&packet) {
-                if let Some(dns_tcp) = self.dns_tcp() {
-                    dns_tcp.take(&packet);
+        let subnets = lock(&self.shared.subnet_routes).clone();
+        let mut exit_node_bytes = 0;
+        for &packet in packets {
+            // Read once; each check below needs what it says, so a packet it can't read passes on as before.
+            if let Some(header) = Header::parse(packet) {
+                if peerapi_only.contains(&header.destination) {
+                    continue;
                 }
-                continue;
-            }
-            match udp::parse(&packet).filter(dns::is_query) {
-                Some(query) => {
-                    let (client, server) = (query.src, query.dst);
-                    let payload = query.payload.to_vec();
-                    let shared = self.shared.clone();
-                    self.runtime.spawn(async move {
-                        let send = |packet| shared.send_or_drop(vec![packet]);
-                        let reply = shared.dns.query(&send, client, server, &payload).await;
-                        if let Some(reply) = reply
-                            && let Err(message) = shared.os.write_packets(&[reply])
-                        {
-                            tracing::warn!(%message, "a DNS answer was not taken");
+                if dns::is_magic_dns(header.destination) {
+                    // Never into the tailnet: answered here, or dropped if that can't start.
+                    if header.protocol == TCP && dns_tcp::is_for_magic_dns(packet) {
+                        if let Some(dns_tcp) = self.dns_tcp() {
+                            dns_tcp.take(packet);
                         }
-                    });
+                        continue;
+                    }
+                    if header.protocol == UDP
+                        && let Some(query) = udp::parse(packet).filter(dns::is_query)
+                    {
+                        self.answer_dns(query.src, query.dst, query.payload.to_vec());
+                        continue;
+                    }
                 }
-                None => for_tailnet.push(packet),
+                if is_beyond(header.destination, &subnets) {
+                    exit_node_bytes += packet.len();
+                }
             }
+            for_tailnet.push(packet);
         }
         if !for_tailnet.is_empty() {
-            let (count, bytes) = (for_tailnet.len(), for_tailnet.iter().map(Vec::len).sum());
-            let exit_node_bytes = {
-                let subnets = lock(&self.shared.subnet_routes);
-                for_tailnet
-                    .iter()
-                    .filter(|p| taillight_core::routes::to_beyond(p, &subnets))
-                    .map(Vec::len)
-                    .sum()
-            };
+            let (count, bytes) = (for_tailnet.len(), for_tailnet.iter().map(|p| p.len()).sum());
             let started = std::time::Instant::now();
             let sent = self.runtime.block_on(self.shared.send(for_tailnet));
             let took = started.elapsed();
@@ -674,6 +668,20 @@ impl Engine {
                 tracing::debug!(%message, "packets from macOS were not taken");
             }
         }
+    }
+
+    /// Answers a DNS query from macOS in the background: `client` asked `server`.
+    fn answer_dns(&self, client: SocketAddr, server: SocketAddr, payload: Vec<u8>) {
+        let shared = self.shared.clone();
+        self.runtime.spawn(async move {
+            let send = |packet| shared.send_or_drop(vec![packet]);
+            let reply = shared.dns.query(&send, client, server, &payload).await;
+            if let Some(reply) = reply
+                && let Err(message) = shared.os.write_packets(vec![reply])
+            {
+                tracing::warn!(%message, "a DNS answer was not taken");
+            }
+        });
     }
 
     /// MagicDNS over TCP, started if it doesn't run.
@@ -694,7 +702,7 @@ impl Engine {
         let weak = Arc::downgrade(&self.shared);
         let out = move |packet: Vec<u8>| {
             if let Some(shared) = weak.upgrade()
-                && let Err(message) = shared.os.write_packets(&[packet])
+                && let Err(message) = shared.os.write_packets(vec![packet])
             {
                 tracing::debug!(%message, "a packet of MagicDNS over TCP was not taken");
             }
@@ -1113,42 +1121,51 @@ async fn report_changes(shared: Arc<Shared>) {
 
 /// Packets from the tailnet: those for the engine's own parts go there, the rest to macOS.
 fn pass_to_os(shared: &Shared, mut packets: Vec<Vec<u8>>) {
+    use taillight_core::routes::{Header, ICMP, TCP, UDP, is_beyond, is_host_scoped};
     let peerapi = lock(&shared.peerapi).clone();
     let peerapi_only = lock(&shared.peerapi_only).clone();
+    let subnets = lock(&shared.subnet_routes).clone();
+    let (mut beyond, mut exit_node_bytes) = (0, 0);
     packets.retain(|packet| {
-        !shared.dns.take_reply(packet)
-                    && !shared.dns.doh.take(packet)
-                    && !shared.pinger.take_reply(packet)
-                    && !peerapi.as_ref().is_some_and(|api| api.take(packet))
-                    // Beyond the PeerAPI, a peer that Tailnet Lock lets reach only that reaches nothing of this Mac.
-                    && !taillight_core::routes::from_one_of(packet, &peerapi_only)
-                    // No device sends from this Mac's own loopback, link-local, multicast or broadcast addresses.
-                    && !taillight_core::routes::from_host_scoped(packet)
+        // Read once; each taker is asked only for its own protocol, and checks without a lock whether it waits.
+        let header = Header::parse(packet);
+        let protocol = header.map(|h| h.protocol);
+        let taken = match protocol {
+            Some(UDP) => shared.dns.take_reply(packet),
+            Some(TCP) => {
+                shared.dns.doh.take(packet) || peerapi.as_ref().is_some_and(|api| api.take(packet))
+            }
+            Some(ICMP) => shared.pinger.take_reply(packet),
+            _ => false,
+        };
+        let Some(header) = header.filter(|_| !taken) else {
+            return !taken;
+        };
+        // Beyond the PeerAPI, a peer that Tailnet Lock lets reach only that reaches nothing of this Mac. No device
+        // sends from this Mac's own loopback, link-local, multicast or broadcast addresses.
+        if peerapi_only.contains(&header.source) || is_host_scoped(header.source) {
+            return false;
+        }
+        if is_beyond(header.source, &subnets) {
+            beyond += 1;
+            exit_node_bytes += packet.len();
+        }
+        true
     });
     if packets.is_empty() {
         return;
     }
-    let (beyond, exit_node_bytes) = {
-        let subnets = lock(&shared.subnet_routes);
-        packets
-            .iter()
-            .filter(|p| taillight_core::routes::from_beyond(p, &subnets))
-            .fold((0, 0), |(n, bytes), p| (n + 1, bytes + p.len()))
-    };
     shared
         .from_beyond
         .fetch_add(beyond as u64, Ordering::Relaxed);
-    let bytes = packets.iter().map(Vec::len).sum();
+    let (count, bytes) = (packets.len(), packets.iter().map(Vec::len).sum());
     let started = std::time::Instant::now();
-    let written = shared.os.write_packets(&packets);
+    let written = shared.os.write_packets(packets);
     let took = started.elapsed();
-    shared.traffic.to_mac.record(
-        packets.len(),
-        bytes,
-        exit_node_bytes,
-        took,
-        written.is_err(),
-    );
+    shared
+        .traffic
+        .to_mac
+        .record(count, bytes, exit_node_bytes, took, written.is_err());
     shared.traffic.moved();
     if let Err(message) = written {
         tracing::warn!(%message, "packets for macOS were not taken");
@@ -1809,7 +1826,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         .filter(|p| p.device.unsigned_peer_api_only)
         .flat_map(|p| [IpAddr::V4(p.device.ipv4), IpAddr::V6(p.device.ipv6)])
         .collect();
-    *lock(&shared.subnet_routes) = plan::used_subnet_routes(&peers);
+    *lock(&shared.subnet_routes) = Arc::new(plan::used_subnet_routes(&peers));
     let plan = plan::plan(
         &settings,
         &choice,
@@ -2046,6 +2063,13 @@ fn peer(node: &NodeInfo) -> Peer {
     }
 }
 
+/// Counts the allocations of the tests that ask, as `allocations_test` does.
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: taillight_mac_sys::counting_alloc::Counting =
+    taillight_mac_sys::counting_alloc::Counting;
+#[cfg(test)]
+mod allocations_test;
 #[cfg(test)]
 mod exit_node_test;
 #[cfg(test)]

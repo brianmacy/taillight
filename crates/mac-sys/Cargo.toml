@@ -27,6 +27,10 @@ thiserror.workspace = true
 [build-dependencies]
 cc.workspace = true
 
+[features]
+# For tests that hold a path to its budget of allocations: `counting_alloc`.
+counting-alloc = []
+
 # As for the whole workspace, except that unsafe code is allowed here.
 [lints.rust]
 missing_docs = "warn"

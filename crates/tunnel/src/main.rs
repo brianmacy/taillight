@@ -58,7 +58,7 @@ impl Os for MacOs {
         self.0.set_settings(settings)
     }
 
-    fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), String> {
+    fn write_packets(&self, packets: Vec<Vec<u8>>) -> Result<(), String> {
         self.0.write_packets(packets)
     }
 
@@ -181,7 +181,7 @@ impl TunnelHandler for Handler {
         self.0.wake();
     }
 
-    fn packets_from_os(&self, packets: Vec<Vec<u8>>) {
+    fn packets_from_os(&self, packets: &[&[u8]]) {
         self.0.packets_from_os(packets);
     }
 }

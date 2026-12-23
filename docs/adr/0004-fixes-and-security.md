@@ -40,7 +40,7 @@ the day plus them.
 |---|---|---|
 | **Local control interface** | a LocalAPI that local programs reach | no control from outside. The menu and the CLI reach the tunnel through `sendProviderMessage`, which macOS allows only to our signed app. Other apps of the same Developer ID team (Porthole) may only *read* the status, over the extension's Mach service: both ends check the other's code signature, and every other request is refused |
 | **The extension** | not sandboxed (as far as we know) | sandboxed: network and its own container only, see [ADR 0001](0001-packet-tunnel-system-extension.md#signing-and-entitlements) |
-| **The node's keys** | the Keychain | a file of mode 0600 in the extension's container, owned by root, written in one step (fork `atomic-key-file`). On a Mac with FileVault it is encrypted at rest, and Time Machine leaves it out. Moving it into the Keychain is a later change, see below |
+| **The node's keys** | the Keychain | the Keychain too, since 2026-12-21: one item in the System keychain, which the tunnel uses as a system extension running as root; a `keys.json` of mode 0600 left from before is moved into it and removed ([ADR 0012](0012-keys-in-the-keychain.md)). Until then a file of mode 0600 in the extension's container, owned by root, written in one step (fork `atomic-key-file`) |
 | **Telemetry** | logs and metrics to Tailscale | none: no log upload, no posture, no metrics |
 | **Logs** | its own files | `os_log` under `com.brianmacy.taillight`. No keys, no auth URLs with tokens, no packet contents. No names of files or of who sent them: where one helps to find a fault, as when a file could not be saved, it goes into a private part of the line, which macOS shows as `<private>`. The rest of each line is public, so that a fault can be found on a Mac without a logging profile. Addresses of peers at debug level only |
 | **Code** | Go and Swift | Rust; `unsafe` only in `mac-sys`, each block with `// SAFETY:` |
@@ -50,9 +50,9 @@ the day plus them.
 
 ## Not chosen
 
-- **The Keychain for the node's keys now:** a sandboxed system extension running as root uses the System keychain, which needs
-  more of the Security framework in `mac-sys` and a test on both Macs. The file is what Porthole's host uses today. It comes after
-  the MacBook's soak, with its own test.
+- **The Keychain for the node's keys at first:** a sandboxed system extension running as root uses the System keychain, which needed
+  more of the Security framework in `mac-sys` and a test on both Macs. It came later, with its own test:
+  [ADR 0012](0012-keys-in-the-keychain.md) (2026-12-21).
 - **Pinning the address family or interface** of the fork's sockets: the fork already sends from one fixed port; macOS keeps a packet
   tunnel's own sockets out of the tunnel.
 
@@ -60,7 +60,8 @@ the day plus them.
 
 Post-quantum-only was claimed but not on (fixed, above), the local interface row missed the read-only status service, and the
 dependency checks are not set up yet. The rest holds: `unsafe` only in `mac-sys`; the extension's entitlements have the sandbox;
-no log line has a URL or a key; no telemetry; the key file is written in one step with mode 0600 (fork `atomic-key-file`).
+no log line has a URL or a key; no telemetry; the key file is written in one step with mode 0600 (fork `atomic-key-file`). (The keys
+have been in the Keychain since 2026-12-21, ADR 0012.)
 
 ## Tailnet Lock
 

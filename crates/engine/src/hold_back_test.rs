@@ -52,7 +52,7 @@ impl Os for Mac {
         Ok(())
     }
 
-    fn write_packets(&self, _: &[Vec<u8>]) -> Result<(), String> {
+    fn write_packets(&self, _: Vec<Vec<u8>>) -> Result<(), String> {
         Ok(())
     }
 

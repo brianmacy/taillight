@@ -65,8 +65,9 @@ pub trait TunnelHandler: Send + Sync + 'static {
     fn sleep(&self);
     /// The Mac woke up.
     fn wake(&self);
-    /// Packets that macOS sent into the tunnel, each a whole IP packet.
-    fn packets_from_os(&self, packets: Vec<Vec<u8>>);
+    /// Packets that macOS sent into the tunnel, each a whole IP packet, borrowed from macOS for the call: what is kept
+    /// is copied.
+    fn packets_from_os(&self, packets: &[&[u8]]);
 }
 
 static HANDLER: OnceLock<Box<dyn TunnelHandler>> = OnceLock::new();
@@ -203,24 +204,17 @@ impl Tunnel {
             .map_err(|message| format!("macOS refused the tunnel's network settings: {message}"))
     }
 
-    /// Hands IP packets to macOS. Packets that are not IPv4 or IPv6 are left out and counted in the error.
+    /// Hands IP packets to macOS, without copying them: each `NSData` takes its `Vec`, and frees it when macOS lets
+    /// go. Packets that are not IPv4 or IPv6 are left out and counted in the error.
     ///
     /// Called from the engine's threads, which never end and have no autorelease pool: as for
     /// [`Tunnel::set_settings`], one is made for each call, or the memory grows with the traffic.
-    pub fn write_packets<P: AsRef<[u8]>>(&self, packets: &[P]) -> Result<(), String> {
+    pub fn write_packets(&self, packets: Vec<Vec<u8>>) -> Result<(), String> {
         autoreleasepool(|_| self.write(packets))
     }
 
-    fn write<P: AsRef<[u8]>>(&self, packets: &[P]) -> Result<(), String> {
-        let mut data = Vec::with_capacity(packets.len());
-        let mut families = Vec::with_capacity(packets.len());
-        for packet in packets.iter().map(AsRef::as_ref) {
-            if let Some(family) = family(packet) {
-                data.push(NSData::with_bytes(packet));
-                families.push(NSNumber::new_i32(family));
-            }
-        }
-        let skipped = packets.len() - data.len();
+    fn write(&self, packets: Vec<Vec<u8>>) -> Result<(), String> {
+        let (data, families, skipped) = for_macos(packets);
         if !data.is_empty() {
             // SAFETY: the packet flow belongs to the provider, and both arrays are as long as each other.
             let written = unsafe {
@@ -240,11 +234,37 @@ impl Tunnel {
     }
 }
 
-/// The address family macOS wants with a packet, from its IP version.
-fn family(packet: &[u8]) -> Option<i32> {
+/// The packets as macOS takes them, each `NSData` over the packet's own buffer, with their families; and how many were
+/// left out as not IP.
+fn for_macos(packets: Vec<Vec<u8>>) -> (Vec<Retained<NSData>>, Vec<Retained<NSNumber>>, usize) {
+    let mut data = Vec::with_capacity(packets.len());
+    let mut families = Vec::with_capacity(packets.len());
+    let mut skipped = 0;
+    for packet in packets {
+        match family(&packet) {
+            Some(family) => {
+                data.push(NSData::from_vec(packet));
+                families.push(family.clone());
+            }
+            None => skipped += 1,
+        }
+    }
+    (data, families, skipped)
+}
+
+/// The address family macOS wants with a packet, from its IP version: one of two numbers made once, not one per
+/// packet.
+fn family(packet: &[u8]) -> Option<&'static Retained<NSNumber>> {
+    static FAMILIES: OnceLock<[Retained<NSNumber>; 2]> = OnceLock::new();
+    let [v4, v6] = FAMILIES.get_or_init(|| {
+        [
+            NSNumber::new_i32(libc::AF_INET),
+            NSNumber::new_i32(libc::AF_INET6),
+        ]
+    });
     match packet.first()? >> 4 {
-        4 => Some(libc::AF_INET),
-        6 => Some(libc::AF_INET6),
+        4 => Some(v4),
+        6 => Some(v6),
         _ => None,
     }
 }
@@ -269,9 +289,14 @@ fn read_next(tunnel: Tunnel) {
         move |packets: NonNull<NSArray<NSData>>, _: NonNull<NSArray<NSNumber>>| {
             // SAFETY: macOS passes a valid array for the duration of the call.
             let packets = unsafe { packets.as_ref() };
-            let packets = packets.iter().map(|p| p.to_vec()).collect();
+            // SAFETY: macOS's array and its packets, immutable data, live for the call and nothing changes them;
+            // the slices go no further than the handler's call.
+            let packets: Vec<&[u8]> = unsafe { packets.iter_unchecked() }
+                // SAFETY: as above.
+                .map(|p| unsafe { p.as_bytes_unchecked() })
+                .collect();
             if let Some(handler) = HANDLER.get() {
-                handler.packets_from_os(packets);
+                handler.packets_from_os(&packets);
             }
             read_next(next.clone());
         },
@@ -332,14 +357,82 @@ pub fn mach_service_name() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        sync::atomic::AtomicUsize,
+    };
+
     use super::*;
+
+    /// The system's allocator, counting how often the buffer at [`WATCHED`] is freed.
+    struct Watching;
+
+    static WATCHED: AtomicUsize = AtomicUsize::new(0);
+    static FREED: AtomicUsize = AtomicUsize::new(0);
+
+    // SAFETY: every call goes to the system allocator with its own arguments; the counting reads only the address.
+    unsafe impl GlobalAlloc for Watching {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: as the caller promises for `layout`.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            if ptr as usize == WATCHED.load(Ordering::SeqCst) {
+                FREED.fetch_add(1, Ordering::SeqCst);
+            }
+            // SAFETY: `ptr` came from `alloc` with `layout`, as the caller promises.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Watching = Watching;
+
+    /// A packet for macOS is not copied: its `NSData` reads the packet's own buffer, which stays as it was while
+    /// macOS holds it, and is freed once, when macOS lets go.
+    #[test]
+    fn a_packet_for_macos_is_not_copied_and_is_freed_once() {
+        let packet: Vec<u8> = (0..1280u32).map(|i| 0x40 | (i % 7) as u8).collect();
+        let (buffer, expected) = (packet.as_ptr(), packet.clone());
+        WATCHED.store(buffer as usize, Ordering::SeqCst);
+        let (mut data, families, skipped) = for_macos(vec![packet, vec![0x00]]);
+        assert_eq!((data.len(), families.len(), skipped), (1, 1, 1));
+        // SAFETY: nothing writes to this data, which is not mutable.
+        let bytes = unsafe { data[0].as_bytes_unchecked() };
+        assert!(std::ptr::eq(bytes.as_ptr(), buffer));
+
+        // macOS keeps it (one more reference), while the engine's own goes, and memory is used meanwhile.
+        let held = data.pop().unwrap();
+        drop((data, families));
+        let busy: Vec<Vec<u8>> = (0..64).map(|i| vec![i; 1280]).collect();
+        assert_eq!(
+            FREED.load(Ordering::SeqCst),
+            0,
+            "freed while macOS holds it"
+        );
+        // SAFETY: as above.
+        assert_eq!(unsafe { held.as_bytes_unchecked() }, &expected[..]);
+        drop(busy);
+
+        drop(held);
+        let freed = FREED.load(Ordering::SeqCst);
+        WATCHED.store(0, Ordering::SeqCst);
+        assert_eq!(freed, 1);
+    }
 
     #[test]
     fn packets_get_their_family_from_the_version() {
-        assert_eq!(family(&[0x45, 0, 0, 20]), Some(libc::AF_INET));
-        assert_eq!(family(&[0x60, 0, 0, 0]), Some(libc::AF_INET6));
-        assert_eq!(family(&[0x00]), None);
-        assert_eq!(family(&[]), None);
+        let number = |packet: &[u8]| family(packet).map(|n| n.as_i32());
+        assert_eq!(number(&[0x45, 0, 0, 20]), Some(libc::AF_INET));
+        assert_eq!(number(&[0x60, 0, 0, 0]), Some(libc::AF_INET6));
+        assert_eq!(number(&[0x00]), None);
+        assert_eq!(number(&[]), None);
+        // The same two each time.
+        assert!(std::ptr::eq(
+            family(&[0x45]).unwrap(),
+            family(&[0x46]).unwrap()
+        ));
     }
 
     #[test]

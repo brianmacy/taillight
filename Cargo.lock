@@ -2631,6 +2631,7 @@ dependencies = [
  "serde_json",
  "simple-dns",
  "taillight-core 0.1.6",
+ "taillight-mac-sys",
  "taillight-taildrop",
  "tailscale",
  "tempfile",

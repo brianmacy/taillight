@@ -17,6 +17,54 @@ pub const TAILNET_V6: Ipv6Net =
         Err(_) => panic!("valid prefix"),
     };
 
+/// The IP protocol numbers the engine looks at.
+pub const ICMP: u8 = 1;
+/// TCP.
+pub const TCP: u8 = 6;
+/// UDP.
+pub const UDP: u8 = 17;
+
+/// What the engine's filters read of an IP packet, read once: its protocol (IPv6's next header, without following
+/// extension headers) and its addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Header {
+    /// The protocol number: [`ICMP`], [`TCP`], [`UDP`] or another.
+    pub protocol: u8,
+    /// Where it comes from.
+    pub source: IpAddr,
+    /// Where it goes.
+    pub destination: IpAddr,
+}
+
+impl Header {
+    /// The header of an IPv4 or IPv6 packet; `None` for anything shorter than its fixed header, or another version.
+    pub fn parse(packet: &[u8]) -> Option<Header> {
+        match packet.first()? >> 4 {
+            4 if packet.len() >= 20 => Some(Header {
+                protocol: packet[9],
+                source: Ipv4Addr::from(<[u8; 4]>::try_from(&packet[12..16]).ok()?).into(),
+                destination: Ipv4Addr::from(<[u8; 4]>::try_from(&packet[16..20]).ok()?).into(),
+            }),
+            6 if packet.len() >= 40 => Some(Header {
+                protocol: packet[6],
+                source: Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).ok()?).into(),
+                destination: Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).ok()?).into(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `address` is beyond the tailnet and its subnet routes, as [`from_beyond`] and [`to_beyond`] ask.
+pub fn is_beyond(address: IpAddr, subnet_routes: &[IpNet]) -> bool {
+    beyond(address, subnet_routes)
+}
+
+/// Whether `address` is only ever this Mac's own, as [`from_host_scoped`] asks.
+pub fn is_host_scoped(address: IpAddr) -> bool {
+    HOST_SCOPED.iter().any(|net| net.contains(&address))
+}
+
 /// Whether an IP packet came from beyond the tailnet and its subnet routes: while an exit node is
 /// in use, only the exit node can have sent it, so it shows the node forwards (ADR 0007).
 pub fn from_beyond(packet: &[u8], subnet_routes: &[IpNet]) -> bool {
@@ -31,7 +79,7 @@ pub fn to_beyond(packet: &[u8], subnet_routes: &[IpNet]) -> bool {
 /// Whether an IP packet claims to come from an address that is only ever this Mac's own (see [`HOST_SCOPED`]). No
 /// device on the tailnet sends from one, so such a packet out of the tunnel is not let in.
 pub fn from_host_scoped(packet: &[u8]) -> bool {
-    address(packet, 12, 8).is_some_and(|source| HOST_SCOPED.iter().any(|net| net.contains(&source)))
+    address(packet, 12, 8).is_some_and(is_host_scoped)
 }
 
 /// Whether another device's subnet route may carry this Mac's traffic: not one inside [`HOST_SCOPED`]. macOS would
@@ -274,6 +322,33 @@ mod tests {
         ));
         assert!(!from_beyond(&[0x45, 0, 0], &subnets));
         assert!(!from_beyond(&[], &subnets));
+    }
+
+    #[test]
+    fn a_header_is_read_once_with_what_the_packet_says() {
+        let from = "100.64.0.2:4242".parse().unwrap();
+        let to = "100.64.0.1:5353".parse().unwrap();
+        let udp = crate::udp::build(from, to, b"x").unwrap();
+        assert_eq!(
+            Header::parse(&udp),
+            Some(Header {
+                protocol: UDP,
+                source: from.ip(),
+                destination: to.ip(),
+            })
+        );
+        let mut v6 = vec![0x60; 40];
+        v6[6] = TCP;
+        v6[8..24].copy_from_slice(&"fd7a:115c:a1e0::2".parse::<Ipv6Addr>().unwrap().octets());
+        v6[24..40].copy_from_slice(&"2620:fe::fe".parse::<Ipv6Addr>().unwrap().octets());
+        let header = Header::parse(&v6).unwrap();
+        assert_eq!(header.protocol, TCP);
+        assert!(!is_beyond(header.source, &[]));
+        assert!(is_beyond(header.destination, &[]));
+        // The same answers as the packet's own checks, which need the same length.
+        assert_eq!(Header::parse(&[0x45, 0, 0]), None);
+        assert_eq!(Header::parse(&[0x75; 40]), None);
+        assert_eq!(Header::parse(&[]), None);
     }
 
     #[test]
