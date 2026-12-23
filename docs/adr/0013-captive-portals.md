@@ -34,10 +34,16 @@ The aim is to notice the portal, say so plainly, and give a deliberate way to si
   every 30 s.
 - **The check:** the tunnel extension fetches `http://captive.apple.com/hotspot-detect.html` with a 3 s timeout, and
   reads at most 64 KiB of the reply.
-  - **The name:** resolved by the network's own DNS server, which the tunnel reads from macOS's settings for the primary
-    network service (`State:/Network/Service/<id>/DNS`). The server and the answer must both be outside the tunnel's
-    routes.
-  - **The fetch:** goes outside the tunnel, as the bypass list's traffic does.
+  - **The name:** resolved by the network's own DNS server, which the tunnel reads from macOS's settings
+    (`State:/Network/Service/<id>/DNS`) for the primary network service. With the default routes in the tunnel macOS
+    may name the tunnel itself as primary, so then the first service in the user's order
+    (`Setup:/Network/Global/IPv4`'s `ServiceOrder`) that is up on an interface other than a tunnel, for IPv4 or IPv6,
+    and has DNS servers, is taken instead. If none is found the tunnel logs it and checks nothing. The server and the
+    answer must both be outside the tunnel's routes.
+  - **The fetch:** goes outside the tunnel, as the bypass list's traffic does. What has arrived when the time is up
+    counts: a portal that answers but keeps the connection open is still a portal; no bytes at all is no answer.
+  - **Time:** each step has `CHECK_TIMEOUT`, 3 s; a check during a window also ends at the window's end, so `block`
+    comes back on time whatever the network does.
 - **The results:**
   - **Portal:** any reply other than Apple's `Success` page, such as a redirect or other HTML.
   - **No portal:** Apple's page as expected. The internet is open, so the exit node's failure is something else, and
@@ -45,7 +51,9 @@ The aim is to notice the portal, say so plainly, and give a deliberate way to si
   - **Nothing can be said:** no answer, or an answer outside the bypass list. Nothing changes.
 - **If the user took Apple's ranges off the bypass list,** nothing is resolved or fetched outside the tunnel by itself.
   The menu says "No internet through the exit node. This network may want a sign-in", and offers *Check This Network*.
-  That click runs the same check once.
+  That click runs the same check once, as a task of its own: the request is answered at once, so that a stop or a
+  restart of the engine never waits for the network, and the status says how it went (`portal_check`: checking,
+  portal, open, no answer). The app waits on the status for up to 10 s.
 - **A private answer is a portal.** Apple's host is never on a private, link-local, CGNAT, loopback or documentation
   address. An answer there is the network's own, as portals give, so it counts as a portal and is never connected to:
   a hostile network can't point the check at a device of its LAN.
