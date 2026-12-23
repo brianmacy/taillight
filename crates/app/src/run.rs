@@ -10,7 +10,7 @@ use std::{
 
 use taillight_core::{
     Settings,
-    ipc::{self, Device, Request, Response, State, Status},
+    ipc::{self, Request, Response, State, Status},
     layer::{self, Layer},
     login_offer, taildrop,
     traffic::Sample,
@@ -72,7 +72,7 @@ fn execute(command: Command) -> Result<(), String> {
         Command::Ip(device) => {
             let status = ask_status(&connected()?)?;
             let device = match &device {
-                Some(name) => Some(find(&status, name)?),
+                Some(name) => Some(cli::find(&status, name)?),
                 None => status.this_device.as_ref(),
             };
             let device = device.ok_or("this Mac has no addresses yet")?;
@@ -81,7 +81,7 @@ fn execute(command: Command) -> Result<(), String> {
         }
         Command::Whois { who, json } => {
             let status = ask_status(&connected()?)?;
-            let device = find(&status, &who)?;
+            let device = cli::find(&status, &who)?;
             let user = status.owner(device).filter(|_| !device.tagged);
             if json {
                 print_json(&serde_json::json!({ "device": device, "user": user }))
@@ -327,7 +327,7 @@ pub(crate) fn send_files(
     target: &str,
     files: &[PathBuf],
 ) -> Result<Vec<Result<u64, String>>, String> {
-    let device = taildrop::find_target(status, target)
+    let device = taildrop::find_target(status, target)?
         .ok_or_else(|| format!("{target} can't take files now: see `taillight file targets`"))?;
     let port = device.peerapi_port.ok_or("no PeerAPI")?;
     let address = std::net::SocketAddr::from((device.ipv4, port));
@@ -393,16 +393,12 @@ fn print_json(value: &impl serde::Serialize) -> Result<(), String> {
     Ok(())
 }
 
-fn find<'a>(status: &'a Status, who: &str) -> Result<&'a Device, String> {
-    cli::find(status, who).ok_or_else(|| format!("no device of the tailnet is {who}"))
-}
-
 /// Pings a device until the way to it is direct, as `tailscale ping`: the first pings have the two devices look
 /// for a direct way.
 fn ping(who: &str) -> Result<(), String> {
     let manager = connected()?;
     let status = ask_status(&manager)?;
-    let device = find(&status, who)?;
+    let device = cli::find(&status, who)?;
     let request = Request::Ping {
         address: device.ipv4,
     };

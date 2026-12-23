@@ -254,11 +254,30 @@ impl TailnetLock {
     }
 }
 
+/// The one of `devices` that `name` means: its MagicDNS name or one of its addresses, else its short name. A short
+/// name that several have, as one that another tailnet shares may, means none of them, and the error says so.
+pub fn find_device<'a>(
+    devices: impl Iterator<Item = &'a Device> + Clone,
+    name: &str,
+) -> Result<Option<&'a Device>, String> {
+    if let Some(device) = devices.clone().find(|device| device.is_exactly(name)) {
+        return Ok(Some(device));
+    }
+    let name = name.trim_end_matches('.');
+    let mut short = devices.filter(|device| device.name.eq_ignore_ascii_case(name));
+    match (short.next(), short.next()) {
+        (Some(_), Some(_)) => Err(format!(
+            "{name} is the name of several devices: use the full name"
+        )),
+        (found, _) => Ok(found),
+    }
+}
+
 impl Status {
-    /// The device called `name`, this Mac included: its name, its MagicDNS name or one of its addresses.
-    pub fn find_device(&self, name: &str) -> Option<&Device> {
-        let mut devices = self.this_device.iter().chain(&self.peers);
-        devices.find(|device| device.is_called(name))
+    /// The device called `name`, this Mac included, as [`find_device`].
+    pub fn find_device(&self, name: &str) -> Result<&Device, String> {
+        find_device(self.this_device.iter().chain(&self.peers), name)
+            .and_then(|found| found.ok_or_else(|| format!("no device of the tailnet is {name}")))
     }
 
     /// How the settings name `device` as the exit node: by its short name, or the full one if another has the same.
@@ -408,11 +427,10 @@ impl Device {
         self.exit_node_option && !self.unsigned_peer_api_only
     }
 
-    /// Whether `name` is its name, its MagicDNS name or one of its addresses.
-    pub fn is_called(&self, name: &str) -> bool {
+    /// Whether `name` is its MagicDNS name or one of its addresses, which no other device has.
+    fn is_exactly(&self, name: &str) -> bool {
         let name = name.trim_end_matches('.');
-        self.name.eq_ignore_ascii_case(name)
-            || self.dns_name.eq_ignore_ascii_case(name)
+        self.dns_name.eq_ignore_ascii_case(name)
             || name.parse() == Ok(self.ipv4)
             || name.parse() == Ok(self.ipv6)
     }
@@ -541,6 +559,38 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, IpcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_name_of_several_devices_means_none_of_them() {
+        let device = |name: &str, dns_name: &str, last: u8| Device {
+            name: name.into(),
+            dns_name: dns_name.into(),
+            ipv4: Ipv4Addr::new(100, 64, 0, last),
+            ..Device::default()
+        };
+        let status = Status {
+            peers: vec![
+                // Shared by another tailnet, and first in the list.
+                device("mini", "mini.other.ts.net", 7),
+                device("mini", "mini.example.ts.net", 2),
+                device("nas", "nas.example.ts.net", 3),
+            ],
+            ..Status::default()
+        };
+        let error = status.find_device("Mini").unwrap_err();
+        assert!(error.contains("several devices"), "{error}");
+        for (name, last) in [
+            ("mini.example.ts.net.", 2),
+            ("100.64.0.2", 2),
+            ("mini.other.ts.net", 7),
+            ("NAS", 3),
+        ] {
+            let found = status.find_device(name).unwrap();
+            assert_eq!(found.ipv4.octets()[3], last, "{name}");
+        }
+        let error = status.find_device("pi").unwrap_err();
+        assert_eq!(error, "no device of the tailnet is pi");
+    }
 
     #[test]
     fn a_peer_that_may_reach_only_the_peerapi_offers_no_exit_node() {
@@ -733,7 +783,7 @@ mod tests {
             assert_eq!(status.find_device(name).unwrap().name, "mini", "{name}");
         }
         assert_eq!(status.find_device("100.64.0.1").unwrap().name, "macbook");
-        assert_eq!(status.find_device("min"), None);
+        assert!(status.find_device("min").is_err());
         let owner = |name| status.owner(status.find_device(name).unwrap());
         assert_eq!(owner("mini").unwrap().login_name, "me@example.com");
         assert_eq!(owner("macbook"), None);

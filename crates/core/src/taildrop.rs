@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::ipc::{Device, Status};
+use crate::ipc::{self, Device, Status};
 
 /// The suffix of a file while it arrives.
 pub const PARTIAL: &str = ".partial";
@@ -82,10 +82,9 @@ pub fn targets(status: &Status) -> Vec<&Device> {
         .collect()
 }
 
-/// The device `name` names among the targets: its short name, its full name, or an address.
-pub fn find_target<'a>(status: &'a Status, name: &str) -> Option<&'a Device> {
-    let mut targets = targets(status).into_iter();
-    targets.find(|device| device.is_called(name))
+/// The device `name` names among the targets, as [`ipc::find_device`].
+pub fn find_target<'a>(status: &'a Status, name: &str) -> Result<Option<&'a Device>, String> {
+    ipc::find_device(targets(status).into_iter(), name)
 }
 
 #[cfg(test)]
@@ -197,12 +196,18 @@ mod tests {
             targets(status).iter().map(|d| d.name.clone()).collect()
         };
         assert_eq!(names(&status), ["phone"]);
-        assert_eq!(find_target(&status, "PHONE").unwrap().name, "phone");
         assert_eq!(
-            find_target(&status, "phone.example.ts.net.").unwrap().name,
+            find_target(&status, "PHONE").unwrap().unwrap().name,
             "phone"
         );
-        assert!(find_target(&status, "theirs").is_none());
+        assert_eq!(
+            find_target(&status, "phone.example.ts.net.")
+                .unwrap()
+                .unwrap()
+                .name,
+            "phone"
+        );
+        assert_eq!(find_target(&status, "theirs"), Ok(None));
         status.taildrop = false;
         assert!(names(&status).is_empty());
     }
