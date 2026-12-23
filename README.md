@@ -8,6 +8,16 @@ for Apple silicon Macs with macOS 26 or newer. Quit and remove Tailscale's own a
 Taillight to Applications, open it, and choose *Install* in its menu. What is still missing is in the
 [list of capabilities](docs/adr/0002-parity.md).
 
+Or with Homebrew, then open Taillight and choose *Install* in its menu:
+
+```sh
+brew tap brianmacy/tap
+brew trust brianmacy/tap
+brew install --cask brianmacy/tap/taillight
+```
+
+Installs the same notarized build as the release; Taillight still updates itself.
+
 ## What it adds
 
 - **The fork's fixes:** a peer that macOS's firewall blocks is repaired alone, instead of every peer stalling; WireGuard only with
