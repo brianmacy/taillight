@@ -1687,6 +1687,8 @@ fn peer(node: &NodeInfo) -> Peer {
 }
 
 #[cfg(test)]
+mod exit_node_test;
+#[cfg(test)]
 mod full_path_test;
 
 #[cfg(test)]

@@ -19,12 +19,12 @@ it is known only from reading Go's code, that is said.
 
 | # | Behaviour | Pass mark | Evidence | Go's client | Status |
 |---|---|---|---|---|---|
-| 1 | **Fail-over** when the node in use stops forwarding but stays in the netmap | traffic through the next node within 10 s (aim 5 s) | Live: build 61, 2026-12-17 06:16 ET, 12 s; build 64, 11:56 ET, **9 s** (outage: `iptables -I OUTPUT -j DROP` in the node's container). Tests: `fail_over_in_place_then_fail_back`, `a_broken_exit_node_is_noticed_within_seconds` | No fail-over: a named exit node is used until the user changes it. `auto:any` looks again only when the netmap or the network changes (code reading, ADR 0007). Not measured | proven |
-| 2 | **Fail-over** when the node goes away (`tailscale down`) | as 1 | Live: build 59, 2026-12-16, **5 s** | as 1 | proven |
-| 3 | **Fail-back** to the preferred node | back within 90 s of it working again, with no failed requests | Live: build 61, 83 s, HTTP 200 throughout; build 64, **60 s**. Tests: `fail_over_in_place_then_fail_back`, `a_node_that_fails_again_waits_longer` | No preference list | proven |
+| 1 | **Fail-over** when the node in use stops forwarding but stays in the netmap | traffic through the next node within 10 s (aim 5 s) | Live: build 61, 2026-12-17 06:16 ET, 12 s; build 64, 11:56 ET, **9 s** (outage: `iptables -I OUTPUT -j DROP` in the node's container). Tests: end to end, `an_exit_node_that_stops_forwarding_is_left_and_taken_back` (6.0 s), and `fail_over_in_place_then_fail_back`, `a_broken_exit_node_is_noticed_within_seconds` | No fail-over: a named exit node is used until the user changes it. `auto:any` looks again only when the netmap or the network changes (code reading, ADR 0007). Not measured | proven |
+| 2 | **Fail-over** when the node goes away (`tailscale down`) | as 1 | Live: build 59, 2026-12-16, **5 s**. Test: end to end, `an_exit_node_that_goes_away_is_left` (6.0 s) | as 1 | proven |
+| 3 | **Fail-back** to the preferred node | back within 90 s of it working again, with no failed requests | Live: build 61, 83 s, HTTP 200 throughout; build 64, **60 s**. Tests: end to end, `an_exit_node_that_stops_forwarding_is_left_and_taken_back` (64 s, no packet lost while waiting); `fail_over_in_place_then_fail_back`, `a_node_that_fails_again_waits_longer` | No preference list | proven |
 | 4 | A node that **answers pings but forwards nothing** (a node whose kernel can't forward) | failed within 10 s; `block` holds meanwhile | Live: builds 54 and 55, 2026-12-16, about 6 s, no request got through. Tests: `a_node_that_pings_well_but_does_not_forward_is_not_taken_again_and_again` | Checks nothing about forwarding, so it keeps such a node (code reading). Not measured | proven |
-| 5 | **Both nodes down, `block`** | nothing leaves outside the tunnel; the first node back is used without the user | Tests: `both_nodes_fail_in_use_then_it_blocks_or_goes_direct_and_recovers`, `none_healthy_blocks_or_goes_direct`, `nothing_leaks_while_an_exit_node_is_wanted`, hold_back_test (`blocked_from_the_start…`, `a_failed_start_still_blocks…`). Live with a single broken node only (row 4; 2026-12-18 the test Mac was blocked twice, as designed) | Blackholes, as `UnresolvedExitNodeID` does (code reading). No recovery to another node | proven only in tests |
-| 6 | **Both nodes down, `direct`** | traffic leaves directly within one refresh (5 s), and goes back through a node once one works | Tests: `both_nodes_fail_in_use_then_it_blocks_or_goes_direct_and_recovers`, `none_healthy_blocks_or_goes_direct` | No such setting | proven only in tests |
+| 5 | **Both nodes down, `block`** | nothing leaves outside the tunnel; the first node back is used without the user | Tests: end to end, `both_exit_nodes_down_blocks_and_recovers` (nothing gets out, routes stay; back through the node that works in 59 s, within its second backoff); `both_nodes_fail_in_use_then_it_blocks_or_goes_direct_and_recovers`, `none_healthy_blocks_or_goes_direct`, `nothing_leaks_while_an_exit_node_is_wanted`, hold_back_test (`blocked_from_the_start…`, `a_failed_start_still_blocks…`). Live with a single broken node only (row 4; 2026-12-18 the test Mac was blocked twice, as designed) | Blackholes, as `UnresolvedExitNodeID` does (code reading). No recovery to another node | proven only in tests |
+| 6 | **Both nodes down, `direct`** | traffic leaves directly within one refresh (5 s), and goes back through a node once one works | Tests: end to end, `both_exit_nodes_down_goes_direct_and_recovers`; `both_nodes_fail_in_use_then_it_blocks_or_goes_direct_and_recovers`, `none_healthy_blocks_or_goes_direct` | No such setting | proven only in tests |
 | 7 | **Flapping**: a node up 20 s, down 20 s, while the netmap calls it online | never without an exit node while another works; at most 2 probe rounds on the dead node each time; taken back ever more rarely | Test `a_flapping_node_is_taken_back_ever_more_rarely`, 30 min simulated: 7 fail-backs (at 120, 240, 382, 626, 930, 1242 and 1562 s), each used at most 4 s while down, never without a node | as 1 | proven only in tests |
 | 8 | **Control cut off**: the tailnet keeps working | peers reachable, state Running, peers still listed | Test `the_tailnet_keeps_working_while_control_is_cut_off` (control's server shut down for 70 s; packets both ways every 10 s). Live: build 68, 2026-12-17, 4 min, new connections only; build 77, 2026-12-18 14:00 and 14:06 ET, held. **Open:** build 74, 2026-12-18 12:36 ET, one peer dropped to DERP and was unreachable for 3 min 44 s ("Not reproduced; watch for it" in ADR 0007) | Not measured | proven only in tests |
 | 9 | **DERP cut off**: direct paths stay | direct paths stay direct; no peer is lost | Fork test `direct-without-derp` (a direct path kept 40 s after the relay is cut). Live: as 8, with the same open case | Not measured | proven only in tests |
@@ -69,11 +69,14 @@ None of them touches this Mac's network:
   server and a peer on this machine. The control server's runtime is shut down for 70 s, past control's one-minute
   keep-alive: packets go both ways every 10 s, and the state and the peers stay.
 
-Gaps that no automated test can close without new work:
+**End to end, offline** (`exit_node_test`, added the same day): the whole engine against a control server and two
+exit nodes on this machine. Each exit node is a device of the fork that offers both default routes and takes its traffic
+as raw packets, as taillightd does. The test answers for the internet behind it, and can make it stop forwarding
+(it stays in the netmap with its path) or go away. Rows 1, 2, 3, 5 and 6 run this way. Flapping (row 7) is left to the
+pure test, since a real-time run would take ten minutes or more.
 
-- **Rows 1–7 against the whole engine, with a peer that forwards:** the fork's test node can't forward to beyond the
-  tailnet. A forwarding test node in the fork's `testing` module would let rows 1 to 7 run end to end, offline.
-- **Row 9 in Taillight:** the engine doesn't use the in-process relay; only the fork's own test covers it.
+A gap that remains: **row 9 in Taillight.** The engine doesn't use the in-process relay, so only the fork's own test
+covers it.
 
 ## Live tests that need a yes
 
