@@ -122,6 +122,8 @@ fn packets_flow_both_ways(
 /// name its node key.
 pub(super) struct Net {
     pub(super) runtime: tokio::runtime::Runtime,
+    /// The control server's own runtime: shutting it down cuts the engine off from control.
+    control_runtime: tokio::runtime::Runtime,
     pub(super) control: TestControl,
     pub(super) peer: TestNode,
     pub(super) state_dir: tempfile::TempDir,
@@ -129,26 +131,31 @@ pub(super) struct Net {
     mac_port: u16,
 }
 
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
 impl Net {
     pub(super) fn start() -> Net {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let (runtime, control_runtime) = (runtime(), runtime());
+        let control = control_runtime.block_on(TestControl::start());
         let relay = Relay::default();
         let keys = NodeState::generate();
         let state_dir = tempfile::tempdir().unwrap();
-        let (control, peer, mac_port) = runtime.block_on(async {
+        let (peer, mac_port) = runtime.block_on(async {
             let key_file = state_dir.path().join(keys::KEY_FILE);
             tailscale::config::save_key_file(key_file, &(&keys).into())
                 .await
                 .unwrap();
-            let control = TestControl::start().await;
             let peer = TestNode::start(2, NodeState::generate(), free_port().await, &relay).await;
-            (control, peer, free_port().await)
+            (peer, free_port().await)
         });
         Net {
             runtime,
+            control_runtime,
             control,
             peer,
             state_dir,
@@ -168,7 +175,7 @@ impl Net {
 
     /// Sends each node its netmap once an engine has asked for one, the `nth` time that one does.
     pub(super) fn send_netmaps(&self, nth: usize) {
-        self.runtime
+        self.control_runtime
             .block_on(self.control.wait_for(|requests| requests.streams == nth));
         let mac = describe_mac(&self.keys, self.control.disco_key(), self.mac_port);
         let every_port = json!({"First": 0, "Last": u16::MAX});
@@ -205,24 +212,71 @@ const WATCHDOG: Duration = Duration::from_secs(180);
 
 #[test]
 fn packets_flow_and_the_state_stays_running_with_taildrop_on() {
-    let (done, finished) = mpsc::channel();
-    let test = std::thread::spawn(move || {
-        full_path_with_taildrop();
-        done.send(()).ok();
-    });
-    match finished.recv_timeout(WATCHDOG) {
-        Ok(()) => test.join().unwrap(),
-        // The test panicked: pass its panic on.
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            std::panic::resume_unwind(test.join().unwrap_err())
-        }
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            panic!("the engine hung: no answer in {WATCHDOG:?}")
-        }
-    }
+    with_watchdog(full_path_with_taildrop);
 }
 
-fn full_path_with_taildrop() {
+/// How long control stays cut off: past a minute, the longest that control's keep-alives leave a stream quiet.
+const CONTROL_CUT_OFF: Duration = Duration::from_secs(70);
+
+/// Control goes away, as when this Mac is cut off from it (ADR 0007's live cut-off): the
+/// tailnet keeps working on the netmap it has. Packets go both ways and the state stays Running, with the peer in
+/// the status, throughout and at the end.
+#[test]
+fn the_tailnet_keeps_working_while_control_is_cut_off() {
+    with_watchdog(tailnet_without_control);
+}
+
+fn tailnet_without_control() {
+    let Tailnet {
+        engine,
+        net,
+        from_tailnet,
+    } = tailnet();
+    let Net {
+        runtime: peer_runtime,
+        control_runtime,
+        control: _control,
+        peer,
+        state_dir: _state_dir,
+        ..
+    } = net;
+    packets_flow_both_ways(&engine, &peer_runtime, &peer, &from_tailnet, b"before");
+
+    // Every connection to control ends, and new ones are refused.
+    control_runtime.shutdown_background();
+    let cut = Instant::now();
+    let mut rounds = 0;
+    while cut.elapsed() < CONTROL_CUT_OFF {
+        std::thread::sleep(Duration::from_secs(10));
+        packets_flow_both_ways(&engine, &peer_runtime, &peer, &from_tailnet, b"cut off");
+        let status = engine.status();
+        assert_eq!(
+            status.state,
+            State::Running,
+            "{:?} after {:?}",
+            status.problem,
+            cut.elapsed()
+        );
+        assert!(
+            !status.peers.is_empty(),
+            "the peers were forgotten after {:?}",
+            cut.elapsed()
+        );
+        rounds += 1;
+    }
+    assert!(rounds >= 7);
+    engine.stop();
+}
+
+/// The engine signed in to the tailnet of `net`.
+struct Tailnet {
+    engine: Engine,
+    net: Net,
+    from_tailnet: mpsc::Receiver<Vec<u8>>,
+}
+
+/// Starts the engine and its peer, and waits until the engine is Running with the peer in its status.
+fn tailnet() -> Tailnet {
     let net = Net::start();
     let (to_mac, from_tailnet) = mpsc::channel();
     let engine = Engine::start_with(
@@ -235,17 +289,50 @@ fn full_path_with_taildrop() {
     )
     .unwrap();
     net.send_netmaps(1);
+    wait_for_status(&engine, "running", |s| {
+        s.state == State::Running && !s.peers.is_empty()
+    });
+    Tailnet {
+        engine,
+        net,
+        from_tailnet,
+    }
+}
+
+/// Runs `test` on a thread of its own, and fails if it takes longer than [`WATCHDOG`].
+fn with_watchdog(test: fn()) {
+    let (done, finished) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        test();
+        done.send(()).ok();
+    });
+    match finished.recv_timeout(WATCHDOG) {
+        Ok(()) => thread.join().unwrap(),
+        // The test panicked: pass its panic on.
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            std::panic::resume_unwind(thread.join().unwrap_err())
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            panic!("the engine hung: no answer in {WATCHDOG:?}")
+        }
+    }
+}
+
+fn full_path_with_taildrop() {
+    let Tailnet {
+        engine,
+        net,
+        from_tailnet,
+    } = tailnet();
     let Net {
         runtime: peer_runtime,
+        control_runtime: _control_runtime,
         control,
         peer,
         state_dir,
         ..
     } = net;
-
-    let running = wait_for_status(&engine, "running", |s| {
-        s.state == State::Running && !s.peers.is_empty()
-    });
+    let running = engine.status();
     assert_eq!(running.peerapi_port, None);
     packets_flow_both_ways(&engine, &peer_runtime, &peer, &from_tailnet, b"before");
 

@@ -182,7 +182,7 @@ pub fn status(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use taillight_core::routes::Routes;
+    use taillight_core::{routes::Routes, settings::WhenNoExitNode};
 
     use super::*;
     use crate::failover::Failover;
@@ -451,6 +451,43 @@ pub(crate) mod tests {
         );
         assert!(plan.blocking);
         assert!(has_default(&plan.tunnel.routes));
+    }
+
+    /// While an exit node is wanted with `block`, in use or not, nothing goes outside the tunnel: both default routes
+    /// (so no IPv6 leak) and every DNS name (so no DNS leak) go into it. With `direct` and none healthy, neither does,
+    /// as asked.
+    #[test]
+    fn nothing_leaks_while_an_exit_node_is_wanted() {
+        let tailnet = TailnetDns {
+            magic_dns: true,
+            search_domains: vec!["example.ts.net".into()],
+            ..TailnetDns::default()
+        };
+        assert!(!Settings::defaults().exit_node_resolvers.is_empty());
+        for (wanted, blocking) in [("mini", false), ("gone", true)] {
+            let plan = plan(&settings(wanted, true), ME, &peers(), &[], &tailnet);
+            assert_eq!(plan.blocking, blocking, "{wanted}");
+            assert!(has_default(&plan.tunnel.routes), "{wanted}");
+            let dns = plan.tunnel.dns.expect("DNS settings");
+            assert_eq!(
+                dns.match_domains[0], "",
+                "{wanted}: every name comes to the tunnel"
+            );
+        }
+        let direct = Settings {
+            when_no_exit_node: WhenNoExitNode::Direct,
+            ..settings("gone", true)
+        };
+        let plan = plan(&direct, ME, &peers(), &[], &tailnet);
+        assert!(!plan.blocking && !has_default(&plan.tunnel.routes));
+        assert!(
+            !plan
+                .tunnel
+                .dns
+                .expect("DNS settings")
+                .match_domains
+                .contains(&String::new())
+        );
     }
 
     #[test]
