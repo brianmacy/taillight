@@ -504,3 +504,64 @@ fn both_down_direct() {
     });
     setup.engine.stop();
 }
+
+/// Row 13's window (ADR 0013): with both nodes down under `block`, the user's window sends traffic directly, and
+/// `block` comes back when it ends, here because the Mac goes to sleep. Without the request there is none.
+#[test]
+fn a_window_to_sign_in_goes_direct_until_it_ends() {
+    with_watchdog(window_goes_direct);
+}
+
+fn window_goes_direct() {
+    let setup = setup("block");
+    setup.until("through the first node", PATIENCE, |s, reached| {
+        reached && s.carried(0) > 0
+    });
+    for node in &setup.nodes {
+        node.forwarding.store(false, Ordering::Relaxed);
+    }
+    setup.until("blocking", PATIENCE, |s, reached| {
+        !reached && s.status().blocking
+    });
+    assert_eq!(setup.status().portal_window_left, None, "no window unasked");
+
+    assert_eq!(
+        setup.engine.answer(Request::PortalWindow { open: true }),
+        Response::Ok
+    );
+    let start = Instant::now();
+    while setup.mac.default_routes_in_tunnel() {
+        assert!(start.elapsed() < PATIENCE, "the window didn't go direct");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let status = setup.status();
+    assert!(!status.blocking);
+    assert!(status.portal_window_left.is_some_and(|left| left > 200));
+
+    setup.engine.sleep();
+    let start = Instant::now();
+    while !setup.mac.default_routes_in_tunnel() {
+        assert!(start.elapsed() < PATIENCE, "block didn't come back");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(setup.status().portal_window_left, None);
+    setup.engine.wake();
+    setup.engine.stop();
+}
+
+/// A company that forbids the window gets none, however it is asked.
+#[test]
+fn a_forbidden_window_is_refused() {
+    with_watchdog(window_forbidden);
+}
+
+fn window_forbidden() {
+    let setup = setup("block\ncaptive_portal_window: false");
+    let Response::Error { message } = setup.engine.answer(Request::PortalWindow { open: true })
+    else {
+        panic!("a forbidden window opened");
+    };
+    assert!(message.contains("turned off"), "{message}");
+    assert_eq!(setup.status().portal_window_left, None);
+    setup.engine.stop();
+}

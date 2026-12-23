@@ -19,7 +19,7 @@ use taillight_core::{
 };
 use taillight_engine::{Keeper, Os, Secrets};
 use taillight_mac_sys::{
-    backups, host, interfaces, keychain,
+    backups, host, interfaces, keychain, network_dns,
     tunnel::{self, StartOptions, Tunnel, TunnelHandler},
     xpc,
 };
@@ -72,6 +72,10 @@ impl Os for MacOs {
 
     fn host_name(&self) -> Option<String> {
         host::host_name()
+    }
+
+    fn network_resolvers(&self) -> Vec<std::net::IpAddr> {
+        network_dns::network_resolvers()
     }
 
     fn secrets(&self) -> Option<Box<dyn Secrets>> {
@@ -210,6 +214,8 @@ mod tests {
                 name: "a.txt".into(),
             },
             Request::MeasureExitNodes,
+            Request::CheckForPortal,
+            Request::PortalWindow { open: true },
         ] {
             let Response::Error { message } = answer(&handler, &request) else {
                 panic!("{} answered", request.name())

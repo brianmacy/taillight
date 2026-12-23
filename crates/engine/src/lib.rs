@@ -12,6 +12,7 @@ mod keys;
 mod peerapi;
 mod ping;
 pub mod plan;
+mod portal;
 mod stack;
 mod traffic;
 
@@ -121,6 +122,11 @@ pub trait Os: Send + Sync + 'static {
     fn secrets(&self) -> Option<Box<dyn Secrets>> {
         None
     }
+    /// The DNS servers of the network the Mac is on, not the tunnel's, for the captive portal check (ADR 0013).
+    /// Empty if they can't be told, and then nothing is checked by itself.
+    fn network_resolvers(&self) -> Vec<IpAddr> {
+        Vec::new()
+    }
 }
 
 /// Where the engine is.
@@ -192,6 +198,8 @@ struct Shared {
     faults: Faults,
     /// The engine is about to stop: nothing waits any longer.
     stopping: watch::Sender<bool>,
+    /// A captive portal on this network, and the user's window to sign in to it (ADR 0013).
+    portal: Mutex<portal::Portal>,
 }
 
 /// The Mac's sleep, as macOS tells the tunnel, and its own networks, as last seen.
@@ -235,6 +243,8 @@ impl Shared {
         if lock(&self.rest).networks_seen(networks, now) {
             // Connections made from the network that went away are dead.
             self.dns.doh.forget();
+            // A window was for that network's portal.
+            portal::end_window(self, "the Mac's networks changed");
         }
     }
 
@@ -383,6 +393,7 @@ impl Engine {
             keys_not_in_keychain,
             faults: Faults::new(on_broken),
             stopping: watch::Sender::new(false),
+            portal: Mutex::default(),
         });
         // Before macOS counts the tunnel as up, so that nothing leaves meanwhile.
         hold_back(&shared, &Phase::Starting)?;
@@ -470,6 +481,20 @@ impl Engine {
                 *lock(&self.shared.measure_until) = Some(tokio::time::Instant::now() + MEASURE_FOR);
                 Response::Ok
             }
+            Request::CheckForPortal => {
+                match self.runtime.block_on(portal::check_as_asked(&self.shared)) {
+                    Ok(()) => Response::Ok,
+                    Err(message) => Response::Error { message },
+                }
+            }
+            Request::PortalWindow { open: true } => match portal::open_window(&self.shared) {
+                Ok(()) => Response::Ok,
+                Err(message) => Response::Error { message },
+            },
+            Request::PortalWindow { open: false } => {
+                portal::end_window(&self.shared, "the user ended it");
+                Response::Ok
+            }
             Request::Network => match self.runtime.block_on(self.shared.device.network_report()) {
                 Ok(report) => Response::Network(network_report(report)),
                 Err(e) => Response::Error {
@@ -480,6 +505,9 @@ impl Engine {
                 Ok((settings, _)) => {
                     debug_log::set(&settings.debug_log);
                     note_exit_node_resolvers(&settings);
+                    if !portal::window_allowed(&settings) {
+                        portal::end_window(&self.shared, "the settings no longer allow it");
+                    }
                     *lock(&self.shared.settings) = settings;
                     self.shared.refresh.notify_one();
                     Response::Ok
@@ -496,6 +524,12 @@ impl Engine {
         let mut status = lock(&self.shared.status).clone();
         let peerapi = lock(&self.shared.peerapi).clone();
         status.peerapi_port = peerapi.as_ref().map(|api| api.port());
+        {
+            let portal = lock(&self.shared.portal);
+            status.captive_portal = portal.found;
+            status.portal_window_left = portal.window_left(tokio::time::Instant::now());
+        }
+        status.portal_window_forbidden = !lock(&self.shared.settings).captive_portal_window;
         status.inbox = peerapi.map(|api| api.inbox()).unwrap_or_default();
         status.keys_not_in_keychain = self.shared.keys_not_in_keychain;
         status.state = match &*self.shared.phase.borrow() {
@@ -581,6 +615,7 @@ impl Engine {
     pub fn sleep(&self) {
         tracing::info!("the Mac sleeps");
         lock(&self.shared.rest).asleep = true;
+        portal::end_window(&self.shared, "the Mac went to sleep");
     }
 
     /// The Mac woke up: for a moment the exit node's silence does not count against it.
@@ -904,6 +939,7 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
     shared.phase.send_replace(Phase::Running);
     keep(shared, "following the tailnet", keep_current);
     keep(shared, "watching the exit node", watch_exit_node);
+    keep(shared, "watching for a captive portal", portal::watch);
     Ok(())
 }
 
@@ -1532,6 +1568,12 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
     let (choice, exit_candidates) = {
         let mut failover = lock(&shared.failover);
         let choice = failover.choose(&settings, &peers, quiet, now);
+        // The user's window to sign in to a captive portal: direct, until it ends (ADR 0013).
+        let choice = if portal::window_allowed(&settings) && lock(&shared.portal).window_open(now) {
+            portal::window_choice()
+        } else {
+            choice
+        };
         (choice, failover.status(&settings, &peers, now))
     };
     *lock(&shared.peerapi_only) = peers
