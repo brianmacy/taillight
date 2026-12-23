@@ -39,7 +39,9 @@ The aim is to notice the portal, say so plainly, and give a deliberate way to si
     may name the tunnel itself as primary, so then the first service in the user's order
     (`Setup:/Network/Global/IPv4`'s `ServiceOrder`) that is up on an interface other than a VPN's (`utun`, `ipsec`, `ppp`), for IPv4 or IPv6,
     and has DNS servers, is taken instead. If none is found the tunnel logs it and checks nothing. The server and the
-    answer must both be outside the tunnel's routes.
+    answer must both be outside the tunnel's routes. The service's servers outside the routes are asked in turn, each for up
+    to `CHECK_TIMEOUT` with the query sent again halfway, so that one server down or one lost packet doesn't hide a portal
+    (2026-12-23; before, only the first was asked, once).
   - **The fetch:** goes outside the tunnel, as the bypass list's traffic does. What has arrived when the time is up
     counts: a portal that answers but keeps the connection open is still a portal; no bytes at all is no answer.
   - **Time:** each step has `CHECK_TIMEOUT`, 3 s; a check during a window also ends at the window's end, so `block`

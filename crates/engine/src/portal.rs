@@ -128,17 +128,21 @@ pub(crate) async fn check(shared: &Shared, by_itself: bool, deadline: Instant) -
                 .is_some_and(|tunnel| !tunnel.routes.carries(address))
     };
     let resolvers = shared.os.network_resolvers();
-    let Some(&resolver) = resolvers.first() else {
+    if resolvers.is_empty() {
         tracing::warn!(
             "no DNS server of this Mac's network is known, so it can't be checked for a captive portal"
         );
         return Outcome::NothingToSay;
-    };
-    if !goes_outside(resolver.ip()) {
+    }
+    let outside: Vec<_> = resolvers
+        .into_iter()
+        .filter(|resolver| goes_outside(resolver.ip()))
+        .collect();
+    if outside.is_empty() {
         return Outcome::NotByItself;
     }
     let step = |now: Instant| deadline.min(now + portal::CHECK_TIMEOUT);
-    let Some(address) = resolve(resolver, step(Instant::now())).await else {
+    let Some(address) = resolve_with_any(&outside, deadline).await else {
         return Outcome::NothingToSay;
     };
     // Apple's host is never on a private network: an answer there is the network's own, as portals give. It is not
@@ -157,12 +161,29 @@ pub(crate) async fn check(shared: &Shared, by_itself: bool, deadline: Instant) -
 
 /// The first IPv4 address of [`portal::HOST`], as `resolver` answers by `deadline`. Datagrams from others, or that
 /// don't answer this query, are passed over.
+/// Apple's host through each of the network's `resolvers` in turn, each given up to [`portal::CHECK_TIMEOUT`], until
+/// one answers or `deadline` comes: one resolver that is down or one lost packet doesn't hide a portal.
+async fn resolve_with_any(resolvers: &[SocketAddr], deadline: Instant) -> Option<IpAddr> {
+    for &resolver in resolvers {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        if let Some(address) = resolve(resolver, deadline.min(now + portal::CHECK_TIMEOUT)).await {
+            return Some(address);
+        }
+    }
+    None
+}
+
+/// Apple's host through `resolver`, by `deadline`; the query is sent again halfway there if no answer came.
 async fn resolve(resolver: SocketAddr, deadline: Instant) -> Option<IpAddr> {
     let query = magic_dns::address_query(rand_id(), portal::HOST)?;
     let socket = UdpSocket::bind(SocketAddr::new(unspecified(resolver.ip()), 0))
         .await
         .ok()?;
     socket.send_to(&query, resolver).await.ok()?;
+    let halfway = Instant::now() + deadline.saturating_duration_since(Instant::now()) / 2;
     let answer = async {
         let mut reply = [0; 1500];
         loop {
@@ -173,6 +194,11 @@ async fn resolve(resolver: SocketAddr, deadline: Instant) -> Option<IpAddr> {
             }
         }
     };
+    let mut answer = std::pin::pin!(answer);
+    if let Ok(answer) = timeout_at(halfway, &mut answer).await {
+        return answer;
+    }
+    socket.send_to(&query, resolver).await.ok()?;
     timeout_at(deadline, answer).await.ok().flatten()
 }
 
@@ -389,6 +415,61 @@ mod tests {
 
         let silent = keeps_open(b"").await;
         assert_eq!(fetch(silent, soon()).await, None);
+    }
+
+    /// A resolver on 127.0.0.1 that ignores the first `ignored` queries and answers the rest with 17.253.1.1.
+    async fn answering_after(ignored: usize) -> SocketAddr {
+        use simple_dns::{CLASS, Packet, ResourceRecord, rdata};
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buffer = [0; 512];
+            let mut seen = 0;
+            while let Ok((n, from)) = socket.recv_from(&mut buffer).await {
+                seen += 1;
+                if seen <= ignored {
+                    continue;
+                }
+                let query = Packet::parse(&buffer[..n]).unwrap();
+                let mut reply = Packet::new_reply(query.id());
+                reply.questions = query.questions.clone();
+                reply.answers.push(ResourceRecord::new(
+                    query.questions[0].qname.clone(),
+                    CLASS::IN,
+                    60,
+                    rdata::RData::A(rdata::A {
+                        address: std::net::Ipv4Addr::new(17, 253, 1, 1).into(),
+                    }),
+                ));
+                let _ = socket
+                    .send_to(&reply.build_bytes_vec().unwrap(), from)
+                    .await;
+            }
+        });
+        at
+    }
+
+    /// A lost query is sent again before the deadline, so one lost packet doesn't hide a portal.
+    #[tokio::test]
+    async fn a_lost_query_is_sent_again() {
+        let resolver = answering_after(1).await;
+        let deadline = Instant::now() + std::time::Duration::from_millis(600);
+        assert_eq!(
+            resolve(resolver, deadline).await,
+            Some("17.253.1.1".parse().unwrap())
+        );
+    }
+
+    /// The network's next resolver is asked when the first doesn't answer.
+    #[tokio::test]
+    async fn the_next_resolver_is_asked_when_one_is_silent() {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let resolvers = [silent.local_addr().unwrap(), answering_after(0).await];
+        let deadline = Instant::now() + portal::CHECK_TIMEOUT * 2;
+        assert_eq!(
+            resolve_with_any(&resolvers, deadline).await,
+            Some("17.253.1.1".parse().unwrap())
+        );
     }
 
     /// A resolver that never answers doesn't hold the check past its deadline.
