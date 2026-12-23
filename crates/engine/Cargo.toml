@@ -22,6 +22,7 @@ serde_json.workspace = true
 tailscale.workspace = true
 taillight-core.workspace = true
 taillight-taildrop.workspace = true
+futures-util = { workspace = true, features = ["alloc"] }
 tokio = { workspace = true, features = ["fs"] }
 ts_netstack_smoltcp.workspace = true
 ts_tls_util.workspace = true

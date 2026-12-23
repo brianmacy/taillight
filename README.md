@@ -147,7 +147,9 @@ there and goes where the traffic goes: through the exit node to `exit_node_resol
 resolvers. Resolvers given as `https://` addresses, such as NextDNS and Cloudflare, are asked over HTTPS; their own address comes
 from the tailnet or from `exit_node_resolvers`. Resolvers over TLS (`tls://`) are skipped, and the menu says so when none is left.
 An empty `exit_node_resolvers` takes the defaults while an exit node is on, so that names still go through it and the node's
-health can still be checked; the menu, `taillight status` and the log say so.
+health can still be checked; the menu, `taillight status` and the log say so. The resolvers of a name's route are asked together, the
+next 200 ms after the one before, and the first answer is taken; one that didn't answer is asked last for a minute. A name
+is only ever asked of its own route's resolvers.
 
 **Captive portals.** A hotel's or train's network that wants a sign-in also stops the exit node, and under `block` its sign-in
 page can't load. While no exit node works, the tunnel checks Apple's portal page outside the tunnel (only if Apple's

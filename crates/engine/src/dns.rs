@@ -15,8 +15,10 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU16, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+use futures_util::{StreamExt, stream::FuturesUnordered};
 
 use taillight_core::{
     dns::{HttpsResolver, MAGIC_DNS_V4, MAGIC_DNS_V6, PORT, Resolver, TailnetDns, Upstream},
@@ -36,8 +38,12 @@ use crate::{
 
 /// How long a forwarded query may take in all, across its resolvers.
 const TIMEOUT: Duration = Duration::from_secs(5);
-/// The least time each resolver is given.
+/// The least time each resolver is given, when one is asked on its own.
 const MIN_PER_RESOLVER: Duration = Duration::from_secs(1);
+/// How long a resolver has before the next of the same route is asked as well; the first answer is taken.
+const STAGGER: Duration = Duration::from_millis(200);
+/// How long a resolver that didn't answer is asked after the others of its route.
+const FAILING_FOR: Duration = Duration::from_secs(60);
 /// The most queries answered at once; more are dropped, and macOS asks again.
 const MAX_IN_FLIGHT: usize = 256;
 /// The source ports of queries sent through the tunnel: below macOS's ephemeral ports, so they
@@ -71,6 +77,8 @@ pub struct Dns {
     waiting: Mutex<Waiting>,
     next_port: AtomicU16,
     in_flight: Arc<Semaphore>,
+    /// Resolvers that didn't answer, and when: they are asked last for [`FAILING_FOR`].
+    failing: Mutex<Vec<(Resolver, Instant)>>,
     /// The resolvers asked over HTTPS.
     pub(crate) doh: Doh,
 }
@@ -113,6 +121,7 @@ impl Default for Dns {
             waiting: Mutex::default(),
             next_port: AtomicU16::new(*PORTS.start()),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            failing: Mutex::default(),
             doh: Doh::default(),
         }
     }
@@ -170,10 +179,7 @@ impl Dns {
                 };
                 let forwarded = match upstream {
                     Upstream::Resolvers(resolvers) => {
-                        tokio::time::timeout(TIMEOUT, self.forward(&view, resolvers, query, send))
-                            .await
-                            .ok()
-                            .flatten()
+                        self.forward(&view, resolvers, query, send).await
                     }
                     Upstream::Nowhere => None,
                 };
@@ -206,7 +212,9 @@ impl Dns {
         Some(matches!(asked, Ok(reply) if answers(&reply, &query)))
     }
 
-    /// Asks each resolver in turn until one answers.
+    /// Asks the resolvers of one route, the same route's only, so that a name never goes where it isn't meant to:
+    /// the first, then the next after [`STAGGER`] or as soon as one fails, without giving up on those asked before;
+    /// the first answer is taken. Those that recently didn't answer are asked last. All within [`TIMEOUT`].
     async fn forward(
         &self,
         view: &View,
@@ -214,27 +222,103 @@ impl Dns {
         query: &[u8],
         send: &(dyn Fn(Vec<u8>) -> Result<(), String> + Sync),
     ) -> Option<Vec<u8>> {
-        let count = u32::try_from(resolvers.len()).unwrap_or(u32::MAX).max(1);
-        let each = (TIMEOUT / count).max(MIN_PER_RESOLVER);
-        for resolver in resolvers {
-            let asked = match resolver {
-                Resolver::Plain(at) => self.ask_plain(view, *at, query, send, each).await,
-                Resolver::Https(https) => {
-                    let reach = |ip| match view.addresses {
-                        Some((v4, v6)) if view.routes.carries(ip) => Via::Tunnel(v4, v6),
-                        _ => Via::Outside,
-                    };
-                    let find = self.addresses(view, https, send);
-                    self.doh.ask(https, query, each, reach, find).await
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        let order = self.in_order(resolvers);
+        let mut waiting_for = vec![false; order.len()];
+        let mut asking = FuturesUnordered::new();
+        let mut next = 0;
+        loop {
+            if let Some(&resolver) = order.get(next) {
+                waiting_for[next] = true;
+                let i = next;
+                asking.push(async move { (i, self.ask(view, resolver, query, send).await) });
+                next += 1;
+            }
+            let until = if next < order.len() {
+                deadline.min(tokio::time::Instant::now() + STAGGER)
+            } else {
+                deadline
+            };
+            let finished = match tokio::time::timeout_at(until, asking.next()).await {
+                Ok(Some(finished)) => finished,
+                // Nothing in flight, and nothing left to ask.
+                Ok(None) if next >= order.len() => return None,
+                Ok(None) => continue,
+                Err(_) if until < deadline => continue,
+                Err(_) => {
+                    for (i, waiting) in waiting_for.iter().enumerate() {
+                        if *waiting {
+                            self.failed(order[i]);
+                        }
+                    }
+                    return None;
                 }
             };
+            let (i, asked) = finished;
+            waiting_for[i] = false;
             match asked {
-                Ok(reply) if answers(&reply, query) => return Some(reply),
-                Ok(_) => tracing::debug!(?resolver, "a DNS reply did not match its query"),
-                Err(message) => tracing::debug!(?resolver, %message, "a resolver did not answer"),
+                Ok(reply) if answers(&reply, query) => {
+                    self.answered(order[i]);
+                    // Those asked before it and still silent are slower than it: asked last for a while.
+                    for (earlier, waiting) in waiting_for[..i].iter().enumerate() {
+                        if *waiting {
+                            self.failed(order[earlier]);
+                        }
+                    }
+                    return Some(reply);
+                }
+                Ok(_) => {
+                    tracing::debug!(resolver = ?order[i], "a DNS reply did not match its query");
+                    self.failed(order[i]);
+                }
+                Err(message) => {
+                    tracing::debug!(resolver = ?order[i], %message, "a resolver did not answer");
+                    self.failed(order[i]);
+                }
             }
         }
-        None
+    }
+
+    /// Asks one resolver, giving it all of [`TIMEOUT`]: [`Dns::forward`] stops waiting for it when another answers.
+    async fn ask(
+        &self,
+        view: &View,
+        resolver: &Resolver,
+        query: &[u8],
+        send: &(dyn Fn(Vec<u8>) -> Result<(), String> + Sync),
+    ) -> Result<Vec<u8>, String> {
+        match resolver {
+            Resolver::Plain(at) => self.ask_plain(view, *at, query, send, TIMEOUT).await,
+            Resolver::Https(https) => {
+                let reach = |ip| match view.addresses {
+                    Some((v4, v6)) if view.routes.carries(ip) => Via::Tunnel(v4, v6),
+                    _ => Via::Outside,
+                };
+                let find = self.addresses(view, https, send);
+                self.doh.ask(https, query, TIMEOUT, reach, find).await
+            }
+        }
+    }
+
+    /// The route's resolvers in their order, those that recently didn't answer last.
+    fn in_order<'a>(&self, resolvers: &'a [Resolver]) -> Vec<&'a Resolver> {
+        let now = Instant::now();
+        let mut failing = lock(&self.failing);
+        failing.retain(|(_, since)| now.duration_since(*since) < FAILING_FOR);
+        let (late, first): (Vec<_>, Vec<_>) = resolvers
+            .iter()
+            .partition(|resolver| failing.iter().any(|(it, _)| it == *resolver));
+        first.into_iter().chain(late).collect()
+    }
+
+    fn failed(&self, resolver: &Resolver) {
+        let mut failing = lock(&self.failing);
+        failing.retain(|(it, _)| it != resolver);
+        failing.push((resolver.clone(), Instant::now()));
+    }
+
+    fn answered(&self, resolver: &Resolver) {
+        lock(&self.failing).retain(|(it, _)| it != resolver);
     }
 
     async fn ask_plain(
@@ -517,6 +601,104 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read(&packet).2, RCODE::NameError);
+    }
+
+    /// A resolver on this machine that answers every query with NXDOMAIN; returns its address and how many it got.
+    async fn answering() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let resolver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = resolver.local_addr().unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = count.clone();
+        tokio::spawn(async move {
+            let mut buffer = vec![0; 512];
+            loop {
+                let (length, from) = resolver.recv_from(&mut buffer).await.unwrap();
+                counted.fetch_add(1, Ordering::Relaxed);
+                let query = Packet::parse(&buffer[..length]).unwrap();
+                let mut reply = Packet::new_reply(query.id());
+                reply.questions = query.questions.clone();
+                *reply.rcode_mut() = RCODE::NameError;
+                let reply = reply.build_bytes_vec().unwrap();
+                resolver.send_to(&reply, from).await.unwrap();
+            }
+        });
+        (at, count)
+    }
+
+    /// A first resolver that is down costs a lookup [`STAGGER`], not seconds, and is asked last afterwards.
+    #[tokio::test]
+    async fn a_dead_first_resolver_is_raced_and_then_asked_last() {
+        let dead = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        dead.set_nonblocking(true).unwrap();
+        let (alive, asked) = answering().await;
+        let route = vec![
+            Resolver::Plain(dead.local_addr().unwrap()),
+            Resolver::Plain(alive),
+        ];
+        let tailnet = TailnetDns {
+            routes: BTreeMap::from([("corp.example".into(), route)]),
+            ..magic()
+        };
+        let dns = Dns::default();
+        dns.set_view(view(tailnet, Routes::default()));
+        let asking = query("host.corp.example");
+        let lookup = || dns.query(&no_tunnel, addr(CLIENT), addr(SERVER), &asking);
+
+        let start = Instant::now();
+        assert_eq!(read(&lookup().await.unwrap()).2, RCODE::NameError);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+        let mut buffer = [0; 512];
+        assert!(
+            dead.recv(&mut buffer).is_ok(),
+            "the dead one was asked first"
+        );
+
+        // Now the live one is asked first, and answers before the dead one's turn.
+        let start = Instant::now();
+        assert_eq!(read(&lookup().await.unwrap()).2, RCODE::NameError);
+        assert!(start.elapsed() < STAGGER, "{:?}", start.elapsed());
+        assert_eq!(asked.load(Ordering::Relaxed), 2);
+        assert!(
+            dead.recv(&mut buffer).is_err(),
+            "the dead one was asked again"
+        );
+    }
+
+    /// The race stays within a route: a name under a split-DNS route whose only resolver is dead fails, and never
+    /// reaches the tailnet's other resolvers, even once that one is marked as failing.
+    #[tokio::test]
+    async fn a_split_route_is_never_raced_with_other_resolvers() {
+        let dead = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        dead.set_nonblocking(true).unwrap();
+        let (elsewhere, asked) = answering().await;
+        let tailnet = TailnetDns {
+            routes: BTreeMap::from([(
+                "corp.example".into(),
+                vec![Resolver::Plain(dead.local_addr().unwrap())],
+            )]),
+            resolvers: vec![Resolver::Plain(elsewhere)],
+            ..magic()
+        };
+        let dns = Dns::default();
+        dns.set_view(view(tailnet, Routes::default()));
+        let asking = query("host.corp.example");
+        for _ in 0..2 {
+            let answer = dns
+                .query(&no_tunnel, addr(CLIENT), addr(SERVER), &asking)
+                .await
+                .unwrap();
+            assert_eq!(read(&answer).2, RCODE::ServerFailure);
+        }
+        let mut buffer = [0; 512];
+        assert!(
+            dead.recv(&mut buffer).is_ok(),
+            "the route's resolver was asked"
+        );
+        assert_eq!(asked.load(Ordering::Relaxed), 0, "asked outside the route");
     }
 
     /// A resolver the tunnel carries is asked with a packet from this device's tailnet address,
