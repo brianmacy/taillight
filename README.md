@@ -41,6 +41,9 @@ Installs the same notarized build as the release; Taillight still updates itself
 | [0011](docs/adr/0011-message-versions.md) | Apps and tunnels of neighbouring versions understand each other |
 | [0012](docs/adr/0012-keys-in-the-keychain.md) | The node's keys are in the Keychain |
 
+[Exit nodes on macOS: acceptance matrix](docs/exit-node-acceptance.md) says what makes Taillight more reliable through exit
+nodes than Tailscale's Go client, and what proves each part so far.
+
 ## Building
 
 ```bash

@@ -777,6 +777,122 @@ mod tests {
         );
     }
 
+    /// Both named nodes fail while in use: `block` keeps the default routes in the tunnel and `direct` takes them out,
+    /// and the first node to answer again is used without anyone doing anything.
+    #[test]
+    fn both_nodes_fail_in_use_then_it_blocks_or_goes_direct_and_recovers() {
+        for when in [WhenNoExitNode::Block, WhenNoExitNode::Direct] {
+            let mut f = Failover::default();
+            let peers = [exit("alpha", 2, true), exit("beta", 3, true)];
+            let s = settings(&["alpha", "beta"], when);
+            let t0 = Instant::now();
+            assert_eq!(
+                f.choose(&s, &peers, true, t0).node.as_deref(),
+                Some("id-alpha")
+            );
+            fail(&mut f, "id-alpha", t0);
+            assert_eq!(
+                f.choose(&s, &peers, true, t0).node.as_deref(),
+                Some("id-beta")
+            );
+            fail(&mut f, "id-beta", t0);
+            let none = f.choose(&s, &peers, true, t0);
+            assert_eq!(none.node, None);
+            assert_eq!(
+                none.default_routes,
+                when == WhenNoExitNode::Block,
+                "{when:?}"
+            );
+            let label = none.label.unwrap();
+            assert!(label.contains("alpha") && label.contains("beta"), "{label}");
+
+            // Nothing is used until a backoff ends; then the first in order is tried again at once (no ping needed
+            // while there is none in use), and is failed again if it still doesn't answer.
+            let t1 = t0 + FIRST_BACKOFF - Duration::from_secs(1);
+            assert_eq!(f.choose(&s, &peers, true, t1).node, None);
+            let t2 = t0 + FIRST_BACKOFF;
+            assert_eq!(
+                f.choose(&s, &peers, true, t2).node.as_deref(),
+                Some("id-alpha")
+            );
+            fail(&mut f, "id-alpha", t2);
+            assert_eq!(
+                f.choose(&s, &peers, true, t2).node.as_deref(),
+                Some("id-beta")
+            );
+            assert!(!f.probed("id-beta", true, t2));
+            assert_eq!(
+                f.choose(&s, &peers, true, t2).node.as_deref(),
+                Some("id-beta")
+            );
+        }
+    }
+
+    /// A node that is up for 20 s and down for 20 s, over half an hour, while the netmap calls it online throughout,
+    /// as with a crashing container or a flaky uplink. The other node works. Probes every 2 s, pings once a minute,
+    /// as the engine does. This Mac is never left without an exit node, the flapping one is noticed within two probe
+    /// rounds each time, and it is taken back ever more rarely, so it can't cut traffic every 40 s.
+    #[test]
+    fn a_flapping_node_is_taken_back_ever_more_rarely() {
+        let mut f = Failover::default();
+        let peers = [exit("alpha", 2, true), exit("beta", 3, true)];
+        let s = settings(&["alpha", "beta"], WhenNoExitNode::Block);
+        let t0 = Instant::now();
+        let (mut down_in_use, mut longest_down_in_use) = (0, 0);
+        let mut fail_backs = Vec::new();
+        let mut current = None;
+        for second in 0..1800_u64 {
+            let now = t0 + Duration::from_secs(second);
+            let alpha_up = (second / 20) % 2 == 0;
+            if second % 2 == 0 {
+                match current.as_deref() {
+                    Some("id-alpha") => f.probed("id-alpha", alpha_up, now),
+                    Some(other) => f.probed(other, true, now),
+                    None => false,
+                };
+            }
+            if second % 60 == 0 {
+                f.pinged(
+                    "id-alpha",
+                    alpha_up.then_some(Duration::from_millis(10)),
+                    now,
+                );
+                f.pinged("id-beta", Some(Duration::from_millis(20)), now);
+            }
+            let chosen = f.choose(&s, &peers, false, now).node;
+            assert!(chosen.is_some(), "no exit node at {second} s");
+            if chosen.as_deref() == Some("id-alpha") && current.as_deref() == Some("id-beta") {
+                fail_backs.push(second);
+            }
+            if chosen.as_deref() == Some("id-alpha") && !alpha_up {
+                down_in_use += 1;
+                longest_down_in_use = longest_down_in_use.max(down_in_use);
+            } else {
+                down_in_use = 0;
+            }
+            current = chosen;
+        }
+        // Two missed rounds 2 s apart, after the one that may have just passed.
+        assert!(
+            longest_down_in_use <= 4,
+            "alpha was used while down for {longest_down_in_use} s"
+        );
+        // Each fail-back waits for the backoff (30 s doubling to 5 min) and a ping answered since the failure.
+        let gaps: Vec<u64> = fail_backs.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(fail_backs.len() <= 8, "fail-backs at {fail_backs:?}");
+        assert!(
+            gaps.iter().all(|&g| g >= FAIL_BACK.as_secs()),
+            "gaps {gaps:?}"
+        );
+        assert!(
+            gaps.iter()
+                .rev()
+                .take(3)
+                .all(|&g| g >= LONGEST_BACKOFF.as_secs()),
+            "once the backoff is at its longest: gaps {gaps:?}"
+        );
+    }
+
     #[test]
     fn auto_prefers_direct_paths_and_does_not_flap() {
         let mut relayed = exit("alpha", 2, true);

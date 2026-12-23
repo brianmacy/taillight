@@ -226,6 +226,9 @@ mini's own log.
 
 ## Tests
 
+What each behaviour's evidence is, and the live tests still to run, are in the
+[acceptance matrix](../exit-node-acceptance.md).
+
 - Unit (engine, pure): the choice for a list and a table of health states; hysteresis; fail-back timing; `block` and `direct`.
 - Fork: the health signals from real endpoints in the fork's test harness (no handshake, no reply, path lost).
 - Live, with two exit nodes on the tailnet: stop the first node's `tailscaled`, block its UDP, let it flap every 20 s, stop both,
