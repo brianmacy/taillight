@@ -19,7 +19,10 @@ use taillight_core::{
 };
 use taillight_mac_sys::{notification, quarantine, vpn::VpnStatus};
 
-use crate::{menu::log_failure, run};
+use crate::{
+    menu::{log_failure, log_private_failure},
+    run,
+};
 
 /// How often the app looks for files and checks the tunnel takes them.
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
@@ -84,11 +87,11 @@ impl Files {
                 self.failed.remove(name);
             }
             Err(why) => {
-                log_failure(&format!("{name} was not taken"), &why);
+                log_private_failure("a file was not taken", &format!("{name}: {why}"));
                 let first = self.failed.insert(name.clone(), Instant::now()).is_none();
                 if first && !self.saved.contains_key(name) {
                     notification::post(
-                        &format!("taildrop-failed-{name}"),
+                        &notification_id(),
                         &format!("{name} could not be saved"),
                         "Taillight keeps it and tries again every minute. Check that the folder for \
                          received files exists and has room.",
@@ -198,6 +201,13 @@ fn save(
     }
 }
 
+/// An id of its own for a notification about a file. The system log shows it, so it does not name the file.
+fn notification_id() -> String {
+    use std::hash::BuildHasher;
+    let drawn = std::hash::RandomState::new().hash_one(0);
+    format!("taildrop-{drawn:x}")
+}
+
 fn announce(file: &InboxFile, path: &Path) {
     let name = path
         .file_name()
@@ -209,7 +219,7 @@ fn announce(file: &InboxFile, path: &Path) {
         &file.sender
     };
     notification::post(
-        &format!("taildrop-{}", path.display()),
+        &notification_id(),
         &format!("Received {name}"),
         &format!("From {sender}, in {}", folder_name(path)),
     );
@@ -294,6 +304,11 @@ mod tests {
     fn the_notification_names_the_folder_without_its_path() {
         let path = Path::new("/Users/someone/Downloads/lawn plan.pdf");
         assert_eq!(folder_name(path), "Downloads");
+    }
+
+    #[test]
+    fn notifications_about_files_have_ids_of_their_own() {
+        assert_ne!(notification_id(), notification_id());
     }
 
     #[test]

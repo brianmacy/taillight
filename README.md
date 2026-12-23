@@ -149,6 +149,7 @@ full path:
 /usr/bin/log show --last 1h --predicate 'subsystem == "com.brianmacy.taillight"'
 ```
 
+Names of files, and why one could not be saved or sent, show as `<private>`, since other programs can read this log.
 The menu bar app writes there too, in the category `notifications`: whether macOS lets Taillight notify, its settings
 for Taillight at launch, and each notification handed over or refused. A notification macOS took but did not show was most
 likely held back by a Focus, which tells the app nothing; System Settings > Focus can let Taillight through.

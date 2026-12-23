@@ -28,6 +28,11 @@ pub(crate) fn log_failure(what: &str, why: &str) {
     LOG.write(Level::Error, &format!("{what}: {why}"));
 }
 
+/// As [`log_failure`], where `why` may name files or folders: the log keeps it private.
+pub(crate) fn log_private_failure(what: &str, why: &str) {
+    LOG.write_private(Level::Error, &format!("{what}:"), why);
+}
+
 /// What the menu knows besides the tunnel.
 #[derive(Default)]
 pub struct AppMenu {
@@ -281,6 +286,7 @@ impl MenuHandler for AppMenu {
         self.set_notice(before, until);
         changed();
         let failure = failure(&action);
+        let sends_files = matches!(action, MenuAction::SendFiles { .. });
         let result = match action {
             MenuAction::Install => run::install().map(|()| None),
             MenuAction::Connect | MenuAction::Disconnect => {
@@ -319,7 +325,11 @@ impl MenuHandler for AppMenu {
                 .map(|url| url.map(|_| "Continue in your browser to sign in.".into())),
         };
         let after = result.unwrap_or_else(|why| {
-            log_failure(&failure, &why);
+            if sends_files {
+                log_private_failure("files could not be sent", &why);
+            } else {
+                log_failure(&failure, &why);
+            }
             Some(failure)
         });
         self.set_notice(after, until);

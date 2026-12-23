@@ -1300,11 +1300,12 @@ async fn ping_candidates(shared: Arc<Shared>) {
                 }
                 round_trips.push(shared.pinger.ping(&send, ours, ip, PING_WAIT).await);
             }
-            (id, name, ip, round_trips)
+            (id, name, round_trips)
         });
     }
-    while let Some(Ok((id, name, ip, round_trips))) = pings.join_next().await {
-        tracing::info!(node = %name, %ours, to = %ip, ?round_trips, "pinged an exit node");
+    while let Some(Ok((id, name, round_trips))) = pings.join_next().await {
+        // Not the addresses: ADR 0004.
+        tracing::info!(node = %name, ?round_trips, "pinged an exit node");
         let mut failover = lock(&shared.failover);
         let now = tokio::time::Instant::now();
         for round_trip in round_trips {
@@ -1320,7 +1321,7 @@ async fn ping(shared: &Shared, address: Ipv4Addr) -> Result<Response, String> {
         let status = lock(&shared.status);
         let me = status.this_device.as_ref().ok_or("not connected yet")?;
         let peer = status.peers.iter().find(|d| d.ipv4 == address);
-        let peer = peer.ok_or_else(|| format!("{address} is no other device of the tailnet"))?;
+        let peer = peer.ok_or("that is the address of no other device of the tailnet")?;
         (me.ipv4, peer.key.clone())
     };
     let send = |packet| shared.send_or_drop(vec![packet]);
