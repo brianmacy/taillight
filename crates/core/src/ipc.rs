@@ -469,6 +469,11 @@ struct Envelope<T> {
     body: T,
 }
 
+/// The answer to `question` that says why there is no other.
+pub fn refuse(question: &[u8], why: String) -> Vec<u8> {
+    answer(question, &Response::Error { message: why })
+}
+
 /// Why a message could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum IpcError {

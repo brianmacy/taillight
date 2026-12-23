@@ -21,13 +21,13 @@ use ts_keys::NodeState;
 use super::*;
 
 /// The engine's tailnet address, as the test control server gives it.
-const MAC: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
+pub(super) const MAC: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
 const MAC_V6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1);
 /// The ports of the packets between macOS and the peer.
 const MAC_PORT: u16 = 5353;
 const PEER_PORT: u16 = 4242;
 /// The longest any step may take.
-const PATIENCE: Duration = Duration::from_secs(40);
+pub(super) const PATIENCE: Duration = Duration::from_secs(40);
 
 /// macOS, as far as the engine sees it: packets written to the Mac arrive on a channel.
 struct Mac(Mutex<mpsc::Sender<Vec<u8>>>);
@@ -118,6 +118,70 @@ fn packets_flow_both_ways(
     assert_eq!((from, payload.as_ref()), (mac_at, &b"reply"[..]));
 }
 
+/// A tailnet on this machine: control, a peer, and the engine's keys, written where it keeps them, so that control can
+/// name its node key.
+pub(super) struct Net {
+    pub(super) runtime: tokio::runtime::Runtime,
+    pub(super) control: TestControl,
+    pub(super) peer: TestNode,
+    pub(super) state_dir: tempfile::TempDir,
+    keys: NodeState,
+    mac_port: u16,
+}
+
+impl Net {
+    pub(super) fn start() -> Net {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let relay = Relay::default();
+        let keys = NodeState::generate();
+        let state_dir = tempfile::tempdir().unwrap();
+        let (control, peer, mac_port) = runtime.block_on(async {
+            let key_file = state_dir.path().join(keys::KEY_FILE);
+            tailscale::config::save_key_file(key_file, &(&keys).into())
+                .await
+                .unwrap();
+            let control = TestControl::start().await;
+            let peer = TestNode::start(2, NodeState::generate(), free_port().await, &relay).await;
+            (control, peer, free_port().await)
+        });
+        Net {
+            runtime,
+            control,
+            peer,
+            state_dir,
+            keys,
+            mac_port,
+        }
+    }
+
+    /// Has an engine use this control server.
+    pub(super) fn config(&self) -> impl Fn(&mut Config) + Send + 'static {
+        let (url, port) = (self.control.url.clone(), self.mac_port);
+        move |config| {
+            config.control_server_url = url.clone();
+            config.udp_port = port;
+        }
+    }
+
+    /// Sends each node its netmap once an engine has asked for one, the `nth` time that one does.
+    pub(super) fn send_netmaps(&self, nth: usize) {
+        self.runtime
+            .block_on(self.control.wait_for(|requests| requests.streams == nth));
+        let mac = describe_mac(&self.keys, self.control.disco_key(), self.mac_port);
+        let every_port = json!({"First": 0, "Last": u16::MAX});
+        self.control.send(&json!({
+            "Node": mac,
+            "Peers": [self.peer.describe()],
+            "PacketFilter": [{"SrcIPs": ["*"], "DstPorts": [{"IP": "*", "Ports": every_port}]}],
+            "UserProfiles": [{"ID": 1, "LoginName": "someone@example.com", "DisplayName": "Someone"}],
+        }));
+        self.peer.knows_described(mac, 0..=u16::MAX);
+    }
+}
+
 /// The node control describes this Mac as.
 fn describe_mac(keys: &NodeState, disco_key: Value, udp_port: u16) -> Value {
     let addresses = [format!("{MAC}/32"), format!("{MAC_V6}/128")];
@@ -159,50 +223,25 @@ fn packets_flow_and_the_state_stays_running_with_taildrop_on() {
 }
 
 fn full_path_with_taildrop() {
-    let peer_runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let relay = Relay::default();
-    let (control, peer, mac_port) = peer_runtime.block_on(async {
-        let control = TestControl::start().await;
-        let peer = TestNode::start(2, NodeState::generate(), free_port().await, &relay).await;
-        (control, peer, free_port().await)
-    });
-
-    // The engine's keys, written where it keeps them, so that control can name its node key.
-    let state_dir = tempfile::tempdir().unwrap();
-    let keys = NodeState::generate();
-    peer_runtime
-        .block_on(tailscale::config::save_key_file(
-            state_dir.path().join(keys::KEY_FILE),
-            &(&keys).into(),
-        ))
-        .unwrap();
+    let net = Net::start();
     let (to_mac, from_tailnet) = mpsc::channel();
-    let url = control.url.clone();
     let engine = Engine::start_with(
         Arc::new(Mac(Mutex::new(to_mac))),
         None,
-        state_dir.path(),
-        |config| {
-            config.control_server_url = url;
-            config.udp_port = mac_port;
-        },
+        net.state_dir.path(),
+        net.config(),
+        // Not by signing out either.
+        Box::new(|what| panic!("{what} broke")),
     )
     .unwrap();
-
-    // Control sends each node its netmap once the engine has asked for one.
-    peer_runtime.block_on(control.wait_for(|requests| requests.streams == 1));
-    let mac = describe_mac(&keys, control.disco_key(), mac_port);
-    let every_port = json!({"First": 0, "Last": u16::MAX});
-    control.send(&json!({
-        "Node": mac,
-        "Peers": [peer.describe()],
-        "PacketFilter": [{"SrcIPs": ["*"], "DstPorts": [{"IP": "*", "Ports": every_port}]}],
-        "UserProfiles": [{"ID": 1, "LoginName": "someone@example.com", "DisplayName": "Someone"}],
-    }));
-    peer.knows_described(mac, 0..=u16::MAX);
+    net.send_netmaps(1);
+    let Net {
+        runtime: peer_runtime,
+        control,
+        peer,
+        state_dir,
+        ..
+    } = net;
 
     let running = wait_for_status(&engine, "running", |s| {
         s.state == State::Running && !s.peers.is_empty()

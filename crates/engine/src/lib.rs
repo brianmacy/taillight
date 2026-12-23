@@ -5,7 +5,9 @@ pub mod debug_log;
 pub mod dns;
 mod doh;
 mod failover;
+mod faults;
 mod held;
+mod keeper;
 mod keys;
 mod peerapi;
 mod ping;
@@ -41,8 +43,13 @@ use tokio::{
     sync::{Notify, watch},
 };
 
-pub use crate::{held::Held, keys::Secrets};
-use crate::{keys::Keys, plan::Peer};
+use crate::{
+    faults::{Faults, OnBroken},
+    held::Held,
+    keys::Keys,
+    plan::Peer,
+};
+pub use crate::{keeper::Keeper, keys::Secrets};
 
 /// What the engine reports to control as the client's name.
 const CLIENT_NAME: &str = "Taillight";
@@ -66,6 +73,8 @@ const AUTH_POLL: Duration = Duration::from_secs(2);
 const SIGN_IN_RETRY: Duration = Duration::from_secs(5);
 /// How long stopping may take before the engine's tasks are dropped.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long packets from macOS wait for space on the tailnet's side. Then they are dropped, as a network would.
+const SEND_WAIT: Duration = Duration::from_secs(1);
 /// How often the traffic's counts are logged, while there is traffic: often enough to see a stall in a short download.
 const TRAFFIC_LOG: Duration = Duration::from_secs(1);
 /// How often the exit node in use is probed while this Mac sends anything, and while it sends nothing:
@@ -179,6 +188,10 @@ struct Shared {
     peerapi_only: Mutex<Vec<IpAddr>>,
     /// The keys should be in the Keychain but are still in their file.
     keys_not_in_keychain: bool,
+    /// Panics, and who hears when the engine is broken.
+    faults: Faults,
+    /// The engine is about to stop: nothing waits any longer.
+    stopping: watch::Sender<bool>,
 }
 
 /// The Mac's sleep, as macOS tells the tunnel, and its own networks, as last seen.
@@ -233,10 +246,33 @@ impl Shared {
     }
 
     /// Puts packets into the tunnel, and waits while the tailnet's side is full, as Go's reader of a TUN
-    /// device does: the packets that come meanwhile wait in macOS's tunnel.
+    /// device does: the packets that come meanwhile wait in macOS's tunnel. See [`Shared::bounded`].
     async fn send(&self, packets: Vec<Vec<u8>>) -> Result<(), String> {
         let sender = self.sender()?;
-        sender.send(packets).await.map_err(|e| e.to_string())
+        self.bounded(sender.send(packets))
+            .await?
+            .map_err(|e| e.to_string())
+    }
+
+    /// Waits for `sent`, at most [`SEND_WAIT`] in all, whatever else gets through meanwhile, and not once the engine
+    /// is about to stop: the caller holds the lock that a stop needs (brianmacy/taillight#10).
+    async fn bounded<T>(&self, sent: impl Future<Output = T>) -> Result<T, String> {
+        let mut stopping = self.stopping.subscribe();
+        tokio::select! {
+            biased;
+            sent = sent => Ok(sent),
+            _ = stopping.wait_for(|stopping| *stopping) => Err("the engine stops".into()),
+            () = tokio::time::sleep(SEND_WAIT) => {
+                Err("the tailnet's side stayed full, so they were dropped".into())
+            }
+        }
+    }
+
+    /// The engine can't go on: `what` failed. Not while it stops, when its parts end one by one.
+    fn broken(&self, what: &str) {
+        if !*self.stopping.borrow() {
+            self.faults.broken(what);
+        }
     }
 
     /// Puts packets into the tunnel, or drops them if the tailnet's side is full, as the network would.
@@ -256,20 +292,14 @@ pub struct Engine {
 impl Engine {
     /// Starts the device and returns at once; it signs in and sets the tunnel's settings in the background.
     /// `settings_yaml` is the settings file's text (the defaults without it); `state_dir` keeps the node's keys.
-    pub fn start(
-        os: Arc<dyn Os>,
-        settings_yaml: Option<&str>,
-        state_dir: &Path,
-    ) -> Result<Engine, String> {
-        Self::start_with(os, settings_yaml, state_dir, |_| {})
-    }
-
-    /// [`Engine::start`], with a last change to the device's config: for tests, another control server.
+    /// `adjust` makes a last change to the device's config: for tests, another control server. `on_broken` hears when
+    /// the engine can't go on.
     fn start_with(
         os: Arc<dyn Os>,
         settings_yaml: Option<&str>,
         state_dir: &Path,
         adjust: impl FnOnce(&mut Config),
+        on_broken: OnBroken,
     ) -> Result<Engine, String> {
         let settings = match settings_yaml {
             Some(text) => {
@@ -350,6 +380,8 @@ impl Engine {
             measure_until: Mutex::default(),
             peerapi_only: Mutex::default(),
             keys_not_in_keychain,
+            faults: Faults::new(on_broken),
+            stopping: watch::Sender::new(false),
         });
         // Before macOS counts the tunnel as up, so that nothing leaves meanwhile.
         hold_back(&shared, &Phase::Starting)?;
@@ -484,9 +516,17 @@ impl Engine {
     /// Packets from macOS for the tailnet. Queries to MagicDNS are answered here; the rest are
     /// dropped until the device is signed in.
     ///
-    /// It waits while the tailnet's side is full, so it must not be called from the engine's own threads:
-    /// macOS calls it from the queue of its packet flow.
+    /// It waits while the tailnet's side is full, at most [`SEND_WAIT`], so it must not be called from the engine's own
+    /// threads: macOS calls it from the queue of its packet flow. A panic would end the extension, and what was blocked
+    /// would leave directly until macOS starts it again; [`Faults::guard`] keeps it to these packets.
     pub fn packets_from_os(&self, packets: Vec<Vec<u8>>) {
+        let faults = &self.shared.faults;
+        faults.guard(&faults.from_mac, "packets from macOS", || {
+            self.pass_from_os(packets);
+        });
+    }
+
+    fn pass_from_os(&self, packets: Vec<Vec<u8>>) {
         let mut for_tailnet = Vec::with_capacity(packets.len());
         // A peer that Tailnet Lock lets reach only the PeerAPI gets nothing of this Mac's apps (#23).
         let peerapi_only = lock(&self.shared.peerapi_only).clone();
@@ -552,9 +592,25 @@ impl Engine {
         self.shared.refresh.notify_one();
     }
 
+    /// The settings as they are now.
+    fn settings(&self) -> Settings {
+        lock(&self.shared.settings).clone()
+    }
+
+    /// Whether macOS has the tunnel's default routes, so that internet traffic goes nowhere without the engine.
+    fn keeps_internet_in(&self) -> bool {
+        plan::leaving(None, lock(&self.shared.applied).tunnel.as_ref()).blocking
+    }
+
+    /// Lets go whoever waits in [`Engine::packets_from_os`]: a stop follows.
+    fn let_go(&self) {
+        self.shared.stopping.send_replace(true);
+    }
+
     /// Stops the device, waiting for it to clean up (at most [`STOP_TIMEOUT`]), then its tasks. Called from macOS's
     /// queue, not from the engine's threads.
     pub fn stop(self) {
+        self.let_go();
         let device = &self.shared.device;
         // Forced: the engine's tasks still hold the device through `Shared`, and a plain shutdown would only count
         // this reference down.
@@ -784,7 +840,18 @@ fn forget_addresses(shared: &Shared) {
 }
 
 async fn bring_up(shared: Arc<Shared>) {
-    if let Err(message) = connect(&shared).await {
+    // A task of its own, so that a panic does not leave the phase as it was.
+    let connecting = shared.clone();
+    let connected = match tokio::spawn(async move { connect(&connecting).await }).await {
+        Err(ended) if ended.is_panic() => {
+            shared.broken("connecting");
+            Err("connecting failed inside; see the system log".into())
+        }
+        // The runtime stops.
+        Err(_) => return,
+        Ok(connected) => connected,
+    };
+    if let Err(message) = connected {
         tracing::error!(%message, "the engine stopped");
         if *shared.phase.borrow() != Phase::KeyExpired {
             shared.phase.send_replace(Phase::Failed(message));
@@ -816,49 +883,16 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
     }));
     let for_os = shared.clone();
     tokio::spawn(async move {
-        while let Some(mut packets) = receiver.recv().await {
-            let peerapi = lock(&for_os.peerapi).clone();
-            let peerapi_only = lock(&for_os.peerapi_only).clone();
-            packets.retain(|packet| {
-                !for_os.dns.take_reply(packet)
-                    && !for_os.dns.doh.take(packet)
-                    && !for_os.pinger.take_reply(packet)
-                    && !peerapi.as_ref().is_some_and(|api| api.take(packet))
-                    // Beyond the PeerAPI, a peer that Tailnet Lock lets reach only that reaches nothing of this Mac.
-                    && !taillight_core::routes::from_one_of(packet, &peerapi_only)
-                    // No device sends from this Mac's own loopback, link-local, multicast or broadcast addresses.
-                    && !taillight_core::routes::from_host_scoped(packet)
+        while let Some(packets) = receiver.recv().await {
+            let faults = &for_os.faults;
+            faults.guard(&faults.to_mac, "packets for macOS", || {
+                pass_to_os(&for_os, packets);
             });
-            if packets.is_empty() {
-                continue;
-            }
-            let (beyond, exit_node_bytes) = {
-                let subnets = lock(&for_os.subnet_routes);
-                packets
-                    .iter()
-                    .filter(|p| taillight_core::routes::from_beyond(p, &subnets))
-                    .fold((0, 0), |(n, bytes), p| (n + 1, bytes + p.len()))
-            };
-            for_os
-                .from_beyond
-                .fetch_add(beyond as u64, Ordering::Relaxed);
-            let bytes = packets.iter().map(Vec::len).sum();
-            let started = std::time::Instant::now();
-            let written = for_os.os.write_packets(&packets);
-            let took = started.elapsed();
-            for_os.traffic.to_mac.record(
-                packets.len(),
-                bytes,
-                exit_node_bytes,
-                took,
-                written.is_err(),
-            );
-            if let Err(message) = written {
-                tracing::warn!(%message, "packets for macOS were not taken");
-            }
         }
+        // It ends with the device; before that, nothing comes in any more.
+        for_os.broken("the tailnet's side");
     });
-    tokio::spawn(log_traffic(shared.clone()));
+    keep(shared, "counting the traffic", log_traffic);
     refresh(shared).await?;
     let ipv4 = shared.device.ipv4_addr().await.map_err(text)?;
     save_addresses(
@@ -866,9 +900,64 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
         (ipv4, shared.device.ipv6_addr().await.map_err(text)?),
     );
     shared.phase.send_replace(Phase::Running);
-    tokio::spawn(keep_current(shared.clone()));
-    tokio::spawn(watch_exit_node(shared.clone()));
+    keep(shared, "following the tailnet", keep_current);
+    keep(shared, "watching the exit node", watch_exit_node);
     Ok(())
+}
+
+/// Runs `task` for as long as the engine does, also after a panic.
+fn keep<F>(shared: &Arc<Shared>, what: &'static str, task: fn(Arc<Shared>) -> F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let run = || task(shared.clone());
+        shared.faults.keep_running(what, run).await;
+    });
+}
+
+/// Packets from the tailnet: those for the engine's own parts go there, the rest to macOS.
+fn pass_to_os(shared: &Shared, mut packets: Vec<Vec<u8>>) {
+    let peerapi = lock(&shared.peerapi).clone();
+    let peerapi_only = lock(&shared.peerapi_only).clone();
+    packets.retain(|packet| {
+        !shared.dns.take_reply(packet)
+                    && !shared.dns.doh.take(packet)
+                    && !shared.pinger.take_reply(packet)
+                    && !peerapi.as_ref().is_some_and(|api| api.take(packet))
+                    // Beyond the PeerAPI, a peer that Tailnet Lock lets reach only that reaches nothing of this Mac.
+                    && !taillight_core::routes::from_one_of(packet, &peerapi_only)
+                    // No device sends from this Mac's own loopback, link-local, multicast or broadcast addresses.
+                    && !taillight_core::routes::from_host_scoped(packet)
+    });
+    if packets.is_empty() {
+        return;
+    }
+    let (beyond, exit_node_bytes) = {
+        let subnets = lock(&shared.subnet_routes);
+        packets
+            .iter()
+            .filter(|p| taillight_core::routes::from_beyond(p, &subnets))
+            .fold((0, 0), |(n, bytes), p| (n + 1, bytes + p.len()))
+    };
+    shared
+        .from_beyond
+        .fetch_add(beyond as u64, Ordering::Relaxed);
+    let bytes = packets.iter().map(Vec::len).sum();
+    let started = std::time::Instant::now();
+    let written = shared.os.write_packets(&packets);
+    let took = started.elapsed();
+    shared.traffic.to_mac.record(
+        packets.len(),
+        bytes,
+        exit_node_bytes,
+        took,
+        written.is_err(),
+    );
+    if let Err(message) = written {
+        tracing::warn!(%message, "packets for macOS were not taken");
+    }
 }
 
 /// Starts or stops taking files (Taildrop): the PeerAPI on this Mac's tailnet addresses, on the tunnel's
@@ -1670,6 +1759,8 @@ fn peer(node: &NodeInfo) -> Peer {
 
 #[cfg(test)]
 mod full_path_test;
+#[cfg(test)]
+mod keeper_test;
 
 #[cfg(test)]
 mod tests {

@@ -92,8 +92,25 @@ another tailnet shares one, names none of them, and status says so. The menu and
     ones are known, and blocks;
   - if the engine can't start, the tunnel still comes up, with the default routes in it and nothing behind them. Its status
     says *Stopped*, why, and `blocking`, so the menu offers *Turn Off Exit Node*; new settings are taken, and without
-    `block` they let traffic out directly. Other requests answer that Taillight did not start. Without `block`, a failure
+    `block` they let traffic out directly. Other requests answer that Taillight is not running. Without `block`, a failure
     to start stops the tunnel as before.
+
+  **When the engine breaks (2026-12-23, brianmacy/taillight#6).** A panic loses only the batch of packets it came with, and a
+  task of the engine that panics runs again after a second. But three in a row over at least 2 s with nothing passed in
+  between, or the fork's side of the tunnel ending, left the tunnel *Running* and passing nothing, with only a line in the
+  log. Now that engine is stopped and another one started with the settings as they are then:
+  - at once the first time; if that one breaks too, after 30 s, doubling to 10 min. After 10 min of work it starts over;
+  - until it runs, the status says *Stopped* and why. With `block` and an exit node wanted, the default routes stay in the
+    tunnel, so nothing leaves; with `direct`, traffic leaves directly. macOS keeps the tunnel's settings in between, so
+    there is no moment without them;
+  - the menu bar app notifies once when the tunnel stops working, whether that blocks the internet or not.
+
+  Bad packets among good ones never restart the engine. If a peer knew a packet that makes the engine panic, it could still
+  force restarts of a tunnel that passes nothing else; the pauses keep that from using up the Mac, and `block` holds.
+
+  **Packets that find no space (2026-12-23, brianmacy/taillight#10).** Packets from macOS wait while the tailnet's side is
+  full, but at most 1 s in all, whatever gets through meanwhile; then they are dropped, as a network would. A stop lets them
+  go at once: they hold the lock that it needs.
 
   Quitting the app still leaves the block in place: it is the point of `block`. `taillight exit-node off` from a terminal is
   the way out without the app.
