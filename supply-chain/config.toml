@@ -749,6 +749,11 @@ criteria = "safe-to-deploy"
 version = "1.0.107"
 criteria = "safe-to-deploy"
 
+[[exemptions.quinn-udp]]
+version = "0.5.16"
+criteria = "safe-to-deploy"
+notes = """The fork's batched UDP on Linux (ts_runtime, cfg(target_os = "linux")): not in Taillight's macOS build."""
+
 [[exemptions.r-efi]]
 version = "7.2.0"
 criteria = "safe-to-deploy"

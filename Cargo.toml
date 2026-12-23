@@ -28,16 +28,19 @@ taillight-taildrop = { version = "0.1.0", path = "crates/taildrop" }
 # Post-quantum only, the fork's default since `.14`: the classical WireGuard handshake is not in the program
 # (ADR 0004). No crate may turn on the fork's `classical-fallback`; the engine's test `post_quantum` fails to
 # build if one does.
-tailscale = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.32" }
+tailscale = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.33" }
 # For that test only: two WireGuard endpoints of the fork.
-ts_tunnel = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.32" }
-ts_keys = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.32" }
-ts_packet = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.32" }
+ts_tunnel = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.33" }
+ts_keys = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.33" }
+ts_packet = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.33" }
 # The fork's userspace TCP/IP stack: Taildrop's PeerAPI runs on it inside the tunnel, so no socket of macOS listens.
-ts_netstack_smoltcp = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.32", features = ["tokio"] }
+ts_netstack_smoltcp = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.33", features = ["tokio"] }
+
+# The fork's runtime, for its `apple-private-batching` feature alone (see the engine's features).
+ts_runtime = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.33" }
 
 # TLS with the roots the fork trusts, for DNS over HTTPS.
-ts_tls_util = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.32" }
+ts_tls_util = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.33" }
 
 aws-lc-rs = "1"
 base64 = "0.23"

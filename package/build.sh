@@ -44,9 +44,12 @@ VERSION=$(sed -nE '/^\[workspace.package\]/,/^\[/s/^version = "(.*)"/\1/p' Cargo
 if [[ -n ${BINARIES:-} ]]; then
     BIN=$BINARIES
 else
-    cargo build ${FLAGS[@]+"${FLAGS[@]}"} --locked -p taillight-app -p taillight-tunnel
+    # Batched UDP sends through sendmsg_x, not public API: this build is not for the App Store.
+    cargo build ${FLAGS[@]+"${FLAGS[@]}"} --locked -p taillight-app -p taillight-tunnel --features taillight-tunnel/apple-private-batching
     BIN=target/$PROFILE
 fi
+# The tunnel must send in batches (the apple-private-batching feature), however it was built.
+nm -u "$BIN/taillight-tunnel" | grep -qx _sendmsg_x || { echo "taillight-tunnel does not import sendmsg_x: built without apple-private-batching" >&2; exit 1; }
 # deny.toml leaves out an advisory that is only about Intel.
 for program in taillight taillight-tunnel; do
     [[ $(lipo -archs "$BIN/$program") == arm64 ]] || { echo "$program is not for Apple silicon alone" >&2; exit 1; }

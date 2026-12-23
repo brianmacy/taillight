@@ -169,7 +169,7 @@ pub trait MenuHandler: TrafficSource + SettingsSource {
 pub enum Waited {
     /// The count of changes now: new, or the same after the wait's time.
     Changed(u64),
-    /// The tunnel can't say when something changes: the state is asked for every [`REFRESH`].
+    /// The tunnel can't say when something changes: the state is asked for every two seconds.
     CantTell,
     /// There is no tunnel to ask now.
     NoTunnel,

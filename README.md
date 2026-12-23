@@ -58,6 +58,9 @@ package/build.sh --release
 
 A release build uses fat LTO with one codegen unit (`[profile.release]` in `Cargo.toml`): the binaries are about a
 third smaller and the build takes about a minute longer; packets per second are the same.
+`package/build.sh` and the release workflow turn on `apple-private-batching` (a feature of `taillight-tunnel`), with
+which the fork sends up to 32 UDP datagrams per system call through `sendmsg_x`. That is not public API, so a build
+for the App Store leaves the feature out; the builds for GitHub and Homebrew check that the tunnel imports it.
 
 It signs ad hoc unless `package/signing.yaml` names a Developer ID identity, the team and the two provisioning profiles (copy
 [`signing.example.yaml`](package/signing.example.yaml); the file is not committed). An ad-hoc bundle verifies but macOS will not

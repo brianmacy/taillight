@@ -25,8 +25,14 @@ taillight-taildrop.workspace = true
 futures-util = { workspace = true, features = ["alloc"] }
 tokio = { workspace = true, features = ["fs"] }
 ts_netstack_smoltcp.workspace = true
+ts_runtime = { workspace = true, optional = true }
 ts_tls_util.workspace = true
 tracing.workspace = true
+
+[features]
+# The fork sends up to 32 UDP datagrams per system call with `sendmsg_x`, which is not public API: for the builds on
+# GitHub and Homebrew, never for the App Store. Off by default; package/build.sh and the release workflow turn it on.
+apple-private-batching = ["dep:ts_runtime", "ts_runtime/apple-private-batching"]
 
 [dev-dependencies]
 # The test control server and nodes, for the full-path test; tests only.

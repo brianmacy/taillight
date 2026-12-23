@@ -141,7 +141,7 @@ pub trait Os: Send + Sync + 'static {
         Vec::new()
     }
     /// Calls `changed` when the Mac's networks change, until what it returns is dropped; `None` if they can't be
-    /// watched, and then they are read again at each [`REFRESH`].
+    /// watched, and then they are read again at each `REFRESH`.
     fn watch_networks(&self, changed: Box<dyn Fn() + Send + Sync>) -> Option<NetworkWatch> {
         let _ = changed;
         None

@@ -61,7 +61,9 @@ jobs:
       # No cache, so that nothing but the source goes into the release.
       - name: Build
         run: |
-          cargo build --release --locked -p taillight-app -p taillight-tunnel
+          # Batched UDP sends through sendmsg_x, not public API: this build is for GitHub and Homebrew, not the App Store.
+          cargo build --release --locked -p taillight-app -p taillight-tunnel --features taillight-tunnel/apple-private-batching
+          nm -u target/release/taillight-tunnel | grep -qx _sendmsg_x || { echo "taillight-tunnel does not import sendmsg_x" >&2; exit 1; }
           mkdir binaries
           cp target/release/taillight target/release/taillight-tunnel binaries/
 
