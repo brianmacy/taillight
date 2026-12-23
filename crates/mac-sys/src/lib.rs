@@ -12,6 +12,7 @@ pub mod login_item;
 pub mod looks;
 pub mod menu_bar;
 mod menu_header;
+pub mod network_dns;
 mod network_settings;
 pub mod notification;
 pub mod off_main;
