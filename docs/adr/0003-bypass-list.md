@@ -44,6 +44,14 @@ The tunnel tells macOS which routes enter it (`includedRoutes`) and which do not
   `198.18.0.0/15`, which containers use. A network tells this Mac itself how large it is, so one that claims
   addresses of the internet would otherwise pull their traffic and DNS out of the exit node. In a network with
   public addresses, put its range on the list to reach its devices directly.
+
+  Accepted limits (brianmacy/taillight#12):
+  - A network that claims all of `10.0.0.0/8` gets all of it. Such networks exist, in companies above all, and a smallest
+    size would cut their users off from devices beside them. None of these addresses are on the internet, so no internet
+    traffic or public resolver leaves the exit node this way, and subnet routes of the tailnet inside the range still win.
+    Who wants none of it takes `local` off the list.
+  - A network with public addresses, IPv4 or IPv6, or with those of `100.64.0.0/10`, is not local. Nothing tells its claim
+    from a hostile one: even a single `/64` could hold the resolver.
 - **IPv6 never leaks.** With an exit node on, `::/0` always enters the tunnel, also when the exit node offers no IPv6. Such packets
   are then dropped in the tunnel, not sent directly. Only IPv6 entries on the bypass list go directly.
 - **DNS is not affected.** Names are resolved as the [DNS settings](0002-parity.md) say, also for bypassed addresses. A name of

@@ -30,6 +30,11 @@ checking on by default, installing on a click by default. Taillight follows it s
      the extension's that macOS runs. If they differ, it disconnects, has macOS replace the extension, and connects again
      if it was connected. That also covers an app that was replaced by hand. An older build never replaces a newer
      extension: to go back, remove the app first, which removes the extension.
+     The app that asks makes this check, because macOS asks only that app. So a signed copy from before the check
+     (0.1.2 or older) can still put its own extension in place; nothing in a newer version can prevent that, and it takes
+     somebody who can run that copy and get it into `/Applications`. The build is the number of commits on `main`, and the
+     release workflow refuses a tag that is not on `main`, so a later release never has a lower one
+     (brianmacy/taillight#17).
    - The tunnel restarts once, a cut of some seconds. There is no tunnel meanwhile, so internet traffic leaves directly,
      also with an exit node and `when_no_exit_node: block`. Settings says so before the click.
    - If the user can't write to `/Applications`, macOS asks for an administrator's password. The copy then belongs to
