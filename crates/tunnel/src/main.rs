@@ -1,20 +1,23 @@
 //! Taillight's system extension: the packet tunnel macOS starts when the VPN connects.
 
+// deny.toml leaves out RUSTSEC-2026-0620, which is only about Intel's AVX-512: no Intel build may exist (#8).
+#[cfg(not(target_arch = "aarch64"))]
+compile_error!("Taillight is for Apple silicon only: see deny.toml");
+
 mod log;
 
 use std::{
-    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock, PoisonError, RwLock},
+    sync::{Arc, OnceLock},
 };
 
 use ipnet::IpNet;
 use taillight_core::{
-    ipc::{self, Request, Response},
+    ipc::{self, Request},
     traffic::Counters,
     tunnel_settings::TunnelSettings,
 };
-use taillight_engine::{Engine, Held, Os, Secrets};
+use taillight_engine::{Keeper, Os, Secrets};
 use taillight_mac_sys::{
     backups, host, interfaces, keychain,
     tunnel::{self, StartOptions, Tunnel, TunnelHandler},
@@ -77,52 +80,22 @@ impl Os for MacOs {
     }
 }
 
-/// What runs in the tunnel: the engine, or, when it could not start and the settings ask to block, what holds
-/// internet traffic back.
-enum Running {
-    Engine(Engine),
-    Held(Held),
-}
-
-impl Running {
-    fn engine(&self) -> Option<&Engine> {
-        match self {
-            Running::Engine(engine) => Some(engine),
-            Running::Held(_) => None,
-        }
-    }
-}
-
-/// The engine while the tunnel runs. Messages and packets read it; only start and stop write it. The app's
-/// messages and those of the Mach service share it.
+/// The engine while the tunnel runs. The app's messages and those of the Mach service share it.
 #[derive(Default, Clone)]
-struct Handler {
-    engine: Arc<RwLock<Option<Running>>>,
-}
-
-impl Handler {
-    fn engine(&self) -> std::sync::RwLockReadGuard<'_, Option<Running>> {
-        self.engine.read().unwrap_or_else(PoisonError::into_inner)
-    }
-}
+struct Handler(Keeper);
 
 impl Handler {
     /// Answers another app of the team, through the Mach service: only what reads.
     fn read_only(&self, message: &[u8]) -> Vec<u8> {
         match ipc::decode::<Request>(message) {
             Ok(request) if request.reads_only() => self.message(message.to_vec()),
-            Ok(request) => refuse(
+            Ok(request) => ipc::refuse(
                 message,
                 format!("`{}` is for the Taillight app only", request.name()),
             ),
-            Err(e) => refuse(message, e.to_string()),
+            Err(e) => ipc::refuse(message, e.to_string()),
         }
     }
-}
-
-/// The answer to `question` that says why there is no other.
-fn refuse(question: &[u8], why: String) -> Vec<u8> {
-    ipc::answer(question, &Response::Error { message: why })
 }
 
 /// The Mach service, for the life of the process.
@@ -168,73 +141,32 @@ fn keep_out_of_backups(folder: &Path) {
 
 impl TunnelHandler for Handler {
     fn start(&self, tunnel: Tunnel, options: StartOptions) -> Result<(), String> {
-        // An old one first: two would share the keys and the UDP port.
-        self.stop();
+        // Before anything that can fail, as an old one would go on with other settings.
+        self.0.stop();
         let folder = state_dir()?;
         keep_out_of_backups(&folder);
-        let os: Arc<dyn Os> = Arc::new(MacOs(tunnel));
         let yaml = options.settings_yaml.as_deref();
-        // With `block`, a failure to start keeps internet traffic in the tunnel rather than letting it out directly.
-        let running = match Engine::start(os.clone(), yaml, &folder) {
-            Ok(engine) => Running::Engine(engine),
-            Err(problem) => Running::Held(Held::after_failure(os, yaml, &folder, problem)?),
-        };
-        *self.engine.write().unwrap_or_else(PoisonError::into_inner) = Some(running);
-        Ok(())
+        self.0.start(Arc::new(MacOs(tunnel)), yaml, &folder)
     }
 
     fn stop(&self) {
-        let engine = self
-            .engine
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(Running::Engine(engine)) = engine {
-            engine.stop();
-        }
+        self.0.stop();
     }
 
     fn message(&self, message: Vec<u8>) -> Vec<u8> {
-        // A panic is in the system log (see log::init); the app still gets an answer.
-        let answer = catch_unwind(AssertUnwindSafe(|| match &*self.engine() {
-            Some(Running::Engine(engine)) => engine.message(&message),
-            Some(Running::Held(held)) => held.message(&message),
-            None => refuse(
-                &message,
-                "the tunnel has no engine: it was stopped or did not start".into(),
-            ),
-        }));
-        answer.unwrap_or_else(|_| {
-            refuse(
-                &message,
-                "the tunnel failed while answering; see the system log".into(),
-            )
-        })
+        self.0.message(&message)
     }
 
     fn sleep(&self) {
-        if let Some(engine) = self.engine().as_ref().and_then(Running::engine) {
-            engine.sleep();
-        }
+        self.0.sleep();
     }
 
     fn wake(&self) {
-        if let Some(engine) = self.engine().as_ref().and_then(Running::engine) {
-            engine.wake();
-        }
+        self.0.wake();
     }
 
     fn packets_from_os(&self, packets: Vec<Vec<u8>>) {
-        // Without this a panic would end the extension, and what was blocked would leave directly until macOS
-        // starts it again. This way only these packets are lost; the panic is in the system log.
-        let passed = catch_unwind(AssertUnwindSafe(|| {
-            if let Some(engine) = self.engine().as_ref().and_then(Running::engine) {
-                engine.packets_from_os(packets);
-            }
-        }));
-        if passed.is_err() {
-            tracing::error!("packets from macOS were dropped after a panic");
-        }
+        self.0.packets_from_os(packets);
     }
 }
 
@@ -247,6 +179,8 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use taillight_core::ipc::Response;
+
     use super::*;
 
     fn answer(handler: &Handler, request: &Request) -> Response {

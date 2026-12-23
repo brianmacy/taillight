@@ -55,7 +55,7 @@ fn log_settings() {
 }
 
 /// Shows a notification with `title` and `body`. `id` names it: a later one with the same `id`
-/// replaces it. Whether macOS took it goes to the system log.
+/// replaces it. Whether macOS took it goes to the system log, with the `id`: it must not name a file.
 pub fn post(id: &str, title: &str, body: &str) {
     let content = UNMutableNotificationContent::new();
     content.setTitle(&NSString::from_str(title));

@@ -29,6 +29,9 @@ const MOST_WAITING: usize = 500;
 const MOST_BYTES: u64 = 100 << 30;
 /// How much of the disk stays free: macOS itself gets into trouble on a full one.
 const KEEP_FREE: u64 = 10 << 30;
+/// On a disk with less free than that, small files still come: this much may wait together, and this much stays free.
+const SMALL_BYTES: u64 = 256 << 20;
+const KEEP_FREE_OF_SMALL: u64 = 2 << 30;
 /// How long files are taken after the app last asked for them: it asks every few seconds.
 const WANTED_FOR: Duration = Duration::from_secs(30);
 
@@ -143,17 +146,21 @@ impl PeerApi {
         lock(&self.inbox).clone()
     }
 
-    /// Up to [`CHUNK`] bytes of a waiting file from `offset`, and whether they are its last.
+    /// Up to [`CHUNK`] bytes of a waiting file from `offset`, and whether they are its last. As with all that the app
+    /// asks here, an error does not name the file: it goes to the system log too.
     pub fn chunk(&self, name: &str, offset: u64) -> Result<(Vec<u8>, bool), String> {
         let path = self.waiting_path(name)?;
-        let mut file = std::fs::File::open(&path).map_err(|e| format!("{name}: {e}"))?;
-        let size = file.metadata().map_err(|e| format!("{name}: {e}"))?.len();
+        let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+        let size = file.metadata().map_err(|e| e.to_string())?.len();
+        if offset > size {
+            return Err(format!("the file has {size} bytes, not {offset}"));
+        }
         file.seek(SeekFrom::Start(offset))
-            .map_err(|e| format!("{name}: {e}"))?;
+            .map_err(|e| e.to_string())?;
         let mut data = Vec::with_capacity(CHUNK);
         file.take(CHUNK as u64)
             .read_to_end(&mut data)
-            .map_err(|e| format!("{name}: {e}"))?;
+            .map_err(|e| e.to_string())?;
         let end = offset.saturating_add(data.len() as u64) >= size;
         Ok((data, end))
     }
@@ -161,7 +168,7 @@ impl PeerApi {
     /// The app has the whole file: delete it here.
     pub fn taken(&self, name: &str) -> Result<(), String> {
         let path = self.waiting_path(name)?;
-        std::fs::remove_file(&path).map_err(|e| format!("{name}: {e}"))?;
+        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
         lock(&self.inbox).retain(|file| file.name != name);
         Ok(())
     }
@@ -171,7 +178,7 @@ impl PeerApi {
         if lock(&self.inbox).iter().any(|file| file.name == name) {
             Ok(self.folder.join(name))
         } else {
-            Err(format!("no file {name} waits"))
+            Err("no file of that name waits".into())
         }
     }
 }
@@ -201,8 +208,8 @@ fn sizes(folder: &Path) -> std::io::Result<(u64, u64)> {
 
 /// How many more bytes may be stored.
 fn room((used, free): (u64, u64)) -> u64 {
-    let of_ours = MOST_BYTES.saturating_sub(used);
-    of_ours.min(free.saturating_sub(KEEP_FREE))
+    let below = |most: u64, keep: u64| most.saturating_sub(used).min(free.saturating_sub(keep));
+    below(MOST_BYTES, KEEP_FREE).max(below(SMALL_BYTES, KEEP_FREE_OF_SMALL))
 }
 
 /// Notes a file that arrived whole.
@@ -394,6 +401,19 @@ mod tests {
         assert!(api.chunk(".hidden.partial", 0).is_err());
         assert!(!folder.path().join(".hidden.partial").exists());
         assert_eq!(api.chunk("left.txt", 0).unwrap(), (b"kept".to_vec(), true));
+        assert_eq!(api.chunk("left.txt", 4).unwrap(), (Vec::new(), true));
+        for offset in [5, u64::MAX] {
+            assert!(api.chunk("left.txt", offset).is_err(), "{offset}");
+        }
+        // The errors reach the system log, which other programs can read.
+        std::fs::remove_file(folder.path().join("left.txt")).unwrap();
+        for error in [
+            api.chunk("left.txt", 0).unwrap_err(),
+            api.taken("left.txt").unwrap_err(),
+            api.taken("other.txt").unwrap_err(),
+        ] {
+            assert!(!error.contains(".txt"), "{error}");
+        }
     }
 
     #[tokio::test]
@@ -438,7 +458,12 @@ mod tests {
         assert_eq!(room((0, 500 * GB)), MOST_BYTES);
         assert_eq!(room((MOST_BYTES - GB, 500 * GB)), GB);
         assert_eq!(room((0, KEEP_FREE + GB)), GB);
-        assert_eq!(room((0, GB)), 0);
+        // A disk that is rather full still takes small files, but is never filled.
+        assert_eq!(room((0, KEEP_FREE)), SMALL_BYTES);
+        assert_eq!(room((SMALL_BYTES - 1024, 5 * GB)), 1024);
+        assert_eq!(room((SMALL_BYTES, 5 * GB)), 0);
+        assert_eq!(room((0, KEEP_FREE_OF_SMALL + 1024)), 1024);
+        assert_eq!(room((0, KEEP_FREE_OF_SMALL)), 0);
         assert_eq!(room((MOST_BYTES + GB, 500 * GB)), 0);
         let folder = tempfile::tempdir().unwrap();
         std::fs::write(folder.path().join(".a.partial"), [0; 5]).unwrap();

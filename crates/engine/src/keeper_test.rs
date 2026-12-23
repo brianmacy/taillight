@@ -1,0 +1,254 @@
+//! A tunnel whose engine breaks: another one takes over, or the status says what is wrong, and internet traffic that is
+//! blocked stays so throughout.
+
+use std::{
+    sync::{Mutex, atomic::AtomicBool, mpsc},
+    time::Instant,
+};
+
+use taillight_core::udp;
+
+use super::{
+    full_path_test::{MAC, Net, PATIENCE},
+    *,
+};
+
+const PORT: u16 = 4343;
+
+/// macOS, as far as the engine sees it: what it was given, and whether taking packets panics.
+struct Mac {
+    settings: Mutex<Vec<TunnelSettings>>,
+    packets: Mutex<mpsc::Sender<Vec<u8>>>,
+    panics: AtomicBool,
+}
+
+impl Os for Mac {
+    fn set_settings(&self, settings: &TunnelSettings) -> Result<(), String> {
+        lock(&self.settings).push(settings.clone());
+        Ok(())
+    }
+
+    fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), String> {
+        if self.panics.load(Ordering::Relaxed) {
+            panic!("a fault in the engine");
+        }
+        for packet in packets {
+            lock(&self.packets)
+                .send(packet.clone())
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn local_networks(&self) -> Result<Vec<IpNet>, String> {
+        Ok(Vec::new())
+    }
+
+    fn counters(&self) -> Result<taillight_core::traffic::Counters, String> {
+        Ok(Default::default())
+    }
+
+    fn host_name(&self) -> Option<String> {
+        None
+    }
+}
+
+fn mac() -> (Arc<Mac>, mpsc::Receiver<Vec<u8>>) {
+    let (packets, from_tailnet) = mpsc::channel();
+    let mac = Mac {
+        settings: Mutex::default(),
+        packets: Mutex::new(packets),
+        panics: AtomicBool::new(false),
+    };
+    (Arc::new(mac), from_tailnet)
+}
+
+fn status(keeper: &Keeper) -> Option<Status> {
+    match ipc::decode(&keeper.message(&ipc::encode(&Request::Status))).unwrap() {
+        Response::Status(status) => Some(*status),
+        // Between two engines.
+        _ => None,
+    }
+}
+
+/// Waits until the status is as `wanted`, doing `meanwhile` again and again.
+fn wait_for(
+    keeper: &Keeper,
+    what: &str,
+    mut meanwhile: impl FnMut(),
+    wanted: impl Fn(&Status) -> bool,
+) -> Status {
+    let start = Instant::now();
+    loop {
+        meanwhile();
+        let status = status(keeper);
+        if let Some(status) = status.clone().filter(&wanted) {
+            return status;
+        }
+        assert!(start.elapsed() < PATIENCE, "{what}: {status:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn another_engine_takes_over_from_one_that_keeps_panicking() {
+    let net = Net::start();
+    let (mac, from_tailnet) = mac();
+    let keeper = Keeper::default();
+    // No exit node is there, so internet traffic is blocked, before and after.
+    let settings = "exit_nodes: [gone]\n";
+    keeper
+        .start_with(
+            mac.clone(),
+            Some(settings),
+            net.state_dir.path(),
+            net.config(),
+        )
+        .unwrap();
+    let socket = net.runtime.block_on(net.peer.bind(PORT));
+    let to_mac = SocketAddr::new(MAC.into(), PORT);
+    let send = || {
+        let sent = net.runtime.block_on(socket.send_to(to_mac, b"word"));
+        sent.unwrap();
+    };
+    let arrives = || {
+        let start = Instant::now();
+        while start.elapsed() < PATIENCE {
+            send();
+            if let Ok(packet) = from_tailnet.recv_timeout(Duration::from_millis(500))
+                && udp::parse(&packet).is_some_and(|it| it.payload == b"word")
+            {
+                return;
+            }
+        }
+        panic!("no packet from the peer reached macOS");
+    };
+    let running = |s: &Status| s.state == State::Running && s.blocking && !s.peers.is_empty();
+
+    net.send_netmaps(1);
+    wait_for(&keeper, "the first engine", || {}, running);
+    arrives();
+
+    // Nothing gets to macOS any more: the engine is broken, and another one starts at once.
+    mac.panics.store(true, Ordering::Relaxed);
+    let start = Instant::now();
+    while net.control.requests().streams < 2 {
+        assert!(start.elapsed() < PATIENCE, "no other engine");
+        send();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    mac.panics.store(false, Ordering::Relaxed);
+    net.send_netmaps(2);
+    wait_for(&keeper, "the second engine", || {}, running);
+    arrives();
+
+    // It breaks as well. The third waits, and until then the status says so.
+    mac.panics.store(true, Ordering::Relaxed);
+    let held = wait_for(&keeper, "no engine", send, |s| s.state == State::Stopped);
+    assert!(held.blocking);
+    assert!(held.problem.contains("packets for macOS"), "{held:?}");
+
+    // Whatever macOS was given, internet traffic never had a way around the tunnel.
+    let everything: IpNet = "0.0.0.0/0".parse().unwrap();
+    let everything6: IpNet = "::/0".parse().unwrap();
+    for given in lock(&mac.settings).iter() {
+        let into_tunnel = &given.routes.included;
+        assert!(into_tunnel.contains(&everything) && into_tunnel.contains(&everything6));
+    }
+
+    // Stopping does not wait for the pause to end, and nothing starts after it.
+    let start = Instant::now();
+    keeper.stop();
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(status(&keeper).is_none());
+}
+
+/// An engine whose control server never answers.
+fn alone(settings: &str) -> (Keeper, Arc<Mac>, tempfile::TempDir) {
+    let (mac, _) = mac();
+    let folder = tempfile::tempdir().unwrap();
+    let keeper = Keeper::default();
+    let config = |config: &mut Config| {
+        // The discard port: nobody is there.
+        config.control_server_url = "http://127.0.0.1:9".parse().unwrap();
+        config.udp_port = 0;
+    };
+    keeper
+        .start_with(mac.clone(), Some(settings), folder.path(), config)
+        .unwrap();
+    (keeper, mac, folder)
+}
+
+#[test]
+fn settings_changed_since_the_start_outlast_the_engine() {
+    let (keeper, mac, _folder) = alone("exit_nodes: []\n");
+    let settings_yaml = "exit_nodes: [gone]\n".into();
+    let answer = keeper.message(&ipc::encode(&Request::Apply { settings_yaml }));
+    assert!(matches!(ipc::decode(&answer).unwrap(), Response::Ok));
+    keeper.on_engine(|engine| engine.shared.broken("a test"));
+    wait_for(
+        &keeper,
+        "blocked",
+        || {},
+        |s| s.state == State::Starting && s.blocking,
+    );
+    keeper.on_engine(|engine| assert_eq!(engine.settings().exit_nodes, ["gone"]));
+
+    // The other way round: with `direct`, a broken engine does not keep internet traffic in.
+    let settings_yaml = "exit_nodes: [gone]\nwhen_no_exit_node: direct\n".into();
+    keeper.message(&ipc::encode(&Request::Apply { settings_yaml }));
+    keeper.on_engine(|engine| engine.shared.broken("a test"));
+    wait_for(
+        &keeper,
+        "stopped",
+        || {},
+        |s| s.state == State::Stopped && !s.blocking,
+    );
+    let everything: IpNet = "0.0.0.0/0".parse().unwrap();
+    let last = lock(&mac.settings).last().unwrap().clone();
+    assert!(!last.routes.included.contains(&everything));
+    keeper.stop();
+}
+
+#[test]
+fn packets_that_find_no_space_neither_wait_for_good_nor_hold_up_a_stop() {
+    let (keeper, _mac, _folder) = alone("exit_nodes: []\n");
+    // The tailnet's side is full, and stays so while others get their packets through.
+    let full = |keeper: &Keeper| {
+        keeper.on_engine(|engine| {
+            let others = async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    engine.shared.bounded(async {}).await.unwrap();
+                }
+            };
+            let waiting = engine.shared.bounded(std::future::pending::<()>());
+            engine.runtime.block_on(async {
+                tokio::select! {
+                    waited = waiting => waited.unwrap_err(),
+                    () = others => unreachable!(),
+                }
+            })
+        })
+    };
+    let start = Instant::now();
+    assert!(full(&keeper).contains("stayed full"));
+    assert!(start.elapsed() >= SEND_WAIT);
+
+    let (ready, waits) = mpsc::channel();
+    let waiting = std::thread::spawn({
+        let keeper = keeper.clone();
+        move || {
+            keeper.on_engine(|engine| {
+                ready.send(()).unwrap();
+                engine
+                    .runtime
+                    .block_on(engine.shared.bounded(std::future::pending::<()>()))
+                    .unwrap_err()
+            })
+        }
+    });
+    waits.recv().unwrap();
+    keeper.stop();
+    assert_eq!(waiting.join().unwrap(), "the engine stops");
+}

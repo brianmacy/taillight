@@ -19,7 +19,10 @@ use taillight_core::{
 };
 use taillight_mac_sys::{notification, quarantine, vpn::VpnStatus};
 
-use crate::{menu::log_failure, run};
+use crate::{
+    menu::{log_failure, log_private_failure},
+    run,
+};
 
 /// How often the app looks for files and checks the tunnel takes them.
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
@@ -84,14 +87,14 @@ impl Files {
                 self.failed.remove(name);
             }
             Err(why) => {
-                log_failure(&format!("{name} was not taken"), &why);
+                log_private_failure("a file was not taken", &format!("{name}: {why}"));
                 let first = self.failed.insert(name.clone(), Instant::now()).is_none();
                 if first && !self.saved.contains_key(name) {
                     notification::post(
-                        &format!("taildrop-failed-{name}"),
+                        &notification_id(),
                         &format!("{name} could not be saved"),
                         "Taillight keeps it and tries again every minute. Check that the folder for \
-                         received files exists and has room.",
+                         received files exists, has room, and is on a disk that can mark downloads.",
                     );
                 }
             }
@@ -172,6 +175,9 @@ fn save(
         .suffix(taildrop::PARTIAL)
         .tempfile_in(folder)
         .map_err(|e| format!("{}: {e}", folder.display()))?;
+    // Before it has its name: whoever opens it gets macOS's check of what came from elsewhere. Also before anything is
+    // fetched: on a disk that refuses the mark, each try would otherwise copy the whole file for nothing.
+    quarantine::set(partial.path())?;
     let mut offset = 0;
     loop {
         let (data, end) = chunk(offset)?;
@@ -184,8 +190,6 @@ fn save(
             return Err(format!("{name}: the tunnel gave nothing more"));
         }
     }
-    // Before it has its name: whoever opens it gets macOS's check of what came from elsewhere.
-    quarantine::set(partial.path())?;
     partial.as_file().sync_all().map_err(|e| e.to_string())?;
     // Another file may take the name meanwhile; then the next free one is tried.
     loop {
@@ -196,6 +200,13 @@ fn save(
             Err(e) => return Err(format!("{}: {}", path.display(), e.error)),
         }
     }
+}
+
+/// An id of its own for a notification about a file. The system log shows it, so it does not name the file.
+fn notification_id() -> String {
+    use std::hash::BuildHasher;
+    let drawn = std::hash::RandomState::new().hash_one(0);
+    format!("taildrop-{drawn:x}")
 }
 
 fn announce(file: &InboxFile, path: &Path) {
@@ -209,7 +220,7 @@ fn announce(file: &InboxFile, path: &Path) {
         &file.sender
     };
     notification::post(
-        &format!("taildrop-{}", path.display()),
+        &notification_id(),
         &format!("Received {name}"),
         &format!("From {sender}, in {}", folder_name(path)),
     );
@@ -232,7 +243,21 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         std::fs::write(folder.path().join("a.txt"), b"older").unwrap();
         let body = b"hello, mac".to_vec();
+        let marks = |path: &Path| {
+            let marks = std::process::Command::new("/usr/bin/xattr")
+                .arg(path)
+                .output()
+                .unwrap();
+            String::from_utf8(marks.stdout).unwrap()
+        };
         let path = save(folder.path(), "a.txt", |offset| {
+            // In quarantine before anything is fetched, so a disk that refuses the mark costs no copy of the file.
+            let partial = std::fs::read_dir(folder.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.to_string_lossy().ends_with(taildrop::PARTIAL))
+                .expect("a partial file");
+            assert!(marks(&partial).contains("com.apple.quarantine"));
             let start = offset as usize;
             let end = (start + 4).min(body.len());
             Ok((body[start..end].to_vec(), end == body.len()))
@@ -240,12 +265,7 @@ mod tests {
         .unwrap();
         assert_ne!(path, folder.path().join("a.txt"));
         assert_eq!(std::fs::read(&path).unwrap(), body);
-        let marks = std::process::Command::new("/usr/bin/xattr")
-            .arg(&path)
-            .output()
-            .unwrap();
-        let marks = String::from_utf8(marks.stdout).unwrap();
-        assert!(marks.contains("com.apple.quarantine"), "{marks}");
+        assert!(marks(&path).contains("com.apple.quarantine"));
         assert_eq!(
             std::fs::read(folder.path().join("a.txt")).unwrap(),
             b"older"
@@ -294,6 +314,11 @@ mod tests {
     fn the_notification_names_the_folder_without_its_path() {
         let path = Path::new("/Users/someone/Downloads/lawn plan.pdf");
         assert_eq!(folder_name(path), "Downloads");
+    }
+
+    #[test]
+    fn notifications_about_files_have_ids_of_their_own() {
+        assert_ne!(notification_id(), notification_id());
     }
 
     #[test]

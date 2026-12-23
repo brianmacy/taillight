@@ -4,6 +4,7 @@
 //! failed send starts again: `GET` on the same path answers that there is nothing to resume.
 
 use std::{
+    collections::HashMap,
     convert::Infallible,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
@@ -26,6 +27,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::Semaphore,
+    time::Instant,
 };
 
 /// The path every file is put under.
@@ -37,10 +39,15 @@ const CHUNK: usize = 256 * 1024;
 /// get to hear that they may not.
 const CONNECTIONS: usize = 32;
 const STRANGERS: usize = 4;
-/// How long a sender may take over a request's head, and between two parts of a file.
+/// How many of [`CONNECTIONS`] one device may have, so that none keeps the others out.
+const PER_SENDER: usize = 8;
+/// How long a sender may take over a request's head.
 const HEAD_WAIT: Duration = Duration::from_secs(15);
-const BODY_WAIT: Duration = Duration::from_secs(60);
-/// How long a whole file may take. [`BODY_WAIT`] alone would let a sender trickle for good.
+/// The slowest a file may come: this much in each stretch of this long, except the last. A sender that sends a byte
+/// now and then would otherwise hold its connection for [`FILE_WAIT`].
+const PACE_WAIT: Duration = Duration::from_secs(60);
+const PACE_BYTES: u64 = 256 * 1024;
+/// How long a whole file may take.
 const FILE_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 /// How much is stored before the room is looked at again: other files and programs fill the disk meanwhile.
 const ROOM_FOR: u64 = 64 << 20;
@@ -113,19 +120,28 @@ where
         Arc::new(Semaphore::new(CONNECTIONS)),
         Arc::new(Semaphore::new(STRANGERS)),
     );
+    // The places of each device that has a connection.
+    let mut each: HashMap<String, Arc<Semaphore>> = HashMap::new();
     loop {
         let (stream, peer) = accept().await?;
-        let places = match (server.senders)(peer.ip()) {
-            Some(_) => &known,
-            None => &strangers,
+        let (places, own) = match (server.senders)(peer.ip()) {
+            Some(sender) => {
+                each.retain(|_, places| places.available_permits() < PER_SENDER);
+                let own = each
+                    .entry(sender)
+                    .or_insert_with(|| Arc::new(Semaphore::new(PER_SENDER)));
+                (&known, Some(own.clone()))
+            }
+            None => (&strangers, None),
         };
+        let own = own.map(Semaphore::try_acquire_owned).transpose();
         // Dropping the stream closes the connection.
-        let Ok(place) = places.clone().try_acquire_owned() else {
+        let (Ok(own), Ok(place)) = (own, places.clone().try_acquire_owned()) else {
             continue;
         };
         let server = server.clone();
         tokio::spawn(async move {
-            let _place = place;
+            let _places = (own, place);
             let service = service_fn(move |request| {
                 let server = server.clone();
                 async move { Ok::<_, Infallible>(server.handle(peer.ip(), request).await) }
@@ -195,10 +211,15 @@ impl Server {
             .map_err(|e| format!("{}: {e}", self.folder.display()))?;
         let mut file = tokio::fs::File::from_std(partial.reopen().map_err(|e| e.to_string())?);
         let (mut bytes, mut room) = (0, 0);
+        let (mut pace_until, mut came) = (Instant::now() + PACE_WAIT, 0);
         loop {
-            let frame = tokio::time::timeout(BODY_WAIT, body.frame())
-                .await
-                .map_err(|_| "the sender went quiet".to_string())?;
+            let Ok(frame) = tokio::time::timeout_at(pace_until, body.frame()).await else {
+                if came < PACE_BYTES {
+                    return Err("the sender is too slow".to_string().into());
+                }
+                (pace_until, came) = (Instant::now() + PACE_WAIT, 0);
+                continue;
+            };
             let Some(frame) = frame else { break };
             let frame = frame.map_err(|e| format!("the sender stopped: {e}"))?;
             if let Ok(data) = frame.into_data() {
@@ -207,8 +228,12 @@ impl Server {
                     room = (self.room)().map_err(Refused::NoRoom)?.min(ROOM_FOR);
                 }
                 room = room.checked_sub(length).ok_or_else(Refused::no_room)?;
+                let writing = Instant::now();
                 file.write_all(&data).await.map_err(|e| e.to_string())?;
+                // A slow disk here is not the sender's fault.
+                pace_until += writing.elapsed();
                 bytes += length;
+                came += length;
             }
         }
         file.sync_all().await.map_err(|e| e.to_string())?;
@@ -370,6 +395,112 @@ mod tests {
         let mut byte = [0];
         let read = tokio::time::timeout(Duration::from_secs(5), one_more.read(&mut byte)).await;
         assert_eq!(read.expect("it was closed").unwrap(), 0);
+    }
+
+    /// A server whose connections come from a channel, each with its sender's address, in a folder of its own.
+    fn serve_streams() -> (
+        tokio::sync::mpsc::UnboundedSender<(tokio::io::DuplexStream, SocketAddr)>,
+        tempfile::TempDir,
+    ) {
+        let (connect, connections) = tokio::sync::mpsc::unbounded_channel();
+        let connections = Arc::new(tokio::sync::Mutex::new(connections));
+        let accept = move || {
+            let connections = connections.clone();
+            async move { connections.lock().await.recv().await.ok_or(String::new()) }
+        };
+        let folder = tempfile::tempdir().unwrap();
+        tokio::spawn(serve_from(
+            accept,
+            folder.path().to_owned(),
+            // A name for each kind of address: several addresses can be one sender.
+            Arc::new(|from| Some(if from.is_ipv6() { "phone" } else { "tablet" }.to_string())),
+            Arc::new(|_| {}),
+            Arc::new(|| Ok(u64::MAX)),
+        ));
+        (connect, folder)
+    }
+
+    /// Sends a file of `parts`, one every `gap`, and gives the answer and how long it took to come.
+    async fn trickle(parts: usize, part: usize, gap: Duration) -> (String, Duration) {
+        let (connect, _folder) = serve_streams();
+        let (mut stream, theirs) = tokio::io::duplex(1 << 20);
+        connect
+            .send((theirs, "127.0.0.1:1".parse().unwrap()))
+            .unwrap();
+        let started = Instant::now();
+        let head = format!(
+            "PUT /v0/put/a.txt HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+            parts * part
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let (mut read, mut write) = tokio::io::split(stream);
+        let sending = async {
+            for _ in 0..parts {
+                tokio::time::sleep(gap).await;
+                // It fails once the server has given up.
+                if write.write_all(&vec![0; part]).await.is_err() {
+                    break;
+                }
+            }
+            std::future::pending::<()>().await;
+        };
+        let mut answer = vec![0; 512];
+        let n = tokio::select! {
+            n = read.read(&mut answer) => n.unwrap(),
+            () = sending => unreachable!(),
+        };
+        let answer = String::from_utf8_lossy(&answer[..n]).into_owned();
+        (answer, started.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sender_that_trickles_loses_its_connection() {
+        let (answer, took) = trickle(10_000, 1, Duration::from_secs(59)).await;
+        assert!(answer.contains("too slow"), "{answer}");
+        assert!(took <= PACE_WAIT + Duration::from_secs(1), "{took:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_sender_that_keeps_the_pace_is_taken() {
+        // Seven minutes, with the least there may be in each, in one part.
+        let (answer, took) = trickle(8, PACE_BYTES as usize, Duration::from_secs(50)).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(took >= Duration::from_secs(400), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn one_device_can_not_take_every_connection() {
+        let (connect, _folder) = serve_streams();
+        let ask = async |from: &str| {
+            let (mut stream, theirs) = tokio::io::duplex(1024);
+            connect.send((theirs, from.parse().unwrap())).unwrap();
+            // The server may have closed it already.
+            let _ = stream
+                .write_all(b"GET /v0/put/a.txt HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await;
+            let mut answer = vec![0; 512];
+            let n = stream.read(&mut answer).await.unwrap();
+            (n > 0).then_some(stream)
+        };
+        let mut open = Vec::new();
+        for _ in 0..PER_SENDER {
+            open.push(ask("127.0.0.1:1").await.expect("a place"));
+        }
+        assert!(
+            ask("127.0.0.2:1").await.is_none(),
+            "one more than its share"
+        );
+        assert!(ask("[::1]:1").await.is_some(), "another device");
+        // A place is free again soon after a connection ends.
+        open.pop();
+        let again = async {
+            while ask("127.0.0.1:1").await.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), again)
+            .await
+            .expect("the place is free");
     }
 
     /// A sender that does not say how much it sends is stopped where the room ends, and nothing is kept.

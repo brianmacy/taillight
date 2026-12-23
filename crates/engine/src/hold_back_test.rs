@@ -75,11 +75,17 @@ impl Os for Mac {
 
 /// [`Engine::start_with`] for a control server that never answers.
 fn try_start(mac: &Arc<Mac>, settings: &str, folder: &Path) -> Result<Engine, String> {
-    Engine::start_with(mac.clone(), Some(settings), folder, |config| {
-        // The discard port: nobody is there.
-        config.control_server_url = "http://127.0.0.1:9".parse().unwrap();
-        config.udp_port = 0;
-    })
+    Engine::start_with(
+        mac.clone(),
+        Some(settings),
+        folder,
+        |config| {
+            // The discard port: nobody is there.
+            config.control_server_url = "http://127.0.0.1:9".parse().unwrap();
+            config.udp_port = 0;
+        },
+        Box::new(|what| panic!("{what} broke")),
+    )
 }
 
 /// An engine whose control server never answers, signed in before or not.
@@ -91,12 +97,7 @@ fn start(settings: &str, signed_in_before: bool) -> (Engine, Arc<Mac>, tempfile:
         std::fs::write(folder.path().join(addresses::FILE), text).unwrap();
     }
     let mac = Arc::new(Mac::default());
-    let engine = Engine::start_with(mac.clone(), Some(settings), folder.path(), |config| {
-        // The discard port: nobody is there.
-        config.control_server_url = "http://127.0.0.1:9".parse().unwrap();
-        config.udp_port = 0;
-    })
-    .unwrap();
+    let engine = try_start(&mac, settings, folder.path()).unwrap();
     (engine, mac, folder)
 }
 

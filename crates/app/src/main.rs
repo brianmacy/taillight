@@ -1,5 +1,9 @@
 //! Taillight's menu bar app, and its command line when given a command.
 
+// deny.toml leaves out RUSTSEC-2026-0620, which is only about Intel's AVX-512: no Intel build may exist (#8).
+#[cfg(not(target_arch = "aarch64"))]
+compile_error!("Taillight is for Apple silicon only: see deny.toml");
+
 mod cli;
 mod edit;
 #[cfg(debug_assertions)]

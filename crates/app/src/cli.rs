@@ -351,7 +351,7 @@ pub fn format_status(status: &Status) -> String {
 }
 
 /// The device that `who` means: a name or an address, also with a port as a log or a server shows it.
-pub fn find<'a>(status: &'a Status, who: &str) -> Option<&'a Device> {
+pub fn find<'a>(status: &'a Status, who: &str) -> Result<&'a Device, String> {
     let address = who.parse::<SocketAddr>().map(|at| at.ip());
     let address = address.or_else(|_| who.trim_matches(['[', ']']).parse::<IpAddr>());
     match address {
@@ -724,14 +724,14 @@ mod tests {
             "[fd7a:115c:a1e0::2]:22",
             "fd7a:115c:a1e0::2",
         ] {
-            let device = find(&status, who).unwrap_or_else(|| panic!("{who}"));
+            let device = find(&status, who).unwrap();
             assert_eq!(
                 format_whois(device, status.owner(device)),
                 "mini.example.ts.net\n  addresses  100.64.0.2, fd7a:115c:a1e0::2\n  system     macOS\n  \
                  user       someone@example.com (Someone)\n"
             );
         }
-        assert!(find(&status, "100.64.0.3").is_none());
+        assert!(find(&status, "100.64.0.3").is_err());
         let tagged = Device {
             tagged: true,
             ..status.peers[0].clone()

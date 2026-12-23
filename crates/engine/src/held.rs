@@ -1,4 +1,4 @@
-//! Internet traffic held back while the engine has not connected, or could not start at all: with an exit node wanted
+//! Internet traffic held back while the engine has not connected, could not start at all, or broke: with an exit node wanted
 //! and `when_no_exit_node: block`, it goes nowhere rather than directly (ADR 0007, brianmacy/taillight#13).
 
 use std::{
@@ -53,13 +53,13 @@ pub(crate) fn tunnel(
     plan::plan(settings, &choice, addresses, &[], &local_networks, &dns).tunnel
 }
 
-/// The tunnel after [`crate::Engine::start`] failed, while the settings ask to block: it keeps internet traffic in the
-/// tunnel, where it is dropped, and answers the status and new settings, so that turning the exit node off is still
+/// The tunnel without an engine: it did not start while the settings ask to block, or it broke. It keeps internet traffic in the
+/// tunnel, where it is dropped, if the settings ask to block, and answers the status and new settings, so that turning the exit node off is still
 /// the way out.
 pub struct Held {
     os: Arc<dyn Os>,
     state_dir: PathBuf,
-    /// Why the engine did not start.
+    /// Why no engine runs.
     problem: String,
     settings: Mutex<Settings>,
     blocking: Mutex<bool>,
@@ -98,6 +98,35 @@ impl Held {
         Ok(held)
     }
 
+    /// Holds the place of an engine that broke with `problem`, until another runs. If macOS does not take the settings,
+    /// it keeps those it had, which kept internet traffic in the tunnel if `blocked`.
+    pub(crate) fn in_place_of(
+        os: Arc<dyn Os>,
+        settings: Settings,
+        state_dir: &Path,
+        problem: String,
+        blocked: bool,
+    ) -> Held {
+        let held = Held {
+            os,
+            state_dir: state_dir.to_owned(),
+            problem,
+            settings: Mutex::new(settings.clone()),
+            blocking: Mutex::new(blocked),
+        };
+        if let Err(error) = held.apply(&settings) {
+            tracing::error!(%error, blocked, "macOS keeps the tunnel's settings of before");
+        }
+        let blocking = *lock(&held.blocking);
+        tracing::error!(problem = %held.problem, blocking, "the tunnel has no engine for now");
+        held
+    }
+
+    /// The settings as they are now.
+    pub(crate) fn settings(&self) -> Settings {
+        lock(&self.settings).clone()
+    }
+
     fn apply(&self, settings: &Settings) -> Result<(), String> {
         let blocking = blocks(settings);
         let addresses = saved_addresses(&self.state_dir);
@@ -117,7 +146,7 @@ impl Held {
             problem: self.problem.clone(),
             blocking,
             exit_nodes,
-            exit_node: blocking.then(|| "none healthy, blocking: Taillight did not start".into()),
+            exit_node: blocking.then(|| "none healthy, blocking: Taillight is not running".into()),
             ..Status::default()
         }
     }
@@ -136,7 +165,7 @@ impl Held {
                 },
             },
             Ok(_) => Response::Error {
-                message: format!("Taillight did not start: {}", self.problem),
+                message: format!("Taillight is not running: {}", self.problem),
             },
             Err(e) => Response::Error {
                 message: e.to_string(),

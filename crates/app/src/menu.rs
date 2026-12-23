@@ -28,13 +28,18 @@ pub(crate) fn log_failure(what: &str, why: &str) {
     LOG.write(Level::Error, &format!("{what}: {why}"));
 }
 
+/// As [`log_failure`], where `why` may name files or folders: the log keeps it private.
+pub(crate) fn log_private_failure(what: &str, why: &str) {
+    LOG.write_private(Level::Error, &format!("{what}:"), why);
+}
+
 /// What the menu knows besides the tunnel.
 #[derive(Default)]
 pub struct AppMenu {
     /// The outcome of the last action, if it is worth showing, and what ends it.
     notice: Mutex<Option<(String, Until)>>,
-    /// Whether the last state was blocking, to notify once when blocking starts.
-    blocking: Mutex<bool>,
+    /// What was wrong in the last state, to notify once when it starts.
+    trouble: Mutex<Option<Trouble>>,
     /// Why the tunnel last gave no answer, to log it once.
     silent: Mutex<Option<String>>,
     /// Why the traffic window last got no figures, to log it once.
@@ -221,16 +226,15 @@ impl MenuHandler for AppMenu {
     fn state(&self) -> MenuState {
         let turning = lock(&self.turning).to;
         let tunnel = tunnel().while_turning(turning);
-        // Not while it starts, when that is how it should be.
-        let blocking = matches!(&tunnel, Tunnel::Up(status) if status.blocking && status.state == State::Running);
-        let was_blocking = std::mem::replace(&mut *lock(&self.blocking), blocking);
-        if blocking && !was_blocking {
-            notification::post(
-                "blocking",
-                "Internet blocked",
-                "No exit node is working, so Taillight stopped internet traffic. To go online without \
-                 one, choose Turn Off Exit Node in the Taillight menu.",
-            );
+        let trouble = match &tunnel {
+            Tunnel::Up(status) => trouble(status),
+            _ => None,
+        };
+        let before = std::mem::replace(&mut *lock(&self.trouble), trouble);
+        if let Some(trouble) = trouble.filter(|_| trouble != before) {
+            let (title, body) = trouble.words();
+            // One id: the later one replaces the earlier.
+            notification::post("blocking", title, body);
         }
         let silent = match &tunnel {
             Tunnel::Unknown(why) => Some(why.clone()),
@@ -281,6 +285,7 @@ impl MenuHandler for AppMenu {
         self.set_notice(before, until);
         changed();
         let failure = failure(&action);
+        let sends_files = matches!(action, MenuAction::SendFiles { .. });
         let result = match action {
             MenuAction::Install => run::install().map(|()| None),
             MenuAction::Connect | MenuAction::Disconnect => {
@@ -319,7 +324,11 @@ impl MenuHandler for AppMenu {
                 .map(|url| url.map(|_| "Continue in your browser to sign in.".into())),
         };
         let after = result.unwrap_or_else(|why| {
-            log_failure(&failure, &why);
+            if sends_files {
+                log_private_failure("files could not be sent", &why);
+            } else {
+                log_failure(&failure, &why);
+            }
             Some(failure)
         });
         self.set_notice(after, until);
@@ -525,6 +534,50 @@ fn header(title: &str, detail: &str, switch: Option<bool>) -> Header {
     }
 }
 
+/// What the user has to hear of even with the menu closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trouble {
+    /// No exit node works, and internet traffic is blocked.
+    Blocked,
+    /// The tunnel stopped working, and internet traffic is blocked.
+    StoppedAndBlocked,
+    /// The tunnel stopped working, and internet traffic leaves directly.
+    Stopped,
+}
+
+/// The trouble there is, if any. Blocking is no trouble while the tunnel starts, when that is how it should be.
+fn trouble(status: &Status) -> Option<Trouble> {
+    match status.state {
+        State::Running if status.blocking => Some(Trouble::Blocked),
+        State::Stopped if status.blocking => Some(Trouble::StoppedAndBlocked),
+        State::Stopped => Some(Trouble::Stopped),
+        _ => None,
+    }
+}
+
+impl Trouble {
+    /// The notification's title and text.
+    fn words(self) -> (&'static str, &'static str) {
+        match self {
+            Trouble::Blocked => (
+                "Internet blocked",
+                "No exit node is working, so Taillight stopped internet traffic. To go online without \
+                 one, choose Turn Off Exit Node in the Taillight menu.",
+            ),
+            Trouble::StoppedAndBlocked => (
+                "Internet blocked",
+                "Taillight stopped working, so internet traffic is blocked. Turn Taillight off and on to \
+                 try again. To go online without an exit node, choose Turn Off Exit Node in its menu.",
+            ),
+            Trouble::Stopped => (
+                "Taillight stopped",
+                "Your devices can’t be reached, and internet traffic doesn’t go through an exit node. Turn \
+                 Taillight off and on to try again.",
+            ),
+        }
+    }
+}
+
 /// The note while the keys stay in their file although they should be in the Keychain.
 const KEYS_NOT_IN_KEYCHAIN: &str = "This Mac’s keys couldn’t move to the Keychain";
 const EXIT_NODE_RESOLVERS_DEFAULTED: &str =
@@ -553,6 +606,14 @@ fn up_header(status: &Status) -> Header {
             "An admin of your network has to approve this Mac",
             on,
         ),
+        State::Stopped if status.blocking => Header {
+            alert: true,
+            ..header(
+                "Internet blocked",
+                "Taillight stopped working. Turn it off and on to try again",
+                on,
+            )
+        },
         State::NoState | State::Starting => header("Connecting…", "Looking for your network", on),
         State::Stopped => header("Stopped", "Turn Taillight off and on to try again", on),
     };
@@ -1084,7 +1145,30 @@ mod tests {
             ..Status::default()
         });
         assert_eq!(stopped.icon, Icon::Blocked);
+        assert_eq!(stopped.header.title, "Internet blocked");
+        assert!(stopped.header.alert);
         assert_eq!(lines(&stopped.entries)[0], "Turn Off Exit Node");
+    }
+
+    #[test]
+    fn the_user_hears_when_the_tunnel_stops_working() {
+        let of = |state, blocking| {
+            trouble(&Status {
+                state,
+                blocking,
+                ..Status::default()
+            })
+        };
+        assert_eq!(of(State::Running, true), Some(Trouble::Blocked));
+        assert_eq!(of(State::Stopped, true), Some(Trouble::StoppedAndBlocked));
+        assert_eq!(of(State::Stopped, false), Some(Trouble::Stopped));
+        for (state, blocking) in [
+            (State::Running, false),
+            (State::Starting, true),
+            (State::NeedsLogin, false),
+        ] {
+            assert_eq!(of(state, blocking), None, "{state:?}");
+        }
     }
 
     #[test]

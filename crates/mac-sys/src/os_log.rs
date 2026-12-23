@@ -5,6 +5,12 @@ use std::ffi::{CString, c_char, c_void};
 unsafe extern "C" {
     fn taillight_os_log_create(subsystem: *const c_char, category: *const c_char) -> *mut c_void;
     fn taillight_os_log(log: *mut c_void, kind: u8, message: *const c_char);
+    fn taillight_os_log_private(
+        log: *mut c_void,
+        kind: u8,
+        message: *const c_char,
+        detail: *const c_char,
+    );
 }
 
 /// How much a message matters, as os_log's types.
@@ -56,11 +62,27 @@ impl Logger {
         Logger(unsafe { taillight_os_log_create(subsystem.as_ptr(), category.as_ptr()) })
     }
 
-    /// Writes `message` at `level`. Messages are public: never pass keys or passwords.
+    /// Writes `message` at `level`. Messages are public, for every program that can read the log: never pass keys,
+    /// passwords, or names of files; those that help to find a fault go to [`Logger::write_private`].
     pub fn write(&self, level: Level, message: &str) {
         let message = c_text(message);
         // SAFETY: a log object from os_log_create and a valid C string, which os_log copies.
         unsafe { taillight_os_log(self.0, level.os_log_type(), message.as_ptr()) }
+    }
+
+    /// Writes `message` at `level`, then `detail`, which the log shows as `<private>` unless a profile on this Mac
+    /// lets it show private data. Never pass keys or passwords here either.
+    pub fn write_private(&self, level: Level, message: &str, detail: &str) {
+        let (message, detail) = (c_text(message), c_text(detail));
+        // SAFETY: a log object from os_log_create and two valid C strings, which os_log copies.
+        unsafe {
+            taillight_os_log_private(
+                self.0,
+                level.os_log_type(),
+                message.as_ptr(),
+                detail.as_ptr(),
+            )
+        }
     }
 }
 
@@ -73,7 +95,9 @@ mod tests {
     fn messages_reach_the_system_log() {
         let marker = format!("taillight-test-{}", std::process::id());
         let logger = Logger::new("com.brianmacy.taillight.test", "test");
+        logger.write_private(Level::Error, &format!("{marker} about"), "lawn plan.pdf");
         logger.write(Level::Error, &format!("{marker} with a \0 NUL"));
+        let mut log = String::new();
         let found = (0..20).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(250));
             let output = std::process::Command::new("/usr/bin/log")
@@ -81,8 +105,12 @@ mod tests {
                 .arg(format!("subsystem == \"com.brianmacy.taillight.test\" AND eventMessage CONTAINS \"{marker}\""))
                 .output()
                 .expect("log show runs");
-            String::from_utf8_lossy(&output.stdout).contains(&format!("{marker} with a   NUL"))
+            log = String::from_utf8_lossy(&output.stdout).into_owned();
+            log.contains(&format!("{marker} with a   NUL"))
         });
         assert!(found, "the message did not reach the system log");
+        // Written before the one that was found.
+        assert!(log.contains(&format!("{marker} about <private>")), "{log}");
+        assert!(!log.contains("lawn"), "{log}");
     }
 }

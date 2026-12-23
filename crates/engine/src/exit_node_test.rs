@@ -281,10 +281,16 @@ fn setup(when_no_exit_node: &str) -> Setup {
          exit_node_resolvers: [{RESOLVER}]\nbypass: []\n"
     );
     let url = control.url.clone();
-    let engine = Engine::start_with(mac.clone(), Some(&settings), state_dir.path(), |config| {
-        config.control_server_url = url;
-        config.udp_port = mac_port;
-    })
+    let engine = Engine::start_with(
+        mac.clone(),
+        Some(&settings),
+        state_dir.path(),
+        |config| {
+            config.control_server_url = url;
+            config.udp_port = mac_port;
+        },
+        Box::new(|what| panic!("{what} broke")),
+    )
     .unwrap();
 
     control_rt.block_on(control.wait_for(|requests| requests.streams == 1));
