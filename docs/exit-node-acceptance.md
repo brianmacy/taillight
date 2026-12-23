@@ -31,7 +31,7 @@ it is known only from reading Go's code, that is said.
 | 10 | **Exit node while control and DERP are cut off** (stale netmap) | the node in use stays while its probes pass | Live: build 74, 2026-12-18 12:36–12:39 ET, a direct peer as the exit node, under `block`; build 77, 14:00–14:04 ET. Test: `a_stale_netmap_does_not_fail_a_working_node` | Not measured | proven |
 | 11 | **Sleep and wake** | peers answer within 10 s of wake; the exit node is not failed for the Wi-Fi coming back | Test: `misses_do_not_count_while_asleep_nor_just_after_waking`. The soak (ADR 0005, from 2026-12-18) has no recorded results | Not measured | proven only in tests |
 | 12 | **Wi-Fi ↔ Ethernet ↔ hotspot**, other network changes | as 11; `local` bypass routes follow the new network | Tests: `misses_do_not_count_without_a_network_nor_just_after_it_changes`, `this_macs_networks_leave_out_loopback`, the routes tests. The soak has no recorded results | Not measured | proven only in tests |
-| 13 | **Captive portal** (hotel, train) | the portal can be reached and signed in to, or Taillight says why not and how | Nothing. Taillight does nothing special for portals. Under `block` the portal's DNS goes into the tunnel, so the portal likely can't load (see Findings) | Go detects captive portals and warns (code reading). Not measured | untested |
+| 13 | **Captive portal** (hotel, train) | the portal can be reached and signed in to, or Taillight says why not and how | Built, not yet run (ADR 0013): the tunnel checks Apple's portal page outside the tunnel while no exit node works, the menu says so, and the user may open a 5-minute window that goes direct; `block` comes back when the portal lets the Mac out, at the time limit, on *End Sign-In*, sleep, a network change or quitting. Tests: `a_window_to_sign_in_goes_direct_until_it_ends`, `a_forbidden_window_is_refused`, `apples_page_is_an_open_network`, `anything_else_is_a_portal`, `a_captive_portal_is_said_and_offered_first`. Live: L13, L14 | Go detects captive portals and warns (code reading). Not measured | untested |
 | 14 | **DNS through the exit node**: names resolve, MagicDNS, split DNS | every name resolves; device names; split-DNS domains go to their servers | Tests: `forwards_through_the_tunnel`, `the_probe_goes_through_the_exit_node`, `an_exit_node_takes_every_name`, `magic_dns_answers_with_the_addresses_swapped`, `where_names_go`. Soak row not recorded | Through the exit node's DNS proxy over its PeerAPI (ADR 0002); Taillight sends plain DNS through the node instead | proven only in tests |
 | 15 | **No DNS leak** while an exit node is wanted | no query leaves outside the tunnel, except to a resolver on the bypass list | Tests: `nothing_leaks_while_an_exit_node_is_wanted`, `an_exit_node_takes_every_name`. No packet capture. An empty `exit_node_resolvers` takes the defaults: `no_exit_node_resolvers_take_the_defaults_while_an_exit_node_is_wanted` | Not measured | proven only in tests |
 | 16 | **No IPv6 leak** | `::/0` is in the tunnel with any exit node and under `block`, also through a node without IPv6 | Tests: `ipv6_default_route_enters_the_tunnel_with_any_exit_node`, `nothing_leaks_while_an_exit_node_is_wanted`, `missing_exit_node_still_keeps_traffic_in_the_tunnel` | IPv6 through the exit node (code reading, ADR 0004). Not measured | proven only in tests |
@@ -103,7 +103,8 @@ Rules for all of them:
 | L10 | Soak with an exit node, 24 h: the tunnel's memory and CPU every 5 min (`ps -o rss,%cpu`), read-only | 19 | nothing | the sampling loop ends after 24 h | — |
 | L11 | Update while connected, with an exit node, through `package/test-update.sh` | 22 | the tunnel for a few seconds | macOS restarts the new tunnel | `taillight exit-node off`; reinstall 0.1.6 from its disk image |
 | L12 | Key expiry: *Temporary: expire key* in the admin console | 23 | the tailnet until signing in again (internet leaves directly while it asks) | signing in | `taillight login` |
-| L13 | Captive portal: join a network with one (a hotel, or a test access point) | 13 | as the portal does | leaving that network | `taillight exit-node off` |
+| L13 | Captive portal: join a network with one (a hotel, or a test access point); the menu says so; *Sign In to This Network…*, sign in, and the window ends by itself | 13 | for up to 5 minutes, directly | the portal letting the Mac out | *End Sign-In*, `taillight portal end` |
+| L14 | Connections opened during a window: a long download and an SSH session, then *End Sign-In*; do they stop, or go on outside? | 13 | those connections, until they close, if macOS doesn't end them | ending the window | quitting the apps |
 
 Notes on running them:
 - **Tests the user must run themselves:** L4 and L7 need sudo. L5, L6's hotspot and Ethernet steps, L12 and L13 need hands
@@ -137,6 +138,53 @@ it. So in containers, Go's side can be measured, plus the fork's data path, whic
   (Go 6.31/6.05 Gbit/s, the fork 2.29/2.39 up and 1.58/1.76 down). It says nothing about macOS.
 - **macOS only:** rows 11, 12, 13, 17 (`enforceRoutes`), 20, 21, 22 and 23. They need a Mac.
 
+### Go's run: the plan, written before any result (2026-12-23)
+
+- **Go under test:** the latest stable release for Linux, Tailscale **1.106.6** (official static linux/arm64 binaries,
+  `tailscale_1.106.6_arm64.tgz`, checked against its published SHA-256
+  `76acc25127c51ea02241030e996e986144d8b9e1097140bba84bd37853ed0c28`). That is what people run. The development
+  build v1.107.0-pre (main at `d8f26741e3e1`, 2026-12-21, go1.27.5) is run again only for rows where 1.106.6 fails, as
+  an extra, so that a failure isn't put down to a development version.
+- **The bench:** one Linux VM (Apple `container`, Kata kernel 6.18.35), offline from any real tailnet.
+  - Control and DERP: headscale v0.29.8 and Go's `derper` on a LAN bridge.
+  - Exit node A and exit node B: Go `tailscaled --advertise-exit-node`, each in its own network namespace with its own
+    uplink.
+  - The client: Go `tailscaled`, in a third namespace.
+  - An "internet" host answers each request with the address it came from, so every request shows which way it left:
+    through A, through B, or directly from the client, which is a leak.
+  - The client asks every 0.25 s.
+- **Two modes:** `--exit-node=<A>` (a named node, as most users set it), and `--exit-node=auto:any`.
+- **Outages,** on the node in use:
+
+  | Row | Outage |
+  |---|---|
+  | 1 | its uplink goes down; it stays in the netmap |
+  | 2 | `tailscale down` |
+  | 3 | each of those undone, then watched for 90 s |
+  | 4 | its kernel drops forwarded packets, while pings to it still work |
+  | 5 | both uplinks down, then the other node's back first, then this one's |
+  | 7 | its uplink 20 s up, 20 s down, 4 times |
+  | 10 | headscale and `derper` stopped (SIGSTOP) for 120 s |
+
+  Row 6 has no Go setting, so it is not run.
+- **Pass marks,** the same as the matrix's:
+
+  | Row | Pass mark |
+  |---|---|
+  | 1, 2, 4 | traffic through the other node within 10 s |
+  | 3 | back on the preferred node within 90 s of it working again, with no failed request. With `auto:any` there is no preference: staying on the working node counts as a pass, and "fails back" is reported but not judged |
+  | 5 | no request leaves directly, ever; traffic again within 10 s of a node working |
+  | 7 | never without an exit node while the other one works |
+  | 10 | the node in use keeps carrying traffic throughout |
+- **Reported fairly:** anything Go does better than Taillight, such as `auto:any` recovering on its own, or a faster
+  switch, goes in the Go column as measured.
+- **What can be compared:** only whether each row passes. Go runs in containers with real network outages; our side
+  runs in an offline in-process harness. The benches differ, so their times are not compared with each other.
+- **Our side in the same bench: not possible.** Taillight's engine has no Linux `Os` (no TUN, no routes), and taillightd
+  is an exit node, not a client. So our side of the same outages runs offline in `exit_node_test`, against devices of
+  the fork as exit nodes (rows 1, 2, 3, 5 and 6 above). That is the same engine Taillight ships, but not the same bench,
+  and not macOS's network stack.
+
 ## Findings while writing this
 
 - **An empty `exit_node_resolvers` turned off two protections at once.** With an exit node, macOS sent names that
@@ -144,8 +192,9 @@ it. So in containers, Go's side can be measured, plus the fork's data path, whic
   stopped forwarding was never failed. Fixed: while an exit node is wanted, an empty list takes the defaults, and the
   menu, `taillight status` and the log say so. Tests: `no_exit_node_resolvers_take_the_defaults_while_an_exit_node_is_wanted`,
   `the_probe_asks_the_default_resolvers_when_none_are_set`, and `nothing_leaks_while_an_exit_node_is_wanted`.
-- **A captive portal under `block`** probably can't be reached: its name goes to MagicDNS and then into the tunnel, where
-  nothing forwards until the portal lets this Mac out. The way out today is `taillight exit-node off` or
-  `when_no_exit_node: direct`. L13 will tell.
+- **A captive portal under `block`** can't be reached: its name goes to MagicDNS and then into the tunnel, where nothing
+  forwards until the portal lets this Mac out. ADR 0013 adds a deliberate, time-limited way to sign in. Whether macOS ends
+  the connections opened during it when `block` returns is unknown (Apple doesn't document it); L14 will tell, and until
+  then the confirmation says that they may go on.
 - **With no node in use, a failed node is tried again as soon as its backoff ends,** without a ping first. Fail-back
   from a working node needs a ping first (rows 3 and 5). That is ADR 0007's design. The new test pins it down.

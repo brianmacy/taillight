@@ -111,6 +111,9 @@ bypass list        what goes directly while an exit node is on
 bypass add ENTRY   add a network (17.0.0.0/8, 2620:149::/32) or `local`
 bypass remove ENTRY
 bypass reload      apply the settings file after editing it by hand
+portal check       check whether this network wants a sign-in (a captive portal)
+portal sign-in     after asking, go direct for up to 5 minutes to sign in to this network
+portal end         end that now, and block again
 routes on|off      use other devices' subnet routes
 dns on|off         use the tailnet's DNS settings and MagicDNS; off only to find a fault
 defaults           the defaults your company set with MDM, or why they are not used
@@ -145,6 +148,15 @@ resolvers. Resolvers given as `https://` addresses, such as NextDNS and Cloudfla
 from the tailnet or from `exit_node_resolvers`. Resolvers over TLS (`tls://`) are skipped, and the menu says so when none is left.
 An empty `exit_node_resolvers` takes the defaults while an exit node is on, so that names still go through it and the node's
 health can still be checked; the menu, `taillight status` and the log say so.
+
+**Captive portals.** A hotel's or train's network that wants a sign-in also stops the exit node, and under `block` its sign-in
+page can't load. While no exit node works, the tunnel checks Apple's portal page outside the tunnel (only if Apple's
+`17.0.0.0/8` is on the bypass list, as by default; otherwise it asks first), and the menu says that the network wants a
+sign-in. *Sign In to This Network…*, or `taillight portal sign-in`, asks first, then lets everything out directly for up to 5
+minutes and opens `captive.apple.com` in the browser, which the network sends on to its page. `block` comes back as soon as
+the network lets the Mac out, after 5 minutes, with *End Sign-In*, or when the Mac sleeps, changes network, or the app quits.
+Nothing is opened without your click. A company can turn the check or the window off (`captive_portal_check: false`,
+`captive_portal_window: false`). See [ADR 0013](docs/adr/0013-captive-portals.md).
 
 **Logs.** The tunnel writes its errors, the app's requests (not the frequent status), each peer's change of path (direct or
 DERP) and any crash to the system log, which keeps them. In zsh, `log` alone is a built-in command that prints nothing, hence the

@@ -18,6 +18,8 @@ reasons are in [ADR 0010](adr/0010-company-defaults.md).
    | `check_for_updates` | `true` | look for a new version of Taillight once a day |
    | `install_updates` | `false` | install it by itself while no exit node is chosen |
    | `encrypt_state` | `false` | keep the node's keys in `keys.json` instead of the Keychain ([ADR 0012](adr/0012-keys-in-the-keychain.md)); `true` by default |
+   | `captive_portal_check` | `false` | don't check for a hotel's or train's sign-in page while no exit node works ([ADR 0013](adr/0013-captive-portals.md)); `true` by default. Binding: people can't turn it back on |
+   | `captive_portal_window` | `false` | don't let people go direct for 5 minutes to sign in to such a page; `true` by default. Binding, as above |
 
    To decide about updates for everyone, so that people can't change it, set `SUEnableAutomaticChecks` and
    `SUAutomaticallyUpdate` to true or false beside `Defaults`.

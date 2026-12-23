@@ -22,20 +22,21 @@ The aim is to notice the portal, say so plainly, and give a deliberate way to si
 
 ### What may leave outside the tunnel, and when
 
-- **Without a click,** only the check below, and only when its address is on the user's bypass list. With the default
-  list it is: Apple's ranges are on it.
+- **Without a click,** only the check below, and only to addresses that the tunnel's routes already leave outside: the
+  bypass list as applied, `local` included. The network's DNS server is usually on a local network; Apple's page is in
+  `17.0.0.0/8`, on the default list.
 - **With the user's click,** the check (when its address isn't on the list) or the sign-in window.
 - **Nothing else.** In particular, no automatic window, and no address that the network names.
 
 ### Detect
 
-- **When it checks:** while an exit node is wanted, at most once per network change and then every 30 s, while either:
-  - the node in use has failed, or none is healthy; or
-  - neither control nor any DERP region has been reachable since the Mac's networks changed.
+- **When it checks:** while an exit node is wanted and none of them works: at once after the Mac's networks change, then
+  every 30 s.
 - **The check:** the tunnel extension fetches `http://captive.apple.com/hotspot-detect.html` with a 3 s timeout, and
   reads at most 64 KiB of the reply.
-  - **The name:** resolved by the network's own DNS server, and the answer used only if it is in a range on the bypass
-    list (Apple's `17.0.0.0/8` by default).
+  - **The name:** resolved by the network's own DNS server, which the tunnel reads from macOS's settings for the primary
+    network service (`State:/Network/Service/<id>/DNS`). The server and the answer must both be outside the tunnel's
+    routes.
   - **The fetch:** goes outside the tunnel, as the bypass list's traffic does.
 - **The results:**
   - **Portal:** any reply other than Apple's `Success` page, such as a redirect or other HTML.
@@ -45,6 +46,9 @@ The aim is to notice the portal, say so plainly, and give a deliberate way to si
 - **If the user took Apple's ranges off the bypass list,** nothing is resolved or fetched outside the tunnel by itself.
   The menu says "No internet through the exit node. This network may want a sign-in", and offers *Check This Network*.
   That click runs the same check once.
+- **A private answer is a portal.** Apple's host is never on a private, link-local, CGNAT, loopback or documentation
+  address. An answer there is the network's own, as portals give, so it counts as a portal and is never connected to:
+  a hostile network can't point the check at a device of its LAN.
 - **The reply is untrusted input.** It is read only to tell Apple's page from anything else. The size and time limits
   above hold, nothing in it is parsed beyond that, and a redirect's address is neither followed, kept nor shown.
 - **What the check reveals:** to the network, that this Mac fetched Apple's portal page, which macOS itself does on every
@@ -53,11 +57,15 @@ The aim is to notice the portal, say so plainly, and give a deliberate way to si
 
 ### Tell
 
-- **Status:** a new field `captive_portal: Option<CaptivePortal { since }>`. It has a default, so a reader of the version
-  before skips it (n-1, [ADR 0011](0011-message-versions.md)).
+- **Status:** new fields, each with a default, so a reader of the version before skips them (n-1,
+  [ADR 0011](0011-message-versions.md)):
+  - `captive_portal`: `found`, `maybe` (the check may not run by itself), or none;
+  - `portal_window_left`: the seconds left of an open window;
+  - `portal_window_forbidden`: whether a company forbids the window.
 - **Menu:** "This network wants a sign-in", with *Sign In to This Network…* first, above *Turn Off Exit Node*.
 - **Notification Center:** once per network.
-- **`taillight status`:** the same line, naming `taillight portal` as the way to sign in.
+- **`taillight status`:** the same line. `taillight portal check`, `taillight portal sign-in` (it asks the same question)
+  and `taillight portal end` do what the menu does.
 - **The log:** the detection, and its outcome.
 
 ### Sign in: a time-limited window
@@ -81,7 +89,8 @@ The last sentence goes once the live test below shows that macOS ends them.
   1. the check sees Apple's page, so the portal has let this Mac out (checked every 5 s during the window);
   2. 5 minutes;
   3. the user's *End Sign-In*;
-  4. the app quits;
+  4. the app quits, however AppKit quits it (its `willTerminate` notification). If the app crashes, the time limit
+     still ends the window;
   5. the tunnel stops or restarts;
   6. the Mac goes to sleep;
   7. the Mac's networks change.
@@ -93,11 +102,12 @@ The last sentence goes once the live test below shows that macOS ends them.
 - **How it shows while open:**
   - **Icon and menu:** the icon shows *Direct*, and the menu says "Signing in to this network: 4:12 left" with
     *End Sign-In*.
-  - **Status:** `blocking` is false, and a new `portal_window_until` field gives the end.
+  - **Status:** `blocking` is false, and `portal_window_left` gives the seconds left.
   - **Log:** one line at the start and one at the end.
 - **Never automatic:** a window opens only on the user's click or command, never because a portal was seen.
 - **Company setting:** allowed by default; a company can forbid it with `captive_portal_window: false`. Then the menu
-  still says that the network wants a sign-in, and offers only *Turn Off Exit Node*.
+  still says that the network wants a sign-in, and offers only *Turn Off Exit Node*. Unlike other company defaults, a
+  company's `false` for either switch binds: the user's own file can't turn it back on.
 
 ### Connections opened during the window
 
