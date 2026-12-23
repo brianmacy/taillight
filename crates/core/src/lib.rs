@@ -9,6 +9,7 @@ pub mod ipc;
 pub mod layer;
 pub mod login_offer;
 pub mod magic_dns;
+pub mod portal;
 pub mod renew;
 pub mod routes;
 pub mod settings;

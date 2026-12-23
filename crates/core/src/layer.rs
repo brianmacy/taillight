@@ -42,6 +42,8 @@ pub struct Layer {
     check_for_updates: Option<bool>,
     install_updates: Option<bool>,
     encrypt_state: Option<bool>,
+    captive_portal_check: Option<bool>,
+    captive_portal_window: Option<bool>,
 }
 
 /// The document as written, before it is checked.
@@ -65,6 +67,8 @@ struct File {
     check_for_updates: Option<bool>,
     install_updates: Option<bool>,
     encrypt_state: Option<bool>,
+    captive_portal_check: Option<bool>,
+    captive_portal_window: Option<bool>,
 }
 
 impl From<SettingsErrorKind> for SettingsError {
@@ -135,6 +139,8 @@ impl Layer {
             check_for_updates: file.check_for_updates,
             install_updates: file.install_updates,
             encrypt_state: file.encrypt_state,
+            captive_portal_check: file.captive_portal_check,
+            captive_portal_window: file.captive_portal_window,
         };
         Ok((layer, notices, file.version))
     }
@@ -162,6 +168,12 @@ impl Layer {
             check_for_updates: self.check_for_updates.unwrap_or(below.check_for_updates),
             install_updates: self.install_updates.unwrap_or(below.install_updates),
             encrypt_state: self.encrypt_state.unwrap_or(below.encrypt_state),
+            captive_portal_check: self
+                .captive_portal_check
+                .unwrap_or(below.captive_portal_check),
+            captive_portal_window: self
+                .captive_portal_window
+                .unwrap_or(below.captive_portal_window),
         }
     }
 
@@ -191,7 +203,9 @@ impl Layer {
             debug_log,
             check_for_updates,
             install_updates,
-            encrypt_state
+            encrypt_state,
+            captive_portal_check,
+            captive_portal_window
         );
         let only_in = |a: &Settings, b: &Settings| -> Vec<BypassEntry> {
             let only = a.bypass.iter().filter(|entry| !b.bypass.contains(entry));
@@ -284,6 +298,20 @@ impl Layer {
                 "encrypt_state",
                 on.to_string(),
                 "keep the keys in the Keychain; read when the tunnel starts",
+            );
+        }
+        if let Some(on) = self.captive_portal_check {
+            line(
+                "captive_portal_check",
+                on.to_string(),
+                "check for a captive portal while the exit node can't be reached (ADR 0013)",
+            );
+        }
+        if let Some(on) = self.captive_portal_window {
+            line(
+                "captive_portal_window",
+                on.to_string(),
+                "let the user open a 5-minute window to sign in to a captive portal (ADR 0013)",
             );
         }
         let bypass = |entries: &[BypassEntry]| -> Vec<String> {
@@ -383,6 +411,9 @@ impl From<&Settings> for Layer {
             // Written only when off, so that a tunnel of the version before, which does not know it, can still
             // read the settings of a Mac that keeps the default.
             encrypt_state: (!settings.encrypt_state).then_some(false),
+            // The same for these.
+            captive_portal_check: (!settings.captive_portal_check).then_some(false),
+            captive_portal_window: (!settings.captive_portal_window).then_some(false),
         }
     }
 }
@@ -394,7 +425,14 @@ pub fn merged(company: Option<&Layer>, own: &Layer) -> (Settings, Settings, Opti
     let defaults = Settings::defaults();
     if let Some(company) = company {
         let below = company.over(defaults.clone());
-        let settings = own.over(below.clone());
+        let mut settings = own.over(below.clone());
+        // What a company forbids about captive portals stays forbidden: the user's own file can't allow it (ADR 0013).
+        if company.captive_portal_check == Some(false) {
+            settings.captive_portal_check = false;
+        }
+        if company.captive_portal_window == Some(false) {
+            settings.captive_portal_window = false;
+        }
         if settings.bypass.len() <= MAX_BYPASS {
             return (settings, below, None);
         }
@@ -530,6 +568,22 @@ mod tests {
         assert!(!off.encrypt_state);
         let (read, _) = Settings::from_yaml(&off.to_yaml()).unwrap();
         assert!(!read.encrypt_state);
+    }
+
+    #[test]
+    fn the_tunnel_sees_the_captive_portal_switches_only_when_off() {
+        let defaults = Settings::defaults();
+        assert!(defaults.captive_portal_check && defaults.captive_portal_window);
+        assert!(!defaults.to_yaml().contains("captive_portal"));
+        let (company, _) = Layer::from_yaml("{\"captive_portal_window\": false}").unwrap();
+        let off = merged(Some(&company), &Layer::default()).0;
+        assert!(off.captive_portal_check && !off.captive_portal_window);
+        let (read, _) = Settings::from_yaml(&off.to_yaml()).unwrap();
+        assert!(read.captive_portal_check && !read.captive_portal_window);
+        // The user's own file can't allow what the company forbids.
+        let (own, _) = Layer::from_yaml("{\"captive_portal_window\": true}").unwrap();
+        assert!(!merged(Some(&company), &own).0.captive_portal_window);
+        assert!(merged(None, &own).0.captive_portal_window);
     }
 
     #[test]

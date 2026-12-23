@@ -86,6 +86,10 @@ pub struct Settings {
     /// Whether the tunnel keeps the node's keys in the Keychain, encrypted, rather than in a file (Tailscale's
     /// `EncryptState`). Read when the tunnel starts.
     pub encrypt_state: bool,
+    /// Whether the tunnel may check for a captive portal while the exit node can't be reached (ADR 0013).
+    pub captive_portal_check: bool,
+    /// Whether the user may open a time-limited window to sign in to a captive portal (ADR 0013).
+    pub captive_portal_window: bool,
 }
 
 /// Why a settings file can't be used.
@@ -160,6 +164,8 @@ impl Settings {
             check_for_updates: true,
             install_updates: false,
             encrypt_state: true,
+            captive_portal_check: true,
+            captive_portal_window: true,
         })
     }
 
@@ -228,6 +234,8 @@ mod tests {
                 check_for_updates: true,
                 install_updates: false,
                 encrypt_state: true,
+                captive_portal_check: true,
+                captive_portal_window: true,
                 bypass: vec![
                     BypassEntry::Local,
                     net("17.0.0.0/8"),

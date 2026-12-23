@@ -35,6 +35,16 @@ pub fn service_name(team_id: &str) -> String {
 /// The largest message either side reads.
 pub const MAX_MESSAGE: usize = 1 << 20;
 
+/// What is known of a captive portal while the exit node can't be reached (ADR 0013).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptivePortal {
+    /// The check found one.
+    Found,
+    /// The check may not run by itself, as the bypass list doesn't let it out: the user may ask for it.
+    Maybe,
+}
+
 /// What the app asks of the tunnel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "request", rename_all = "snake_case")]
@@ -84,6 +94,15 @@ pub enum Request {
     /// The menu, which says how each exit node is doing, is open: ping the exit nodes for a while, also with none
     /// wanted. Otherwise they are pinged only while one is wanted. A tunnel of the version before answers an error.
     MeasureExitNodes,
+    /// Check once whether this network has a captive portal, as the user asked (ADR 0013): also when the check may
+    /// not run by itself. A tunnel of the version before answers an error.
+    CheckForPortal,
+    /// Open a window of [`portal::WINDOW`](crate::portal::WINDOW) to sign in to a captive portal, or end it (ADR 0013).
+    /// Only on the user's click, after they confirmed. A tunnel of the version before answers an error.
+    PortalWindow {
+        /// Whether to open it.
+        open: bool,
+    },
 }
 
 impl Request {
@@ -106,6 +125,8 @@ impl Request {
             Request::Ping { .. } => "ping",
             Request::Network => "network",
             Request::MeasureExitNodes => "measure-exit-nodes",
+            Request::CheckForPortal => "check-for-portal",
+            Request::PortalWindow { .. } => "portal-window",
         }
     }
 }
@@ -218,6 +239,18 @@ pub struct Status {
     /// A field with a default: a reader of the version before skips it.
     #[serde(default)]
     pub exit_node_resolvers_defaulted: bool,
+    /// Whether this network may have a captive portal, while the exit node can't be reached (ADR 0013). A field with a
+    /// default: a reader of the version before skips it.
+    #[serde(default)]
+    pub captive_portal: Option<CaptivePortal>,
+    /// The seconds left of an open window to sign in to a captive portal (ADR 0013). A field with a default: a reader
+    /// of the version before skips it.
+    #[serde(default)]
+    pub portal_window_left: Option<u64>,
+    /// Whether a company forbids the window (`captive_portal_window: false`), so the menu doesn't offer it. A field
+    /// with a default: a reader of the version before skips it.
+    #[serde(default)]
+    pub portal_window_forbidden: bool,
     /// The node's keys should be in the Keychain, but the Keychain could not take them, so they are still in their
     /// file (ADR 0012). A field with a default: a reader of the version before skips it.
     #[serde(default)]
@@ -663,6 +696,8 @@ mod tests {
             },
             Request::Network,
             Request::MeasureExitNodes,
+            Request::CheckForPortal,
+            Request::PortalWindow { open: true },
         ] {
             assert_eq!(decode::<Request>(&encode(&request)).unwrap(), request);
         }
@@ -752,6 +787,9 @@ mod tests {
                 key_expiry: None,
                 blocking: true,
                 exit_node_resolvers_defaulted: true,
+                captive_portal: Some(CaptivePortal::Found),
+                portal_window_left: Some(299),
+                portal_window_forbidden: true,
                 taildrop: true,
                 peerapi_port: Some(41000),
                 dns_unusable: false,
