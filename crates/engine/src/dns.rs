@@ -6,7 +6,6 @@
 //! answer is taken out of the packets for macOS by port. Any other resolver is asked from an
 //! ordinary socket, which macOS keeps out of the tunnel. Resolvers over HTTPS: see [`crate::doh`].
 
-use crate::watched::Watched;
 use std::{
     collections::HashMap,
     hash::{BuildHasher, RandomState},
@@ -28,13 +27,15 @@ use taillight_core::{
     udp,
 };
 use tokio::{
-    net::UdpSocket,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpStream, UdpSocket},
     sync::{Semaphore, oneshot},
 };
 
 use crate::{
     doh::{Doh, Via},
     lock,
+    watched::Watched,
 };
 
 /// How long a forwarded query may take in all, across its resolvers.
@@ -43,6 +44,9 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const MIN_PER_RESOLVER: Duration = Duration::from_secs(1);
 /// How long a resolver has before the next of the same route is asked as well; the first answer is taken.
 const STAGGER: Duration = Duration::from_millis(200);
+/// A query through the tunnel is sent again this often while no answer comes: a lost packet costs a second, not the
+/// whole [`TIMEOUT`], when a route has a single resolver.
+const RESEND: Duration = Duration::from_secs(1);
 /// How long a resolver that didn't answer is asked after the others of its route.
 const FAILING_FOR: Duration = Duration::from_secs(60);
 /// The most queries answered at once; more are dropped, and macOS asks again.
@@ -167,25 +171,29 @@ impl Dns {
         server: SocketAddr,
         query: &[u8],
     ) -> Option<Vec<u8>> {
-        let reply = self.answer(send, query).await?;
+        let reply = self.answer(send, query, false).await?;
         udp::build(server, client, &reply)
     }
 
-    /// Answers a query to MagicDNS, over UDP or TCP: the reply's bytes, if there is one.
+    /// Answers a query to MagicDNS, over UDP or, if `over_tcp`, TCP: the reply's bytes, if there is one. A query asked
+    /// over TCP is forwarded over TCP to a plain resolver, as one that had its answer cut off is.
     pub async fn answer(
         &self,
         send: &(dyn Fn(Vec<u8>) -> Result<(), String> + Sync),
         query: &[u8],
+        over_tcp: bool,
     ) -> Option<Vec<u8>> {
-        let Ok(_permit) = self.in_flight.clone().try_acquire_owned() else {
-            tracing::warn!("too many DNS queries at once; one was dropped");
-            return None;
-        };
         let view = lock(&self.view).clone();
         let reply = match magic_dns::answer(&view.records, query) {
             Answer::Reply(bytes) => bytes,
             Answer::Drop => return None,
             Answer::Forward(name) => {
+                // Only forwarded queries wait on resolvers, so only they count: the tailnet's own names are answered
+                // while a resolver that doesn't is asked too often.
+                let Ok(_permit) = self.in_flight.clone().try_acquire_owned() else {
+                    tracing::warn!("too many DNS queries at once; one was dropped");
+                    return None;
+                };
                 let upstream = if view.tailnet.is_resolvers_name(&name) {
                     Upstream::Resolvers(&view.exit_node_resolvers)
                 } else {
@@ -194,7 +202,7 @@ impl Dns {
                 };
                 let forwarded = match upstream {
                     Upstream::Resolvers(resolvers) => {
-                        self.forward(&view, resolvers, query, send).await
+                        self.forward(&view, resolvers, query, send, over_tcp).await
                     }
                     Upstream::Nowhere => None,
                 };
@@ -236,6 +244,7 @@ impl Dns {
         resolvers: &[Resolver],
         query: &[u8],
         send: &(dyn Fn(Vec<u8>) -> Result<(), String> + Sync),
+        over_tcp: bool,
     ) -> Option<Vec<u8>> {
         let deadline = tokio::time::Instant::now() + TIMEOUT;
         let order = self.in_order(resolvers);
@@ -246,7 +255,9 @@ impl Dns {
             if let Some(&resolver) = order.get(next) {
                 waiting_for[next] = true;
                 let i = next;
-                asking.push(async move { (i, self.ask(view, resolver, query, send).await) });
+                asking.push(
+                    async move { (i, self.ask(view, resolver, query, send, over_tcp).await) },
+                );
                 next += 1;
             }
             let until = if next < order.len() {
@@ -301,9 +312,13 @@ impl Dns {
         resolver: &Resolver,
         query: &[u8],
         send: &(dyn Fn(Vec<u8>) -> Result<(), String> + Sync),
+        over_tcp: bool,
     ) -> Result<Vec<u8>, String> {
         match resolver {
-            Resolver::Plain(at) => self.ask_plain(view, *at, query, send, TIMEOUT).await,
+            Resolver::Plain(at) => {
+                self.ask_plain(view, *at, query, send, TIMEOUT, over_tcp)
+                    .await
+            }
             Resolver::Https(https) => {
                 let reach = |ip| match view.addresses {
                     Some((v4, v6)) if view.routes.carries(ip) => Via::Tunnel(v4, v6),
@@ -336,6 +351,8 @@ impl Dns {
         lock(&self.failing).retain(|(it, _)| it != resolver);
     }
 
+    /// Asks a plain resolver over UDP, and over TCP if its answer was cut off or `over_tcp`; through the tunnel if the
+    /// routes carry it. An answer cut off is kept if TCP fails: the client may still use it, or ask again over TCP.
     async fn ask_plain(
         &self,
         view: &View,
@@ -343,12 +360,55 @@ impl Dns {
         query: &[u8],
         send: &(dyn Fn(Vec<u8>) -> Result<(), String> + Sync),
         wait: Duration,
+        over_tcp: bool,
+    ) -> Result<Vec<u8>, String> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let cut = if over_tcp {
+            None
+        } else {
+            let reply = if view.routes.carries(resolver.ip()) {
+                self.ask_through_tunnel(view, resolver, query, send, wait)
+                    .await?
+            } else {
+                ask_directly(resolver, query, wait).await?
+            };
+            if !cut_off(&reply) {
+                return Ok(reply);
+            }
+            Some(reply)
+        };
+        let asked = tokio::time::timeout_at(deadline, self.ask_over_tcp(view, resolver, query))
+            .await
+            .unwrap_or_else(|_| Err("no answer in time".into()));
+        match (asked, cut) {
+            (Ok(reply), _) => Ok(reply),
+            (Err(message), Some(cut)) => {
+                tracing::debug!(%message, "a cut-off DNS answer could not be asked for again over TCP");
+                Ok(cut)
+            }
+            (Err(message), None) => Err(message),
+        }
+    }
+
+    /// Asks a plain resolver over TCP: through the tunnel on the DNS over HTTPS stack if the routes carry it, else from
+    /// an ordinary socket.
+    async fn ask_over_tcp(
+        &self,
+        view: &View,
+        resolver: SocketAddr,
+        query: &[u8],
     ) -> Result<Vec<u8>, String> {
         if view.routes.carries(resolver.ip()) {
-            self.ask_through_tunnel(view, resolver, query, send, wait)
-                .await
+            let ours = view.addresses.ok_or("not signed in yet")?;
+            let (stream, flow) = self.doh.connect_through_tunnel(resolver, ours).await?;
+            let reply = exchange_over_tcp(stream, query).await;
+            drop(flow);
+            reply
         } else {
-            ask_directly(resolver, query, wait).await
+            let stream = TcpStream::connect(resolver)
+                .await
+                .map_err(|e| e.to_string())?;
+            exchange_over_tcp(stream, query).await
         }
     }
 
@@ -374,7 +434,7 @@ impl Dns {
                 return Vec::new();
             };
             let asked = self
-                .ask_plain(view, *at, &query, send, MIN_PER_RESOLVER)
+                .ask_plain(view, *at, &query, send, MIN_PER_RESOLVER, false)
                 .await;
             match asked {
                 Ok(reply) if answers(&reply, &query) => {
@@ -437,11 +497,17 @@ impl Dns {
         let (claim, reply) = self.claim(resolver).ok_or("no port free")?;
         let packet = udp::build(SocketAddr::new(ours, claim.port), resolver, query)
             .ok_or("the query does not fit in a packet")?;
-        send(packet)?;
-        let reply = tokio::time::timeout(wait, reply)
-            .await
-            .map_err(|_| "no answer in time")?
-            .map_err(|_| "the engine stopped")?;
+        send(packet.clone())?;
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut reply = reply;
+        let reply = loop {
+            let next = deadline.min(tokio::time::Instant::now() + RESEND);
+            match tokio::time::timeout_at(next, &mut reply).await {
+                Ok(reply) => break reply.map_err(|_| "the engine stopped")?,
+                Err(_) if next < deadline => send(packet.clone())?,
+                Err(_) => return Err("no answer in time".into()),
+            }
+        };
         drop(claim);
         Ok(reply)
     }
@@ -454,6 +520,29 @@ fn root_query(id: u16) -> Vec<u8> {
     query.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
     query.extend_from_slice(&[0, 0, 2, 0, 1]);
     query
+}
+
+/// Whether a DNS reply says it was cut off to fit (its TC bit).
+fn cut_off(reply: &[u8]) -> bool {
+    reply.get(2).is_some_and(|flags| flags & 0x02 != 0)
+}
+
+/// Sends `query` over a TCP connection, framed with its length, and reads one reply.
+async fn exchange_over_tcp(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    query: &[u8],
+) -> Result<Vec<u8>, String> {
+    let text = |e: std::io::Error| e.to_string();
+    let length = u16::try_from(query.len()).map_err(|_| "the query is too long")?;
+    let mut message = Vec::with_capacity(2 + query.len());
+    message.extend_from_slice(&length.to_be_bytes());
+    message.extend_from_slice(query);
+    stream.write_all(&message).await.map_err(text)?;
+    let mut length = [0; 2];
+    stream.read_exact(&mut length).await.map_err(text)?;
+    let mut reply = vec![0; u16::from_be_bytes(length).into()];
+    stream.read_exact(&mut reply).await.map_err(text)?;
+    Ok(reply)
 }
 
 /// Asks a resolver from an ordinary socket, which macOS keeps out of the tunnel.
@@ -856,5 +945,172 @@ mod tests {
         assert_eq!(read(&answer).2, RCODE::Refused);
         // The port is free again.
         assert!(!dns.waiting.any());
+    }
+
+    /// A resolver on 127.0.0.1 that cuts every answer off over UDP and answers in full over TCP, as a resolver does
+    /// for a large record. Returns its address and how many queries came over UDP.
+    async fn cutting_off() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = tcp.local_addr().unwrap();
+        let udp = UdpSocket::bind(at).await.unwrap();
+        let over_udp = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = over_udp.clone();
+        let reply = |query: &[u8], cut: bool| {
+            let query = Packet::parse(query).unwrap();
+            let mut reply = Packet::new_reply(query.id());
+            reply.questions = query.questions.clone();
+            if cut {
+                reply.set_flags(PacketFlag::TRUNCATION);
+            } else {
+                reply.answers.push(simple_dns::ResourceRecord::new(
+                    query.questions[0].qname.clone(),
+                    CLASS::IN,
+                    60,
+                    simple_dns::rdata::RData::A(simple_dns::rdata::A {
+                        address: Ipv4Addr::new(192, 0, 2, 7).into(),
+                    }),
+                ));
+            }
+            reply.build_bytes_vec().unwrap()
+        };
+        tokio::spawn(async move {
+            let mut buffer = vec![0; 512];
+            while let Ok((length, from)) = udp.recv_from(&mut buffer).await {
+                counted.fetch_add(1, Ordering::Relaxed);
+                let _ = udp.send_to(&reply(&buffer[..length], true), from).await;
+            }
+        });
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = tcp.accept().await {
+                let mut length = [0; 2];
+                stream.read_exact(&mut length).await.unwrap();
+                let mut query = vec![0; u16::from_be_bytes(length).into()];
+                stream.read_exact(&mut query).await.unwrap();
+                let reply = reply(&query, false);
+                let length = u16::try_from(reply.len()).unwrap().to_be_bytes();
+                stream
+                    .write_all(&[&length[..], &reply].concat())
+                    .await
+                    .unwrap();
+            }
+        });
+        (at, over_udp)
+    }
+
+    fn corp(resolver: SocketAddr) -> TailnetDns {
+        TailnetDns {
+            routes: BTreeMap::from([("corp.example".into(), vec![Resolver::Plain(resolver)])]),
+            ..magic()
+        }
+    }
+
+    /// An answer cut off over UDP is asked for again over TCP, and a query that came over TCP goes over TCP at once.
+    #[tokio::test]
+    async fn an_answer_cut_off_is_asked_for_again_over_tcp() {
+        let (resolver, over_udp) = cutting_off().await;
+        let dns = Dns::default();
+        dns.set_view(view(corp(resolver), Routes::default()));
+        let packet = dns
+            .query(
+                &no_tunnel,
+                addr(CLIENT),
+                addr(SERVER),
+                &query("big.corp.example"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read(&packet).3, Some(Ipv4Addr::new(192, 0, 2, 7)));
+        assert_eq!(over_udp.load(Ordering::Relaxed), 1);
+
+        let reply = dns
+            .answer(&no_tunnel, &query("big.corp.example"), true)
+            .await
+            .unwrap();
+        assert!(!cut_off(&reply));
+        assert_eq!(
+            over_udp.load(Ordering::Relaxed),
+            1,
+            "not asked over UDP first"
+        );
+    }
+
+    /// While every permit waits on a resolver that never answers, the tailnet's own names are still answered.
+    #[tokio::test]
+    async fn local_names_are_answered_while_forwarded_queries_wait() {
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dns = Arc::new(Dns::default());
+        dns.set_view(view(corp(silent.local_addr().unwrap()), Routes::default()));
+        let waiting: Vec<_> = (0..MAX_IN_FLIGHT)
+            .map(|_| {
+                let dns = dns.clone();
+                tokio::spawn(async move {
+                    dns.answer(&no_tunnel, &query("host.corp.example"), false)
+                        .await
+                })
+            })
+            .collect();
+        while dns.in_flight.available_permits() > 0 {
+            tokio::task::yield_now().await;
+        }
+        let local = dns
+            .query(
+                &no_tunnel,
+                addr(CLIENT),
+                addr(SERVER),
+                &query("mini.example.ts.net"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read(&local).3, Some(Ipv4Addr::new(100, 64, 0, 2)));
+        assert!(
+            dns.answer(&no_tunnel, &query("other.corp.example"), false)
+                .await
+                .is_none(),
+            "one forwarded query too many is dropped"
+        );
+        waiting.iter().for_each(|task| task.abort());
+    }
+
+    /// A query through the tunnel whose packet is lost is sent again after [`RESEND`], from the same port.
+    #[tokio::test]
+    async fn a_query_through_the_tunnel_is_sent_again() {
+        let resolver = addr("100.64.0.53:53");
+        let routes = Routes {
+            included: vec!["100.64.0.0/10".parse().unwrap()],
+            excluded: vec![],
+        };
+        let dns = Arc::new(Dns::default());
+        dns.set_view(view(corp(resolver), routes));
+        let (into_tunnel, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let send = move |packet: Vec<u8>| into_tunnel.send(packet).map_err(|e| e.to_string());
+        let asking = {
+            let dns = dns.clone();
+            tokio::spawn(async move {
+                dns.query(
+                    &send,
+                    addr(CLIENT),
+                    addr(SERVER),
+                    &query("host.corp.example"),
+                )
+                .await
+            })
+        };
+        let first = sent.recv().await.unwrap();
+        let started = Instant::now();
+        let again = sent.recv().await.unwrap();
+        let waited = started.elapsed();
+        assert!(waited >= RESEND - Duration::from_millis(50), "{waited:?}");
+        assert!(waited < RESEND * 2, "{waited:?}");
+        assert_eq!(again, first, "the same query from the same port");
+
+        let out = udp::parse(&again).unwrap();
+        let query = Packet::parse(out.payload).unwrap();
+        let mut reply = Packet::new_reply(query.id());
+        reply.questions = query.questions.clone();
+        *reply.rcode_mut() = RCODE::NameError;
+        assert!(dns.take_reply(
+            &udp::build(resolver, out.src, &reply.build_bytes_vec().unwrap()).unwrap()
+        ));
+        assert_eq!(read(&asking.await.unwrap().unwrap()).2, RCODE::NameError);
     }
 }

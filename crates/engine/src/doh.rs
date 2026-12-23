@@ -153,6 +153,18 @@ pub struct Doh {
     tunnel: Arc<Tunnel>,
 }
 
+impl Doh {
+    /// A TCP connection to `to` through the tunnel, on the same stack as DNS over HTTPS, from one of this device's
+    /// addresses `ours`: for a plain resolver asked over TCP. Its packets are the connection's while `Flow` lives.
+    pub(crate) async fn connect_through_tunnel(
+        &self,
+        to: SocketAddr,
+        ours: (Ipv4Addr, Ipv6Addr),
+    ) -> Result<(TcpStream, Flow), String> {
+        self.tunnel.connect(to, ours).await
+    }
+}
+
 /// The resolver at an `https://` address; `None` if it is no such address.
 pub fn resolver(url: &str, bootstrap: &[IpAddr]) -> Option<HttpsResolver> {
     let uri: Uri = url.parse().ok()?;
@@ -329,7 +341,7 @@ impl Default for Tunnel {
 }
 
 /// A connection of the stack; its packets are taken until it is dropped.
-struct Flow {
+pub(crate) struct Flow {
     flows: Flows,
     ends: (SocketAddr, SocketAddr),
 }

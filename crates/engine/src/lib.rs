@@ -701,7 +701,7 @@ impl Engine {
             async move {
                 let shared = weak.upgrade()?;
                 let send = |packet| shared.send_or_drop(vec![packet]);
-                shared.dns.answer(&send, &query).await
+                shared.dns.answer(&send, &query, true).await
             }
         };
         let weak = Arc::downgrade(&self.shared);

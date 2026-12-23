@@ -637,3 +637,113 @@ fn packets_from_a_peerapi_only_peer_or_a_host_scoped_source_are_dropped() {
     assert_eq!(arrived, ["100.64.0.9", "100.64.0.9"]);
     engine.stop();
 }
+
+/// A plain resolver on a peer, through the tunnel, that cuts its answer off over UDP is asked again over TCP, on the
+/// engine's own netstack, and its full answer is taken (#30).
+#[test]
+fn a_cut_off_answer_from_a_resolver_on_the_tailnet_is_asked_for_over_tcp() {
+    use simple_dns::{
+        CLASS, Name, Packet, PacketFlag, QCLASS, QTYPE, Question, ResourceRecord, TYPE, rdata,
+    };
+    use ts_netstack_smoltcp::netsock::CreateSocket;
+
+    let Tailnet {
+        engine,
+        net,
+        from_tailnet,
+    } = tailnet();
+    // The peers find each other first.
+    packets_flow_both_ways(&engine, &net.runtime, &net.peer, &from_tailnet, b"hello");
+    let peer = net.peer.address();
+    let resolver = SocketAddr::new(peer.into(), 53);
+    let reply = |query: &[u8], cut: bool| {
+        let query = Packet::parse(query).unwrap();
+        let mut reply = Packet::new_reply(query.id());
+        reply.questions = query.questions.clone();
+        if cut {
+            reply.set_flags(PacketFlag::TRUNCATION);
+        } else {
+            reply.answers.push(ResourceRecord::new(
+                query.questions[0].qname.clone(),
+                CLASS::IN,
+                60,
+                rdata::RData::A(rdata::A {
+                    address: Ipv4Addr::new(192, 0, 2, 7).into(),
+                }),
+            ));
+        }
+        reply.build_bytes_vec().unwrap()
+    };
+    let over_udp = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    net.runtime.block_on(async {
+        let udp = net.peer.bind(53).await;
+        let counted = over_udp.clone();
+        tokio::spawn(async move {
+            while let Ok((from, query)) = udp.recv_from_bytes().await {
+                counted.fetch_add(1, Ordering::Relaxed);
+                let _ = udp.send_to(from, &reply(&query, true)).await;
+            }
+        });
+        let (channel,) = net.peer.runtime.ask(ts_runtime::GetChannel).await.unwrap();
+        let tcp = channel.tcp_listen(resolver).await.unwrap();
+        tokio::spawn(async move {
+            while let Ok(mut stream) = tcp.accept().await {
+                let mut length = [0; 2];
+                stream.read_exact(&mut length).await.unwrap();
+                let mut query = vec![0; u16::from_be_bytes(length).into()];
+                stream.read_exact(&mut query).await.unwrap();
+                let reply = reply(&query, false);
+                let length = u16::try_from(reply.len()).unwrap().to_be_bytes();
+                stream
+                    .write_all(&[&length[..], &reply].concat())
+                    .await
+                    .unwrap();
+            }
+        });
+    });
+
+    let dns = &engine.shared.dns;
+    dns.set_view(crate::dns::View {
+        tailnet: taillight_core::dns::TailnetDns {
+            routes: [(
+                "corp.example".into(),
+                vec![taillight_core::dns::Resolver::Plain(resolver)],
+            )]
+            .into(),
+            ..Default::default()
+        },
+        routes: taillight_core::routes::Routes {
+            included: vec!["100.64.0.0/10".parse().unwrap()],
+            excluded: vec![],
+        },
+        addresses: Some((MAC, "fd7a:115c:a1e0::1".parse().unwrap())),
+        ..Default::default()
+    });
+    let mut query = Packet::new_query(0x4242);
+    query.set_flags(PacketFlag::RECURSION_DESIRED);
+    query.questions.push(Question::new(
+        Name::new_unchecked("big.corp.example"),
+        QTYPE::TYPE(TYPE::A),
+        QCLASS::CLASS(CLASS::IN),
+        false,
+    ));
+    let query = query.build_bytes_vec().unwrap();
+    let shared = engine.shared.clone();
+    let send = move |packet| shared.send_or_drop(vec![packet]);
+    let answer = net
+        .runtime
+        .block_on(async { tokio::time::timeout(PATIENCE, dns.answer(&send, &query, false)).await })
+        .expect("an answer in time")
+        .expect("an answer");
+    let answer = Packet::parse(&answer).unwrap();
+    assert!(!answer.has_flags(PacketFlag::TRUNCATION));
+    assert!(matches!(
+        &answer.answers[..],
+        [ResourceRecord { rdata: rdata::RData::A(a), .. }] if Ipv4Addr::from(a.address) == Ipv4Addr::new(192, 0, 2, 7)
+    ));
+    assert!(
+        over_udp.load(Ordering::Relaxed) >= 1,
+        "asked over UDP first"
+    );
+    engine.stop();
+}

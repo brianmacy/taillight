@@ -43,5 +43,7 @@ ts_keys.workspace = true
 ts_packet.workspace = true
 ts_tunnel.workspace = true
 simple-dns.workspace = true
+# The test peer's own netstack, to listen on TCP.
+ts_runtime.workspace = true
 # Counts allocations per packet in the tests (unsafe code lives in mac-sys only).
 taillight-mac-sys = { workspace = true, features = ["counting-alloc"] }
