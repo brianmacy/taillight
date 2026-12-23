@@ -137,7 +137,7 @@ pub fn on_screen(
     let main = MainThreadMarker::new().expect("on the main thread");
     let app = NSApplication::sharedApplication(main);
     let handler: Arc<dyn MenuHandler> = Arc::new(handler);
-    let changes = menu_bar::start(
+    let (_, changes) = menu_bar::start(
         main,
         handler.clone(),
         NSPasteboard::pasteboardWithUniqueName(),

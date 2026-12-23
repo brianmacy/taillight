@@ -108,6 +108,38 @@ pub struct Traffic {
     pub to_mac: Direction,
     /// From macOS to the tailnet.
     pub from_mac: Direction,
+    /// Whether the counts are read only now and then, for want of traffic: then [`Traffic::moved`] wakes them.
+    pub idle: std::sync::atomic::AtomicBool,
+    /// Wakes the reading of the counts.
+    pub wake: tokio::sync::Notify,
+    /// When the app last asked for the traffic: while it shows it, the counts are read each second.
+    pub watched_at: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl Traffic {
+    /// Packets went through: the counts are read each second again.
+    pub fn moved(&self) {
+        if self.idle.swap(false, Relaxed) {
+            self.wake.notify_one();
+        }
+    }
+
+    /// The app asked for the traffic.
+    pub fn watched(&self) {
+        *self
+            .watched_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
+        self.moved();
+    }
+
+    /// Whether the app asked for the traffic within `within`.
+    pub fn is_watched(&self, within: Duration) -> bool {
+        self.watched_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|at| at.elapsed() < within)
+    }
 }
 
 #[cfg(test)]

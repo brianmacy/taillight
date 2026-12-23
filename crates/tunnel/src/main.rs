@@ -82,6 +82,14 @@ impl Os for MacOs {
             .collect()
     }
 
+    fn watch_networks(
+        &self,
+        changed: Box<dyn Fn() + Send + Sync>,
+    ) -> Option<taillight_engine::NetworkWatch> {
+        let watch = network_dns::watch(changed)?;
+        Some(Box::new(watch))
+    }
+
     fn secrets(&self) -> Option<Box<dyn Secrets>> {
         let item = keychain::Item::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
         Some(Box::new(Keychain(item)))
@@ -220,6 +228,8 @@ mod tests {
             Request::MeasureExitNodes,
             Request::CheckForPortal,
             Request::PortalWindow { open: true },
+            // It holds a thread for a while.
+            Request::WaitForChange { seen: None },
         ] {
             let Response::Error { message } = answer(&handler, &request) else {
                 panic!("{} answered", request.name())

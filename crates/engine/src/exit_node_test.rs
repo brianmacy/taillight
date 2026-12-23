@@ -384,7 +384,7 @@ impl Setup {
 }
 
 /// Rows 1 and 3: the first node stops forwarding but stays in the netmap; traffic goes through the second within
-/// [`FAIL_OVER`], and back through the first once it has worked again for [`failover::FAIL_BACK`].
+/// [`FAIL_OVER`], and back through the first after the hold ([`failover::FIRST_BACKOFF`]) and the next ping round.
 #[test]
 fn an_exit_node_that_stops_forwarding_is_left_and_taken_back() {
     with_watchdog(stops_forwarding_and_comes_back);
@@ -427,8 +427,10 @@ fn stops_forwarding_and_comes_back() {
         );
         std::thread::sleep(Duration::from_secs(1));
     }
+    // Not before the hold after the failure (ADR 0007: the 30 s hold, then the next ping round, at most 60 s later).
+    // The failure came after the node stopped forwarding, `took` before the restore.
     assert!(
-        back.elapsed() >= failover::FAIL_BACK,
+        took + back.elapsed() >= failover::FIRST_BACKOFF,
         "failed back after {:?}",
         back.elapsed()
     );

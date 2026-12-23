@@ -1,6 +1,7 @@
 //! The engine: the fork's `Device` in packet mode, behind the tunnel. It signs in, keeps the routes and the tunnel's
 //! settings current, carries packets between macOS and the tailnet, and answers the app's messages.
 
+mod changes;
 pub mod debug_log;
 pub mod dns;
 mod dns_tcp;
@@ -18,6 +19,7 @@ mod stack;
 mod traffic;
 
 use std::{
+    hash::{Hash, Hasher},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::{
@@ -45,13 +47,13 @@ use tokio::{
     sync::{Notify, watch},
 };
 
+pub use crate::{changes::Changes, keeper::Keeper, keys::Secrets};
 use crate::{
     faults::{Faults, OnBroken},
     held::Held,
     keys::Keys,
     plan::Peer,
 };
-pub use crate::{keeper::Keeper, keys::Secrets};
 
 /// What the engine reports to control as the client's name.
 const CLIENT_NAME: &str = "Taillight";
@@ -64,9 +66,15 @@ const PEERAPI_PORTS: std::ops::Range<u16> = 20000..40000;
 const KEY_EXPIRED: &str = "this Mac's key has expired: sign in again";
 /// Where the chain of Tailnet Lock's updates is kept, beside the keys (ADR 0004).
 const TAILNET_LOCK_FOLDER: &str = "tailnet-lock";
-/// How often the status and the Mac's networks are read again. The peers are also read as soon as they change
-/// ([`next_refresh`]).
-const REFRESH: Duration = Duration::from_secs(5);
+/// How often the status and the Mac's networks are read again while no exit node is wanted, should a change go
+/// unnoticed. The peers are read as soon as the netmap changes ([`next_refresh`]), the networks as soon as macOS says
+/// they changed ([`Os::watch_networks`]).
+const REFRESH: Duration = Duration::from_secs(30);
+/// How often while an exit node is wanted: the peers' paths, which choosing one needs, change without a netmap.
+/// Also the most a status may be behind when the app asks for it.
+const REFRESH_SOON: Duration = Duration::from_secs(5);
+/// How often the exit node's watch looks again while none is wanted and none is measured; a refresh wakes it sooner.
+const NOTHING_TO_WATCH: Duration = Duration::from_secs(60);
 /// How long a login request waits for the engine to reach control.
 const LOGIN_WAIT: Duration = Duration::from_secs(15);
 /// How often the sign-in state is read while signing in.
@@ -79,6 +87,12 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const SEND_WAIT: Duration = Duration::from_secs(1);
 /// How often the traffic's counts are logged, while there is traffic: often enough to see a stall in a short download.
 const TRAFFIC_LOG: Duration = Duration::from_secs(1);
+/// How often they are read while the tunnel carries nothing and the app doesn't show them; packets wake it at once.
+const TRAFFIC_IDLE: Duration = Duration::from_secs(60);
+/// How long after the app last asked for the traffic it is read each second: it asks each second while it shows it.
+const TRAFFIC_WATCHED: Duration = Duration::from_secs(10);
+/// The most seconds a quiet while's bytes are spread over.
+const SPREAD_AT_MOST: u64 = 3600;
 /// How often the exit node in use is probed while this Mac sends anything, and while it sends nothing:
 /// ADR 0007.
 const PROBE_BUSY: Duration = Duration::from_secs(2);
@@ -89,8 +103,6 @@ const PROBE_WAIT: Duration = Duration::from_millis(1500);
 const PROBE_FIRST_WAIT: Duration = Duration::from_millis(2500);
 /// How soon a round that went unanswered is followed by the next.
 const PROBE_RETRY: Duration = Duration::from_secs(1);
-/// How often the wait between rounds looks for a new exit node.
-const PROBE_STEP: Duration = Duration::from_millis(250);
 /// How often the exit nodes are pinged while one is wanted, and how long a ping waits.
 const PING_EVERY: Duration = Duration::from_secs(60);
 /// How long the exit nodes are measured after the app last asked with [`Request::MeasureExitNodes`], while none
@@ -128,7 +140,16 @@ pub trait Os: Send + Sync + 'static {
     fn network_resolvers(&self) -> Vec<SocketAddr> {
         Vec::new()
     }
+    /// Calls `changed` when the Mac's networks change, until what it returns is dropped; `None` if they can't be
+    /// watched, and then they are read again at each [`REFRESH`].
+    fn watch_networks(&self, changed: Box<dyn Fn() + Send + Sync>) -> Option<NetworkWatch> {
+        let _ = changed;
+        None
+    }
 }
+
+/// What [`Os::watch_networks`] returns: the watch stops when it is dropped.
+pub type NetworkWatch = Box<dyn Send + Sync>;
 
 /// Where the engine is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +188,19 @@ struct Shared {
     status: Mutex<Status>,
     applied: Mutex<Applied>,
     refresh: Notify,
+    /// Counts the refreshes: whatever follows the exit node's choice or the status waits for its change.
+    refreshed: watch::Sender<u64>,
+    /// Something in the status changed outside a refresh.
+    touched: Notify,
+    /// When the last refresh ended.
+    refreshed_at: Mutex<std::time::Instant>,
+    /// The exit node in use as the last refresh put it in place: what is probed. The failover's choice is ahead of it
+    /// while a refresh puts a new one in place.
+    in_place: watch::Sender<Option<String>>,
+    /// Wakes the exit node's watch, as when the app asks for the exit nodes to be measured.
+    wake_exit_watch: Notify,
+    /// The changes the app waits for, across engines.
+    changes: Arc<Changes>,
     dns: dns::Dns,
     traffic: traffic::Traffic,
     /// Which exit node is used: ADR 0007.
@@ -300,6 +334,8 @@ impl Shared {
 pub struct Engine {
     runtime: Runtime,
     shared: Arc<Shared>,
+    /// The Mac's networks, watched while the engine runs.
+    _networks: Option<NetworkWatch>,
 }
 
 impl Engine {
@@ -313,6 +349,7 @@ impl Engine {
         state_dir: &Path,
         adjust: impl FnOnce(&mut Config),
         on_broken: OnBroken,
+        changes: Arc<Changes>,
     ) -> Result<Engine, String> {
         let settings = match settings_yaml {
             Some(text) => {
@@ -379,6 +416,12 @@ impl Engine {
                 ..Applied::default()
             }),
             refresh: Notify::new(),
+            refreshed: watch::Sender::new(0),
+            touched: Notify::new(),
+            refreshed_at: Mutex::new(std::time::Instant::now()),
+            in_place: watch::Sender::new(None),
+            wake_exit_watch: Notify::new(),
+            changes,
             dns: dns::Dns::default(),
             traffic: traffic::Traffic::default(),
             failover: Mutex::new(failover::Failover::default()),
@@ -402,7 +445,21 @@ impl Engine {
         // Before macOS counts the tunnel as up, so that nothing leaves meanwhile.
         hold_back(&shared, &Phase::Starting)?;
         runtime.spawn(bring_up(shared.clone()));
-        Ok(Engine { runtime, shared })
+        runtime.spawn(report_changes(shared.clone()));
+        let weak = Arc::downgrade(&shared);
+        let networks = shared.os.watch_networks(Box::new(move || {
+            if let Some(shared) = weak.upgrade() {
+                shared.refresh.notify_one();
+            }
+        }));
+        if networks.is_none() {
+            tracing::warn!("the Mac's networks can't be watched: they are read every {REFRESH:?}");
+        }
+        Ok(Engine {
+            runtime,
+            shared,
+            _networks: networks,
+        })
     }
 
     /// Answers a message from the app.
@@ -429,15 +486,31 @@ impl Engine {
                 }
             }
         };
+        // Whatever a request may have changed is looked at again; asking only for figures changes nothing.
+        if !matches!(
+            ipc::decode::<Request>(message),
+            Ok(Request::Status | Request::Traffic { .. })
+        ) {
+            self.shared.touched.notify_one();
+        }
         ipc::answer(message, &response)
     }
 
     fn answer(&self, request: Request) -> Response {
         match request {
-            Request::Status => Response::Status(Box::new(self.status())),
-            Request::Traffic { since } => Response::Traffic {
-                samples: lock(&self.shared.history).since(since),
-            },
+            Request::Status => {
+                // An old status is answered at once, and a newer one follows as a change.
+                if lock(&self.shared.refreshed_at).elapsed() >= REFRESH_SOON {
+                    self.shared.refresh.notify_one();
+                }
+                Response::Status(Box::new(self.status()))
+            }
+            Request::Traffic { since } => {
+                self.shared.traffic.watched();
+                Response::Traffic {
+                    samples: lock(&self.shared.history).since(since),
+                }
+            }
             Request::Login if *self.shared.phase.borrow() == Phase::KeyExpired => {
                 match self.runtime.block_on(renew_node_key(
                     &self.shared.state_dir,
@@ -483,8 +556,14 @@ impl Engine {
                 .unwrap_or_else(|message| Response::Error { message }),
             Request::MeasureExitNodes => {
                 *lock(&self.shared.measure_until) = Some(tokio::time::Instant::now() + MEASURE_FOR);
+                // Wakes the exit node's watch, which pings.
+                self.shared.wake_exit_watch.notify_one();
                 Response::Ok
             }
+            // The Keeper waits for it, outside its lock; here only the count is said.
+            Request::WaitForChange { .. } => Response::Changed {
+                count: self.shared.changes.wait(None, Duration::ZERO),
+            },
             // Started, not waited for: the Keeper's lock is held while a request is answered (#10).
             Request::CheckForPortal => match portal::start_check(&self.shared, &self.runtime) {
                 Ok(()) => Response::Ok,
@@ -524,33 +603,7 @@ impl Engine {
 
     /// The status, with the current state and the files that wait now.
     pub fn status(&self) -> Status {
-        let mut status = lock(&self.shared.status).clone();
-        let peerapi = lock(&self.shared.peerapi).clone();
-        status.peerapi_port = peerapi.as_ref().map(|api| api.port());
-        {
-            let portal = lock(&self.shared.portal);
-            status.captive_portal = portal.found;
-            status.portal_window_left = portal.window_left(tokio::time::Instant::now());
-            status.portal_check = portal.asked;
-        }
-        status.portal_window_forbidden = !lock(&self.shared.settings).captive_portal_window;
-        status.inbox = peerapi.map(|api| api.inbox()).unwrap_or_default();
-        status.keys_not_in_keychain = self.shared.keys_not_in_keychain;
-        status.state = match &*self.shared.phase.borrow() {
-            Phase::Starting => State::Starting,
-            Phase::NeedsLogin(_) => State::NeedsLogin,
-            Phase::NeedsApproval => State::NeedsMachineAuth,
-            Phase::KeyExpired => {
-                status.problem = KEY_EXPIRED.into();
-                State::NeedsLogin
-            }
-            Phase::Running => State::Running,
-            Phase::Failed(problem) => {
-                status.problem.clone_from(problem);
-                State::Stopped
-            }
-        };
-        status
+        status_of(&self.shared)
     }
 
     /// Packets from macOS for the tailnet. Queries to MagicDNS are answered here; the rest are
@@ -616,6 +669,7 @@ impl Engine {
                 .traffic
                 .from_mac
                 .record(count, bytes, exit_node_bytes, took, sent.is_err());
+            self.shared.traffic.moved();
             if let Err(message) = sent {
                 tracing::debug!(%message, "packets from macOS were not taken");
             }
@@ -1002,6 +1056,61 @@ where
     });
 }
 
+/// The status as the app sees it.
+fn status_of(shared: &Shared) -> Status {
+    let mut status = lock(&shared.status).clone();
+    let peerapi = lock(&shared.peerapi).clone();
+    status.peerapi_port = peerapi.as_ref().map(|api| api.port());
+    {
+        let portal = lock(&shared.portal);
+        status.captive_portal = portal.found;
+        status.portal_window_left = portal.window_left(tokio::time::Instant::now());
+        status.portal_check = portal.asked;
+    }
+    status.portal_window_forbidden = !lock(&shared.settings).captive_portal_window;
+    status.inbox = peerapi.map(|api| api.inbox()).unwrap_or_default();
+    status.keys_not_in_keychain = shared.keys_not_in_keychain;
+    status.state = match &*shared.phase.borrow() {
+        Phase::Starting => State::Starting,
+        Phase::NeedsLogin(_) => State::NeedsLogin,
+        Phase::NeedsApproval => State::NeedsMachineAuth,
+        Phase::KeyExpired => {
+            status.problem = KEY_EXPIRED.into();
+            State::NeedsLogin
+        }
+        Phase::Running => State::Running,
+        Phase::Failed(problem) => {
+            status.problem.clone_from(problem);
+            State::Stopped
+        }
+    };
+    status
+}
+
+/// Bumps [`Shared::changes`] whenever what the app sees of the status changed: after a refresh, a change of phase, or
+/// a change outside them ([`Shared::touched`]). The seconds left of a sign-in window are left out: the app counts them
+/// down itself while its menu is open.
+async fn report_changes(shared: Arc<Shared>) {
+    let (mut refreshed, mut phases) = (shared.refreshed.subscribe(), shared.phase.subscribe());
+    let mut last = None;
+    loop {
+        let mut status = status_of(&shared);
+        status.portal_window_left = status.portal_window_left.map(|_| 0);
+        let mut hasher = std::hash::DefaultHasher::new();
+        ipc::encode(&status).hash(&mut hasher);
+        let now = hasher.finish();
+        if last != Some(now) {
+            last = Some(now);
+            shared.changes.bump();
+        }
+        tokio::select! {
+            changed = refreshed.changed() => if changed.is_err() { return },
+            changed = phases.changed() => if changed.is_err() { return },
+            () = shared.touched.notified() => {}
+        }
+    }
+}
+
 /// Packets from the tailnet: those for the engine's own parts go there, the rest to macOS.
 fn pass_to_os(shared: &Shared, mut packets: Vec<Vec<u8>>) {
     let peerapi = lock(&shared.peerapi).clone();
@@ -1040,6 +1149,7 @@ fn pass_to_os(shared: &Shared, mut packets: Vec<Vec<u8>>) {
         took,
         written.is_err(),
     );
+    shared.traffic.moved();
     if let Err(message) = written {
         tracing::warn!(%message, "packets for macOS were not taken");
     }
@@ -1092,6 +1202,12 @@ async fn set_taildrop(shared: &Arc<Shared>, on: bool) -> Result<(), String> {
         out,
     )
     .await?;
+    let weak = Arc::downgrade(shared);
+    api.on_arrival(move || {
+        if let Some(shared) = weak.upgrade() {
+            shared.touched.notify_one();
+        }
+    });
     *lock(&shared.peerapi) = Some(Arc::new(api));
     let advertised = shared.device.set_peerapi_port(Some(port)).await;
     if advertised.is_err() {
@@ -1138,8 +1254,21 @@ async fn log_traffic(shared: Arc<Shared>) {
     let mut every = tokio::time::interval(TRAFFIC_LOG);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut before: Result<_, String> = Err(String::new());
+    let mut last_at: Option<u64> = None;
+    let mut quiet = false;
     loop {
-        every.tick().await;
+        if quiet && !shared.traffic.is_watched(TRAFFIC_WATCHED) {
+            // Nothing through the tunnel, and nobody looking: read again when packets go or in a while.
+            shared.traffic.idle.store(true, Ordering::Relaxed);
+            tokio::select! {
+                () = shared.traffic.wake.notified() => {}
+                () = tokio::time::sleep(TRAFFIC_IDLE) => {}
+            }
+            shared.traffic.idle.store(false, Ordering::Relaxed);
+            every.reset();
+        } else {
+            every.tick().await;
+        }
         let (to_mac, from_mac) = (shared.traffic.to_mac.take(), shared.traffic.from_mac.take());
         let counters = shared.os.counters();
         if let Err(why) = &counters
@@ -1155,23 +1284,38 @@ async fn log_traffic(shared: Arc<Shared>) {
         let at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        lock(&shared.history).push(taillight_core::traffic::Sample {
-            at,
-            sent_bytes,
-            received_bytes,
-            sent_packets: from_mac.packets,
-            received_packets: to_mac.packets,
-            exit_node_bytes: from_mac.exit_node_bytes + to_mac.exit_node_bytes,
-        });
-        if to_mac.packets + from_mac.packets > 0 {
+        let packets = to_mac.packets + from_mac.packets;
+        quiet = packets == 0;
+        // Each second since the last sample gets its share, so that a quiet while leaves neither a gap nor a spike.
+        let spread = last_at.map_or(1, |last| at.saturating_sub(last).clamp(1, SPREAD_AT_MOST));
+        last_at = Some(at);
+        let mut history = lock(&shared.history);
+        for back in (0..spread).rev() {
+            let share = |bytes: u64| bytes / spread + u64::from(back == 0) * (bytes % spread);
+            let newest = back == 0;
+            history.push(taillight_core::traffic::Sample {
+                at: at - back,
+                sent_bytes: share(sent_bytes),
+                received_bytes: share(received_bytes),
+                sent_packets: if newest { from_mac.packets } else { 0 },
+                received_packets: if newest { to_mac.packets } else { 0 },
+                exit_node_bytes: if newest {
+                    from_mac.exit_node_bytes + to_mac.exit_node_bytes
+                } else {
+                    0
+                },
+            });
+        }
+        drop(history);
+        if packets > 0 {
             tracing::debug!(target: "taillight_engine::traffic", "to the Mac: {to_mac}; from the Mac: {from_mac}");
         }
         minute.0 += to_mac.packets;
         minute.1 += to_mac.bytes;
         minute.2 += from_mac.packets;
         minute.3 += from_mac.bytes;
-        seconds += 1;
-        if seconds == 60 {
+        seconds += spread;
+        if seconds >= 60 {
             let (to_packets, to_bytes, from_packets, from_bytes) = minute;
             if to_packets + from_packets > 0 {
                 tracing::info!(
@@ -1258,7 +1402,12 @@ async fn keep_current(shared: Arc<Shared>) {
                 Err(e) => tracing::debug!(error = %e, "the peers' changes can't be watched yet"),
             }
         }
-        if !next_refresh(&shared.refresh, peer_changes.as_mut(), REFRESH).await {
+        let every = if lock(&shared.settings).wants_exit_node() {
+            REFRESH_SOON
+        } else {
+            REFRESH
+        };
+        if !next_refresh(&shared.refresh, peer_changes.as_mut(), every).await {
             tracing::warn!("the peers' changes stopped; reading them every few seconds");
             peer_changes = None;
         }
@@ -1268,6 +1417,18 @@ async fn keep_current(shared: Arc<Shared>) {
         if let Err(message) = refresh(&shared).await {
             tracing::warn!(%message, "the routes and the status were not refreshed");
         }
+        *lock(&shared.refreshed_at) = std::time::Instant::now();
+        let now_in_place = lock(&shared.failover).current().map(str::to_owned);
+        shared.in_place.send_if_modified(|in_place| {
+            let changed = *in_place != now_in_place;
+            if changed {
+                in_place.clone_from(&now_in_place);
+            }
+            changed
+        });
+        shared
+            .refreshed
+            .send_modify(|count| *count = count.wrapping_add(1));
     }
 }
 
@@ -1305,6 +1466,7 @@ async fn next_refresh(
 /// round answers if any of the exit node resolvers does; resolvers on the bypass list are not asked,
 /// and with none left the node is not judged.
 async fn watch_exit_node(shared: Arc<Shared>) {
+    let mut in_place = shared.in_place.subscribe();
     let mut seen = (shared.traffic.from_mac.total(), tokio::time::Instant::now());
     let mut pinged_at: Option<tokio::time::Instant> = None;
     // The node probed last, and whether its last round went unanswered.
@@ -1327,9 +1489,13 @@ async fn watch_exit_node(shared: Arc<Shared>) {
             pinged_at = Some(now);
             tokio::spawn(ping_candidates(shared.clone()));
         }
-        let pause = probe_pause(missed, sent);
-        wait_or_new_exit_node(&shared, last.as_deref(), pause).await;
-        let Some(node) = lock(&shared.failover).current().map(str::to_owned) else {
+        let pause = if wanted || measuring(wanted, *lock(&shared.measure_until), now) {
+            probe_pause(missed, sent)
+        } else {
+            NOTHING_TO_WATCH
+        };
+        wait_or_new_exit_node(&shared, &mut in_place, last.as_deref(), pause).await;
+        let Some(node) = in_place.borrow().clone() else {
             (last, missed) = (None, false);
             continue;
         };
@@ -1384,14 +1550,29 @@ fn probe_pause(missed: bool, sent: u64) -> Duration {
     }
 }
 
-/// Waits `pause`, or less if the exit node in use is no longer `last`, so a new one is probed at once.
-async fn wait_or_new_exit_node(shared: &Shared, last: Option<&str>, pause: Duration) {
-    let until = tokio::time::Instant::now() + pause;
-    while tokio::time::Instant::now() < until {
-        if lock(&shared.failover).current() != last {
+/// Waits `pause`, or less if the exit node in place is no longer `last`, so a new one is probed as soon as a refresh
+/// has put it in place, or if the watch is woken.
+async fn wait_or_new_exit_node(
+    shared: &Shared,
+    in_place: &mut watch::Receiver<Option<String>>,
+    last: Option<&str>,
+    pause: Duration,
+) {
+    let until = tokio::time::sleep(pause);
+    tokio::pin!(until);
+    loop {
+        if in_place.borrow_and_update().as_deref() != last {
             return;
         }
-        tokio::time::sleep(PROBE_STEP.min(until - tokio::time::Instant::now())).await;
+        tokio::select! {
+            () = &mut until => return,
+            () = shared.wake_exit_watch.notified() => return,
+            changed = in_place.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -1931,7 +2112,8 @@ mod tests {
     fn a_broken_exit_node_is_noticed_within_seconds() {
         assert_eq!(failover::FAILED_AFTER, 2);
         // Chosen while broken: probed at once, then again soon.
-        let chosen = PROBE_STEP + PROBE_FIRST_WAIT + probe_pause(true, 0) + PROBE_WAIT;
+        // A new choice ends the wait at the refresh that made it.
+        let chosen = PROBE_FIRST_WAIT + probe_pause(true, 0) + PROBE_WAIT;
         assert!(chosen <= Duration::from_secs(6), "{chosen:?}");
         // Breaks while in use and this Mac sends even a little: a curl every 5 s is enough.
         let in_use = probe_pause(false, 1) + PROBE_WAIT + probe_pause(true, 1) + PROBE_WAIT;

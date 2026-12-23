@@ -45,8 +45,12 @@ use crate::{
 };
 pub use crate::{firefly::Icon, menu_header::Header};
 
-/// How often the menu asks for the state.
+/// How often the menu asks for the state of a tunnel that can't say when it changed (one of the version before).
 const REFRESH: Duration = Duration::from_secs(2);
+/// How often it asks while the tunnel says when it changed: should a change go unnoticed.
+const REFRESH_ANYWAY: Duration = Duration::from_secs(60);
+/// How long the wait for changes pauses while there is no tunnel to ask; a change of the VPN's state ends it.
+const NO_TUNNEL_PAUSE: Duration = Duration::from_secs(30);
 /// And while it is open, when it also shows the traffic of each second.
 const REFRESH_OPEN: Duration = Duration::from_secs(1);
 /// The seconds of traffic that the menu asks for.
@@ -153,6 +157,22 @@ pub trait MenuHandler: TrafficSource + SettingsSource {
     fn menu_open(&self) {}
     /// The app is about to quit, by any way AppKit quits it: called on the main thread, and quitting waits for it.
     fn quitting(&self) {}
+    /// Waits until what [`MenuHandler::state`] says may have changed since the count `seen`, or a while.
+    fn wait_for_change(&self, seen: Option<u64>) -> Waited {
+        let _ = seen;
+        Waited::CantTell
+    }
+}
+
+/// How a [`MenuHandler::wait_for_change`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Waited {
+    /// The count of changes now: new, or the same after the wait's time.
+    Changed(u64),
+    /// The tunnel can't say when something changes: the state is asked for every [`REFRESH`].
+    CantTell,
+    /// There is no tunnel to ask now.
+    NoTunnel,
 }
 
 /// What the main thread keeps of the menu.
@@ -323,13 +343,31 @@ pub fn run(handler: impl MenuHandler) -> ! {
     let main = MainThreadMarker::new().expect("the menu bar runs on the main thread");
     let app = NSApplication::sharedApplication(main);
     let handler: Arc<dyn MenuHandler> = Arc::new(handler);
-    let changes = start(main, handler.clone(), NSPasteboard::generalPasteboard());
+    let (changed, changes) = start(main, handler.clone(), NSPasteboard::generalPasteboard());
     on_quit(handler.clone());
+    let (vpn_changed, vpn_changes) = channel();
+    on_vpn_status({
+        let (changed, vpn_changed) = (changed.clone(), vpn_changed);
+        move || {
+            let _ = changed.send(());
+            let _ = vpn_changed.send(());
+        }
+    });
+    let polls = Arc::new(AtomicBool::new(true));
+    thread::spawn({
+        let (handler, polls) = (handler.clone(), polls.clone());
+        move || wait_for_changes(&*handler, &changed, &vpn_changes, &polls)
+    });
     thread::spawn(move || {
+        let mut shown = None;
         loop {
             let state = handler.state();
             let running = state.header.graph;
-            on_main(move |main| show(main, &state));
+            // Only what changed is drawn again.
+            if shown.as_ref() != Some(&state) {
+                shown = Some(state.clone());
+                on_main(move |main| show(main, &state));
+            }
             let open = OPEN.load(Ordering::Relaxed);
             if open {
                 handler.menu_open();
@@ -338,7 +376,14 @@ pub fn run(handler: impl MenuHandler) -> ! {
                 show_traffic(&*handler);
             }
             // Sooner when something changed; several changes at once are one.
-            let _ = changes.recv_timeout(if open { REFRESH_OPEN } else { REFRESH });
+            let every = if open {
+                REFRESH_OPEN
+            } else if polls.load(Ordering::Relaxed) {
+                REFRESH
+            } else {
+                REFRESH_ANYWAY
+            };
+            let _ = changes.recv_timeout(every);
             while changes.try_recv().is_ok() {}
         }
     });
@@ -363,11 +408,12 @@ pub(crate) fn start(
     main: MainThreadMarker,
     handler: Arc<dyn MenuHandler>,
     pasteboard: Retained<NSPasteboard>,
-) -> Receiver<()> {
+) -> (Sender<()>, Receiver<()>) {
     // No Dock icon.
     NSApplication::sharedApplication(main)
         .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let (changed, changes) = channel();
+    let changed_out = changed.clone();
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     let turn = |on| {
         with_ui(|ui| {
@@ -419,7 +465,7 @@ pub(crate) fn start(
         });
     });
     show(main, &MenuState::default());
-    changes
+    (changed_out, changes)
 }
 
 fn with_ui(f: impl FnOnce(&Ui)) {
@@ -535,6 +581,56 @@ fn confirm_portal_window(main: MainThreadMarker) -> bool {
     cancel.setKeyEquivalent(ns_string!("\u{1b}"));
     alert.window().setInitialFirstResponder(Some(&cancel));
     alert.runModal() == NSAlertFirstButtonReturn
+}
+
+/// Tells the menu's loop of changes as the tunnel reports them, so that it doesn't have to ask every [`REFRESH`].
+/// `polls` says whether it has to, as with a tunnel of the version before.
+fn wait_for_changes(
+    handler: &dyn MenuHandler,
+    changed: &Sender<()>,
+    vpn_changes: &Receiver<()>,
+    polls: &AtomicBool,
+) {
+    let mut seen = None;
+    loop {
+        match handler.wait_for_change(seen) {
+            Waited::Changed(count) => {
+                polls.store(false, Ordering::Relaxed);
+                if seen != Some(count) {
+                    seen = Some(count);
+                    let _ = changed.send(());
+                }
+            }
+            Waited::CantTell => {
+                polls.store(true, Ordering::Relaxed);
+                seen = None;
+                let _ = vpn_changes.recv_timeout(NO_TUNNEL_PAUSE);
+            }
+            Waited::NoTunnel => {
+                seen = None;
+                // Until the VPN's state changes, or a while.
+                let _ = vpn_changes.recv_timeout(NO_TUNNEL_PAUSE);
+            }
+        }
+        while vpn_changes.try_recv().is_ok() {}
+    }
+}
+
+/// Calls `changed` whenever the state of a VPN of this app changes, as Network Extension says.
+fn on_vpn_status(changed: impl Fn() + 'static) {
+    let block = RcBlock::new(move |_: NonNull<NSNotification>| changed());
+    let name = NSString::from_str("NEVPNStatusDidChangeNotification");
+    // SAFETY: Network Extension's notification, posted on the main thread, where the block may run: no queue is given.
+    let observer = unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(&name),
+            None,
+            None,
+            &block,
+        )
+    };
+    // Observed for as long as the app runs.
+    std::mem::forget(observer);
 }
 
 /// Calls the handler's [`MenuHandler::quitting`] when AppKit is about to quit the app, however it was asked to.

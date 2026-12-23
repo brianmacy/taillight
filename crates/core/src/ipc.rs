@@ -59,6 +59,9 @@ pub enum PortalCheck {
     NoAnswer,
 }
 
+/// The longest a [`Request::WaitForChange`] waits.
+pub const WAIT_FOR_CHANGE: std::time::Duration = std::time::Duration::from_secs(25);
+
 /// What the app asks of the tunnel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "request", rename_all = "snake_case")]
@@ -117,6 +120,13 @@ pub enum Request {
         /// Whether to open it.
         open: bool,
     },
+    /// Answer once what the status says may have changed since `seen`, a count of [`Response::Changed`], or after
+    /// [`WAIT_FOR_CHANGE`] at the most: the app asks this instead of asking for the status again and again. At once
+    /// if `seen` is `None` or not the count now. A tunnel of the version before answers an error.
+    WaitForChange {
+        /// The count the app last had.
+        seen: Option<u64>,
+    },
 }
 
 impl Request {
@@ -141,6 +151,7 @@ impl Request {
             Request::MeasureExitNodes => "measure-exit-nodes",
             Request::CheckForPortal => "check-for-portal",
             Request::PortalWindow { .. } => "portal-window",
+            Request::WaitForChange { .. } => "wait-for-change",
         }
     }
 }
@@ -160,6 +171,11 @@ pub enum Response {
     Traffic {
         /// Oldest first.
         samples: Vec<crate::traffic::Sample>,
+    },
+    /// The answer to [`Request::WaitForChange`]: the count of changes now.
+    Changed {
+        /// Counts up at each change; the same while nothing changed.
+        count: u64,
     },
     /// The tunnel has a new node key for a sign-in and must start again to use it; then ask again.
     Restart,
@@ -716,6 +732,7 @@ mod tests {
             Request::MeasureExitNodes,
             Request::CheckForPortal,
             Request::PortalWindow { open: true },
+            Request::WaitForChange { seen: Some(7) },
         ] {
             assert_eq!(decode::<Request>(&encode(&request)).unwrap(), request);
         }
@@ -778,6 +795,7 @@ mod tests {
                     exit_node_bytes: 20_000,
                 }],
             },
+            Response::Changed { count: 12 },
             Response::Status(Box::new(Status {
                 state: State::Running,
                 this_device: Some(device("this")),

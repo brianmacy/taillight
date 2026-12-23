@@ -12,10 +12,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use taillight_core::ipc;
+use taillight_core::ipc::{self, Request, Response};
 use tailscale::Config;
 
-use crate::{Engine, Held, Os, lock};
+use crate::{Changes, Engine, Held, Os, lock};
 
 /// The pause before the second engine in a row is started, and the longest one. The first starts at once.
 const PAUSE: Duration = Duration::from_secs(30);
@@ -46,6 +46,8 @@ struct Kept {
     running: RwLock<Option<Running>>,
     /// Tells the thread that restarts the engine. Held while what runs is changed.
     current: Mutex<Option<mpsc::Sender<Event>>>,
+    /// The changes the app waits for, across engines.
+    changes: Arc<Changes>,
 }
 
 /// What an engine is started with, besides the settings.
@@ -55,6 +57,7 @@ struct Start {
     /// A last change to the device's config, for tests.
     adjust: Box<dyn Fn(&mut Config) + Send>,
     events: mpsc::Sender<Event>,
+    changes: Arc<Changes>,
 }
 
 impl Start {
@@ -66,7 +69,15 @@ impl Start {
         });
         catch_unwind(AssertUnwindSafe(|| {
             let os = self.os.clone();
-            Engine::start_with(os, settings_yaml, &self.state_dir, &self.adjust, on_broken)
+            let changes = self.changes.clone();
+            Engine::start_with(
+                os,
+                settings_yaml,
+                &self.state_dir,
+                &self.adjust,
+                on_broken,
+                changes,
+            )
         }))
         .unwrap_or_else(|_| Err("it failed inside while starting; see the system log".into()))
     }
@@ -100,6 +111,7 @@ impl Keeper {
             state_dir: state_dir.to_owned(),
             adjust: Box::new(adjust),
             events: events.clone(),
+            changes: self.0.changes.clone(),
         };
         self.0.put(match start.engine(settings_yaml) {
             Ok(engine) => Running::Engine(engine),
@@ -123,8 +135,13 @@ impl Keeper {
         self.0.end(&mut lock(&self.0.current));
     }
 
-    /// Answers a message from the app.
+    /// Answers a message from the app. A wait for a change waits outside the lock, so that it never holds up a stop
+    /// or a restart.
     pub fn message(&self, message: &[u8]) -> Vec<u8> {
+        if let Ok(Request::WaitForChange { seen }) = ipc::decode::<Request>(message) {
+            let count = self.0.changes.wait(seen, ipc::WAIT_FOR_CHANGE);
+            return ipc::answer(message, &Response::Changed { count });
+        }
         // A panic is in the system log; the app still gets an answer.
         catch_unwind(AssertUnwindSafe(|| match &*self.0.running() {
             Some(Running::Engine(engine)) => engine.message(message),
@@ -171,6 +188,7 @@ impl Kept {
 
     fn put(&self, running: Running) {
         *self.running.write().unwrap_or_else(PoisonError::into_inner) = Some(running);
+        self.changes.bump();
     }
 
     /// Takes out what runs. Whoever waits in the engine with packets holds the lock, so they are let go first.
@@ -192,6 +210,7 @@ impl Kept {
         if let Some(Running::Engine(engine)) = self.take() {
             engine.stop();
         }
+        self.changes.bump();
     }
 
     /// Puts another engine in the place of one that broke, until the tunnel stops.

@@ -12,7 +12,7 @@ use taillight_core::{
     taildrop,
 };
 use taillight_mac_sys::{
-    menu_bar::{Header, Icon, MenuAction, MenuEntry, MenuHandler, MenuItem, MenuState},
+    menu_bar::{Header, Icon, MenuAction, MenuEntry, MenuHandler, MenuItem, MenuState, Waited},
     notification,
     os_log::{Level, Logger},
     traffic_window::TrafficSource,
@@ -284,6 +284,20 @@ impl MenuHandler for AppMenu {
             && manager.status() == VpnStatus::Connected
         {
             let _ = run::ask(&manager, &Request::MeasureExitNodes);
+        }
+    }
+
+    fn wait_for_change(&self, seen: Option<u64>) -> Waited {
+        let Ok(manager) = run::installed() else {
+            return Waited::NoTunnel;
+        };
+        if manager.status() != VpnStatus::Connected {
+            return Waited::NoTunnel;
+        }
+        match run::ask(&manager, &Request::WaitForChange { seen }) {
+            Ok(ipc::Response::Changed { count }) => Waited::Changed(count),
+            // A tunnel of the version before, or a message macOS dropped: asked every few seconds meanwhile.
+            Ok(_) | Err(_) => Waited::CantTell,
         }
     }
 

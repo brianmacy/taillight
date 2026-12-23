@@ -252,3 +252,44 @@ fn packets_that_find_no_space_neither_wait_for_good_nor_hold_up_a_stop() {
     keeper.stop();
     assert_eq!(waiting.join().unwrap(), "the engine stops");
 }
+
+/// The app's wait for a change (no asking every 2 s): it ends when the status changes, and a stop during it is neither
+/// held up by it nor leaves it waiting.
+#[test]
+fn a_wait_for_a_change_ends_with_the_change_and_never_holds_up_a_stop() {
+    let (keeper, _mac, _folder) = alone("exit_nodes: []\n");
+    let wait =
+        |seen| match ipc::decode(&keeper.message(&ipc::encode(&Request::WaitForChange { seen })))
+            .unwrap()
+        {
+            Response::Changed { count } => count,
+            other => panic!("{other:?}"),
+        };
+    let now = wait(None);
+    std::thread::scope(|threads| {
+        let waiting = threads.spawn(|| {
+            let start = Instant::now();
+            (wait(Some(now)), start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        // The status says this in every phase; this engine never reaches Running.
+        let settings_yaml = "exit_nodes: []\ncaptive_portal_window: false\n".into();
+        let answer = keeper.message(&ipc::encode(&Request::Apply { settings_yaml }));
+        assert!(matches!(ipc::decode(&answer).unwrap(), Response::Ok));
+        let (count, took) = waiting.join().unwrap();
+        assert_ne!(count, now);
+        assert!(took < Duration::from_secs(10), "{took:?}");
+
+        let seen = wait(None);
+        let waiting = threads.spawn(move || wait(Some(seen)));
+        std::thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        keeper.stop();
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_ne!(waiting.join().unwrap(), seen);
+    });
+}

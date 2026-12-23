@@ -5,20 +5,122 @@
 //! default routes macOS may name the tunnel there instead, so then the first service in the user's order
 //! (`Setup:/Network/Global/IPv4`'s `ServiceOrder`) that is up on an interface other than a tunnel and has DNS servers is
 //! taken.
+//!
+//! [`watch`] tells of changes to the Mac's networks as SystemConfiguration has them, so that nothing has to look
+//! again and again.
 
 use std::{ffi::c_void, net::IpAddr, ptr};
 
+use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2_core_foundation::{CFArray, CFDictionary, CFRetained, CFString, CFType};
+
+/// What SystemConfiguration calls when watched keys change: the store, the keys, and the context's `info`.
+type Callout =
+    unsafe extern "C" fn(store: *const c_void, changed: *const c_void, info: *mut c_void);
+
+/// `SCDynamicStoreContext`.
+#[repr(C)]
+struct Context {
+    version: isize,
+    info: *mut c_void,
+    retain: *const c_void,
+    release: Option<unsafe extern "C" fn(info: *const c_void)>,
+    copy_description: *const c_void,
+}
 
 #[link(name = "SystemConfiguration", kind = "framework")]
 unsafe extern "C" {
     fn SCDynamicStoreCreate(
         allocator: *const c_void,
         name: &CFString,
-        callout: *const c_void,
-        context: *const c_void,
+        callout: Option<Callout>,
+        context: *mut Context,
     ) -> *mut CFType;
     fn SCDynamicStoreCopyValue(store: &CFType, key: &CFString) -> *mut CFType;
+    fn SCDynamicStoreSetNotificationKeys(
+        store: &CFType,
+        keys: *const CFArray,
+        patterns: *const CFArray,
+    ) -> u8;
+    fn SCDynamicStoreSetDispatchQueue(store: &CFType, queue: *const DispatchQueue) -> u8;
+}
+
+/// What a change calls.
+type OnChange = Box<dyn Fn() + Send + Sync>;
+
+/// Watches the Mac's networks while it lives.
+pub struct NetworkWatch {
+    store: CFRetained<CFType>,
+    _queue: DispatchRetained<DispatchQueue>,
+}
+
+// SAFETY: the store is only told to stop, from whichever thread drops the watch; SystemConfiguration's stores may be
+// used from any thread, and the callout runs on the watch's own queue.
+unsafe impl Send for NetworkWatch {}
+// SAFETY: as for Send: nothing is done through a shared reference.
+unsafe impl Sync for NetworkWatch {}
+
+impl Drop for NetworkWatch {
+    fn drop(&mut self) {
+        // SAFETY: a live store; a null queue stops its callouts. Its `info` is freed by `release` when the store goes.
+        unsafe { SCDynamicStoreSetDispatchQueue(&self.store, ptr::null()) };
+    }
+}
+
+/// Calls `changed` on a queue of its own whenever an interface's addresses or link, or the primary network, change.
+/// Several changes at once may call it several times. `None` if SystemConfiguration refuses.
+pub fn watch(changed: impl Fn() + Send + Sync + 'static) -> Option<NetworkWatch> {
+    unsafe extern "C" fn callout(_: *const c_void, _: *const c_void, info: *mut c_void) {
+        // SAFETY: `info` is the `OnChange` boxed below, alive until `release`.
+        let changed = unsafe { &*info.cast::<OnChange>() };
+        changed();
+    }
+    unsafe extern "C" fn release(info: *const c_void) {
+        // SAFETY: the box made below, given back once, when the store goes.
+        drop(unsafe { Box::from_raw(info.cast_mut().cast::<OnChange>()) });
+    }
+    let info: Box<OnChange> = Box::new(Box::new(changed));
+    let mut context = Context {
+        version: 0,
+        info: Box::into_raw(info).cast(),
+        retain: ptr::null(),
+        release: Some(release),
+        copy_description: ptr::null(),
+    };
+    let name = CFString::from_static_str("taillight-networks");
+    // SAFETY: a valid name, callout and context; the context is copied, and its `info` owned by the store from now on.
+    let store = unsafe { SCDynamicStoreCreate(ptr::null(), &name, Some(callout), &mut context) };
+    let Some(store) = ptr::NonNull::new(store) else {
+        // SAFETY: not taken by a store, so still ours.
+        drop(unsafe { Box::from_raw(context.info.cast::<OnChange>()) });
+        return None;
+    };
+    // SAFETY: returned retained (a Create function).
+    let store = unsafe { CFRetained::from_raw(store) };
+    let keys =
+        ["State:/Network/Global/IPv4", "State:/Network/Global/IPv6"].map(CFString::from_static_str);
+    let patterns = [
+        "State:/Network/Interface/[^/]+/IPv4",
+        "State:/Network/Interface/[^/]+/IPv6",
+        "State:/Network/Interface/[^/]+/Link",
+    ]
+    .map(CFString::from_static_str);
+    let keys = CFArray::from_retained_objects(&keys);
+    let patterns = CFArray::from_retained_objects(&patterns);
+    let queue = DispatchQueue::new("com.brianmacy.taillight.networks", None);
+    // SAFETY: a live store, arrays of strings, and a live serial queue that the watch keeps.
+    let watching = unsafe {
+        SCDynamicStoreSetNotificationKeys(
+            &store,
+            ptr::from_ref(&*keys).cast(),
+            ptr::from_ref(&*patterns).cast(),
+        ) != 0
+            && SCDynamicStoreSetDispatchQueue(&store, ptr::from_ref(&*queue)) != 0
+    };
+    watching.then_some(NetworkWatch {
+        store,
+        _queue: queue,
+    })
 }
 
 /// A network service as SystemConfiguration has it now.
@@ -104,7 +206,7 @@ fn store() -> Option<CFRetained<CFType>> {
     let name = CFString::from_static_str("taillight");
     // SAFETY: a valid name; no callout or context, so no changes are watched. The store is returned retained (a Create
     // function), or null.
-    let store = unsafe { SCDynamicStoreCreate(ptr::null(), &name, ptr::null(), ptr::null()) };
+    let store = unsafe { SCDynamicStoreCreate(ptr::null(), &name, None, ptr::null_mut()) };
     // SAFETY: owned, as above.
     ptr::NonNull::new(store).map(|store| unsafe { CFRetained::from_raw(store) })
 }
@@ -198,6 +300,13 @@ mod tests {
         let tunnel = service("vpn", Some("utun4"), &["100.100.100.100"]);
         assert!(choose(Some(&tunnel), std::slice::from_ref(&tunnel)).is_empty());
         assert!(choose(None, &[]).is_empty());
+    }
+
+    /// The watch starts on this Mac and stops when dropped. A change can't be made here, so none is waited for.
+    #[test]
+    fn the_networks_can_be_watched() {
+        let watch = watch(|| {}).expect("SystemConfiguration refused the watch");
+        drop(watch);
     }
 
     /// Reads this Mac's own settings: it may have no network, but what it finds are addresses.

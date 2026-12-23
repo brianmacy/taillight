@@ -45,7 +45,12 @@ pub struct PeerApi {
     tasks: Vec<JoinHandle<()>>,
     /// When the app last asked for files.
     wanted_at: Mutex<Instant>,
+    /// Called when a file has arrived.
+    on_arrival: Arc<Mutex<Option<OnArrival>>>,
 }
+
+/// What a file's arrival calls.
+type OnArrival = Box<dyn Fn() + Send + Sync>;
 
 impl PeerApi {
     /// Starts the stack on `ips` and `port`, taking files into `folder` from those `senders`
@@ -60,6 +65,7 @@ impl PeerApi {
     ) -> Result<PeerApi, String> {
         std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         let inbox = Arc::new(Mutex::new(waiting(&folder)?));
+        let on_arrival: Arc<Mutex<Option<OnArrival>>> = Arc::default();
         let stack = Stack::start(&ips, TCP_BUFFER, out)
             .await
             .map_err(|e| format!("the PeerAPI's addresses: {e}"))?;
@@ -83,8 +89,13 @@ impl PeerApi {
                 }
             };
             let received: Arc<OnReceived> = Arc::new({
-                let inbox = inbox.clone();
-                move |file: Received| arrived(&inbox, file)
+                let (inbox, on_arrival) = (inbox.clone(), on_arrival.clone());
+                move |file: Received| {
+                    arrived(&inbox, file);
+                    if let Some(on_arrival) = &*lock(&on_arrival) {
+                        on_arrival();
+                    }
+                }
             });
             let room: Arc<Room> = Arc::new({
                 let (inbox, folder) = (inbox.clone(), folder.clone());
@@ -113,7 +124,13 @@ impl PeerApi {
             inbox,
             tasks,
             wanted_at: Mutex::new(Instant::now()),
+            on_arrival,
         })
+    }
+
+    /// Calls `on_arrival` whenever a file has arrived.
+    pub fn on_arrival(&self, on_arrival: impl Fn() + Send + Sync + 'static) {
+        *lock(&self.on_arrival) = Some(Box::new(on_arrival));
     }
 
     /// The port it is on.

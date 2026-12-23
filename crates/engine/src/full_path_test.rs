@@ -290,6 +290,7 @@ fn tailnet() -> Tailnet {
         net.config(),
         // Not by signing out either.
         Box::new(|what| panic!("{what} broke")),
+        Arc::default(),
     )
     .unwrap();
     net.send_netmaps(1);
@@ -489,4 +490,34 @@ fn magic_dns_over_tcp() {
         assert!(reply[2] & 0x80 != 0, "{reply:?}");
     });
     engine.stop();
+}
+
+/// How long the idle measurements sit still, after [`SETTLE_BEFORE_IDLE`].
+const IDLE_FOR: Duration = Duration::from_secs(70);
+const SETTLE_BEFORE_IDLE: Duration = Duration::from_secs(10);
+
+/// For measuring, not for CI: the engine Running with a peer and no traffic. It prints its process id and when the
+/// quiet starts and ends, for `top -stats pid,csw` to count the wake-ups in between.
+#[test]
+#[ignore = "a measurement: run alone, by package/idle-wakeups.sh"]
+fn idle_engine() {
+    let Tailnet {
+        engine, net: _net, ..
+    } = tailnet();
+    std::thread::sleep(SETTLE_BEFORE_IDLE);
+    eprintln!("IDLE-START pid={}", std::process::id());
+    std::thread::sleep(IDLE_FOR);
+    eprintln!("IDLE-END");
+    engine.stop();
+}
+
+/// The same harness without the engine: what [`idle_engine`] counts that isn't the engine's.
+#[test]
+#[ignore = "a measurement: run alone, by package/idle-wakeups.sh"]
+fn idle_harness_alone() {
+    let _net = Net::start();
+    std::thread::sleep(SETTLE_BEFORE_IDLE);
+    eprintln!("IDLE-START pid={}", std::process::id());
+    std::thread::sleep(IDLE_FOR);
+    eprintln!("IDLE-END");
 }

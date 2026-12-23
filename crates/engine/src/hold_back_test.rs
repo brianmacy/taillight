@@ -85,6 +85,7 @@ fn try_start(mac: &Arc<Mac>, settings: &str, folder: &Path) -> Result<Engine, St
             config.udp_port = 0;
         },
         Box::new(|what| panic!("{what} broke")),
+        Arc::default(),
     )
 }
 

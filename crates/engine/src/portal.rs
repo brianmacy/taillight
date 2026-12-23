@@ -231,13 +231,28 @@ fn rand_id() -> u16 {
 /// Runs while the engine does: checks for a portal while the exit node can't be reached, and closes the window when
 /// its time is up or the portal has let the Mac out.
 pub(crate) async fn watch(shared: Arc<Shared>) {
+    let mut refreshed = shared.refreshed.subscribe();
     loop {
-        // Often enough to close a window soon, and at its end exactly (a check in it ends then too); checks outside one are spaced by `checked_at`.
-        let tick = Instant::now() + portal::CHECK_EVERY_IN_WINDOW;
-        let wake = lock(&shared.portal)
-            .window_until
-            .map_or(tick, |until| until.min(tick));
-        tokio::time::sleep_until(wake).await;
+        // In a window, often enough to close it soon, and at its end exactly (a check in it ends then too). Outside
+        // one, after each refresh, which follows a change of the exit node or the networks, and every
+        // `CHECK_EVERY`; checks are spaced by `checked_at`.
+        let window_until = lock(&shared.portal).window_until;
+        match window_until {
+            Some(until) => {
+                let tick = Instant::now() + portal::CHECK_EVERY_IN_WINDOW;
+                tokio::time::sleep_until(until.min(tick)).await;
+            }
+            None => {
+                tokio::select! {
+                    () = tokio::time::sleep(portal::CHECK_EVERY) => {}
+                    changed = refreshed.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         let now = Instant::now();
         let settings = lock(&shared.settings).clone();
         if lock(&shared.portal).window_until.is_some() && !window_allowed(&settings) {
@@ -281,6 +296,7 @@ pub(crate) async fn watch(shared: Arc<Shared>) {
         let before = std::mem::replace(&mut lock(&shared.portal).found, found);
         if before != found {
             tracing::warn!(?found, "captive portal");
+            shared.touched.notify_one();
         }
     }
 }
@@ -302,18 +318,21 @@ pub(crate) fn start_check(
             Outcome::Checked(Verdict::Portal) => (PortalCheck::Portal, Some(CaptivePortal::Found)),
             Outcome::Checked(Verdict::Open) => (PortalCheck::Open, None),
             Outcome::NotByItself | Outcome::NothingToSay => {
-                let mut portal = lock(&shared.portal);
-                portal.asked = Some(PortalCheck::NoAnswer);
+                lock(&shared.portal).asked = Some(PortalCheck::NoAnswer);
                 tracing::warn!(
                     "the network didn't answer the captive portal check the user asked for"
                 );
+                shared.touched.notify_one();
                 return;
             }
         };
         tracing::warn!(?found, "captive portal, as the user asked");
-        let mut portal = lock(&shared.portal);
-        portal.asked = Some(asked);
-        portal.found = found;
+        {
+            let mut portal = lock(&shared.portal);
+            portal.asked = Some(asked);
+            portal.found = found;
+        }
+        shared.touched.notify_one();
     });
     Ok(())
 }
