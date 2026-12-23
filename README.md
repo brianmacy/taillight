@@ -133,7 +133,7 @@ in `taildrop_folder` (`~/Downloads` unless set; `""` takes none) under their own
 Notification Center says who sent what. They are in quarantine, as a browser's downloads are, so macOS checks a program among them before it runs. *Send File…* in the menu, or `taillight file cp`, sends to them. Only devices of
 the same user that have no tags count, both ways; the tailnet must allow Taildrop. A send that fails starts again from the
 beginning. Files are taken inside the tunnel, on its own TCP/IP stack, so no port of macOS listens: it works with the
-firewall set to block all incoming connections. They wait there until the menu bar app moves them to the folder; half a minute after the app is gone, no more are taken. A file may have up to 100 GiB, and 10 GiB of the disk stay free.
+firewall set to block all incoming connections. They wait there until the menu bar app moves them to the folder; half a minute after the app is gone, no more are taken. A file may have up to 100 GiB, and 10 GiB of the disk stay free. On a disk with less free than that, 256 MiB of files may wait at a time, down to 2 GiB free. One device has at most 8 connections at once, of 32, and a file that comes slower than 256 KiB a minute is given up.
 
 **DNS.** With `dns on`, macOS asks `100.100.100.100` for the tailnet's names, its split-DNS domains and its reverse zones; other
 names stay with the Mac's own resolvers. While an exit node is on, or when the tailnet overrides local DNS, every name is asked
