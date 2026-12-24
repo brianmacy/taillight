@@ -23,6 +23,18 @@ use crate::stack::{Stack, tcp_ends};
 pub const CHUNK: usize = 256 * 1024;
 /// The stack's buffer per TCP connection: a window large enough for a file to come quickly.
 const TCP_BUFFER: usize = 512 * 1024;
+/// [`TCP_BUFFER`]; in tests, `TAILLIGHT_TEST_TCP_BUFFER` if set, to measure what another size costs.
+fn tcp_buffer() -> usize {
+    #[cfg(test)]
+    if let Some(size) = std::env::var("TAILLIGHT_TEST_TCP_BUFFER")
+        .ok()
+        .and_then(|size| size.parse().ok())
+    {
+        return size;
+    }
+    TCP_BUFFER
+}
+
 /// How many files may wait: the status names them all, and must fit in a message.
 const MOST_WAITING: usize = 500;
 /// How large all files that wait, and those still coming, may be together.
@@ -66,7 +78,7 @@ impl PeerApi {
         std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         let inbox = Arc::new(Mutex::new(waiting(&folder)?));
         let on_arrival: Arc<Mutex<Option<OnArrival>>> = Arc::default();
-        let stack = Stack::start(&ips, TCP_BUFFER, out)
+        let stack = Stack::start(&ips, tcp_buffer(), out)
             .await
             .map_err(|e| format!("the PeerAPI's addresses: {e}"))?;
         let channel = &stack.channel;
@@ -431,6 +443,59 @@ mod tests {
         ] {
             assert!(!error.contains(".txt"), "{error}");
         }
+    }
+
+    /// What a 1 GB file costs on its way from the inbox to the app, both ends in this process: each chunk read, put in
+    /// base64 and encoded as an answer, as the engine does, then decoded and taken out of base64, as the app does.
+    /// The system's own carrying of the messages between them is not in it.
+    #[tokio::test]
+    #[ignore = "a measurement: run alone, in the build being measured"]
+    async fn taking_a_large_file() {
+        use base64::Engine;
+        use taillight_core::ipc::{self, Response};
+
+        const SIZE: usize = 1 << 30;
+        let folder = tempfile::tempdir().unwrap();
+        let block = vec![0x5a_u8; 1 << 20];
+        let mut file = std::fs::File::create(folder.path().join("big.bin")).unwrap();
+        for _ in 0..SIZE / block.len() {
+            std::io::Write::write_all(&mut file, &block).unwrap();
+        }
+        drop(file);
+        let api = PeerApi::start(
+            vec![IpAddr::from(ME)],
+            PORT,
+            folder.path().to_path_buf(),
+            Arc::new(|_| None),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let base64 = base64::engine::general_purpose::STANDARD;
+        let (start, mut offset, mut messages) = (Instant::now(), 0u64, 0);
+        loop {
+            let (data, end) = api.chunk("big.bin", offset).unwrap();
+            let answer = ipc::encode(&Response::FileChunk {
+                data: base64.encode(data),
+                end,
+            });
+            let Response::FileChunk { data, end } = ipc::decode(&answer).unwrap() else {
+                unreachable!()
+            };
+            offset += base64.decode(data).unwrap().len() as u64;
+            messages += 1;
+            if end {
+                break;
+            }
+        }
+        let took = start.elapsed();
+        assert_eq!(offset, SIZE as u64);
+        eprintln!(
+            "TAKE {} MiB in {messages} messages, {:.2} s: {:.0} MB/s",
+            SIZE >> 20,
+            took.as_secs_f64(),
+            SIZE as f64 / took.as_secs_f64() / 1e6
+        );
     }
 
     #[tokio::test]

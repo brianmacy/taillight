@@ -827,3 +827,84 @@ fn taildrop_throughput() {
     );
     engine.stop();
 }
+
+/// This process's resident memory, in bytes, as `ps` reads it.
+fn resident() -> u64 {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u64>()
+        .unwrap()
+        * 1024
+}
+
+/// What Taildrop's connections cost in resident memory (#36), with the PeerAPI's buffer as set: `CONNECTIONS` that
+/// are only open, then each after a file of twice the buffer that the sender then stops in the middle of. One peer may
+/// hold only 8 at once; the cost of 32 is four times that. Run with `TAILLIGHT_TEST_TCP_BUFFER` at each size.
+#[test]
+#[ignore = "a measurement: run alone, in the build being measured"]
+fn taildrop_connection_memory() {
+    const CONNECTIONS: usize = 8;
+    let buffer: usize = std::env::var("TAILLIGHT_TEST_TCP_BUFFER")
+        .ok()
+        .and_then(|size| size.parse().ok())
+        .unwrap_or(512 * 1024);
+    let Tailnet {
+        engine,
+        net,
+        from_tailnet,
+    } = tailnet();
+    packets_flow_both_ways(&engine, &net.runtime, &net.peer, &from_tailnet, b"before");
+    assert_eq!(engine.answer(Request::Taildrop { on: true }), Response::Ok);
+    let port = wait_for_status(&engine, "the PeerAPI", |s| s.peerapi_port.is_some())
+        .peerapi_port
+        .unwrap();
+    let to = SocketAddr::new(MAC.into(), port);
+    let settle = || std::thread::sleep(Duration::from_secs(2));
+    settle();
+    let before = resident();
+    let mut streams = net.runtime.block_on(async {
+        let mut streams = Vec::new();
+        for i in 0..CONNECTIONS {
+            streams.push(
+                net.peer
+                    .tcp_connect(PEER_PORT + 10 + i as u16, to)
+                    .await
+                    .unwrap(),
+            );
+        }
+        streams
+    });
+    settle();
+    let idle = resident();
+    net.runtime.block_on(async {
+        let chunk = vec![0x5a; 64 << 10];
+        for (i, stream) in streams.iter_mut().enumerate() {
+            let head = format!(
+                "PUT /v0/put/stalled-{i}.bin HTTP/1.1\r\nHost: peer\r\nContent-Length: {}\r\n\r\n",
+                buffer * 4
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            for _ in 0..buffer * 2 / chunk.len() {
+                stream.write_all(&chunk).await.unwrap();
+            }
+        }
+    });
+    settle();
+    let stalled = resident();
+    let mib = |bytes: u64| bytes as f64 / (1 << 20) as f64;
+    eprintln!(
+        "MEMORY buffer {} KiB: {CONNECTIONS} idle +{:.1} MiB, stalled +{:.1} MiB; per connection idle {:.2} MiB, \
+         stalled {:.2} MiB",
+        buffer >> 10,
+        mib(idle.saturating_sub(before)),
+        mib(stalled.saturating_sub(before)),
+        mib(idle.saturating_sub(before)) / CONNECTIONS as f64,
+        mib(stalled.saturating_sub(before)) / CONNECTIONS as f64,
+    );
+    drop(streams);
+    engine.stop();
+}
