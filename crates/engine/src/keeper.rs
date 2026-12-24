@@ -130,6 +130,12 @@ impl Keeper {
         Ok(())
     }
 
+    /// The count of changes, for tests.
+    #[cfg(test)]
+    pub(crate) fn changes(&self) -> &Changes {
+        &self.0.changes
+    }
+
     /// Stops what runs.
     pub fn stop(&self) {
         self.0.end(&mut lock(&self.0.current));
@@ -211,6 +217,7 @@ impl Kept {
         if let Some(Running::Engine(engine)) = self.take() {
             engine.stop();
         }
+        self.changes.set_look(None);
         self.changes.bump();
     }
 

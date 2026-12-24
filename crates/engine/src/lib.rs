@@ -202,6 +202,8 @@ struct Shared {
     wake_exit_watch: Notify,
     /// The changes the app waits for, across engines.
     changes: Arc<Changes>,
+    /// What the status looked like when last looked at, hashed: see [`look_again`].
+    status_seen: Mutex<Option<u64>>,
     dns: dns::Dns,
     traffic: traffic::Traffic,
     /// Which exit node is used: ADR 0007.
@@ -423,6 +425,7 @@ impl Engine {
             in_place: watch::Sender::new(None),
             wake_exit_watch: Notify::new(),
             changes,
+            status_seen: Mutex::default(),
             dns: dns::Dns::default(),
             traffic: traffic::Traffic::default(),
             failover: Mutex::new(failover::Failover::default()),
@@ -1104,21 +1107,34 @@ fn status_of(shared: &Shared) -> Status {
     status
 }
 
-/// Bumps [`Shared::changes`] whenever what the app sees of the status changed: after a refresh, a change of phase, or
-/// a change outside them ([`Shared::touched`]). The seconds left of a sign-in window are left out: the app counts them
-/// down itself while its menu is open.
+/// Bumps [`Shared::changes`] if what the app sees of the status changed since it was last looked at. The seconds left
+/// of a sign-in window are left out: the app counts them down itself while its menu is open.
+fn look_again(shared: &Shared) {
+    let mut seen = lock(&shared.status_seen);
+    let mut status = status_of(shared);
+    status.portal_window_left = status.portal_window_left.map(|_| 0);
+    let mut hasher = std::hash::DefaultHasher::new();
+    ipc::encode(&status).hash(&mut hasher);
+    let now = hasher.finish();
+    if *seen != Some(now) {
+        *seen = Some(now);
+        shared.changes.bump();
+    }
+}
+
+/// Looks at the status again after a refresh, a change of phase, or a change outside them ([`Shared::touched`]), while
+/// an app waits; while none does, the next wait looks first ([`Changes`]).
 async fn report_changes(shared: Arc<Shared>) {
     let (mut refreshed, mut phases) = (shared.refreshed.subscribe(), shared.phase.subscribe());
-    let mut last = None;
+    let weak = Arc::downgrade(&shared);
+    shared.changes.set_look(Some(Arc::new(move || {
+        if let Some(shared) = weak.upgrade() {
+            look_again(&shared);
+        }
+    })));
     loop {
-        let mut status = status_of(&shared);
-        status.portal_window_left = status.portal_window_left.map(|_| 0);
-        let mut hasher = std::hash::DefaultHasher::new();
-        ipc::encode(&status).hash(&mut hasher);
-        let now = hasher.finish();
-        if last != Some(now) {
-            last = Some(now);
-            shared.changes.bump();
+        if shared.changes.anyone_waits() {
+            look_again(&shared);
         }
         tokio::select! {
             changed = refreshed.changed() => if changed.is_err() { return },

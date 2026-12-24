@@ -293,3 +293,38 @@ fn a_wait_for_a_change_ends_with_the_change_and_never_holds_up_a_stop() {
         assert_ne!(waiting.join().unwrap(), seen);
     });
 }
+
+/// While no app waits, a change is not looked at, so the status is neither made nor encoded for nobody; the next wait
+/// looks first and ends at once with it.
+#[test]
+fn a_change_while_nobody_waits_ends_the_next_wait_at_once() {
+    let (keeper, _mac, _folder) = alone("exit_nodes: []\n");
+    let wait =
+        |seen| match ipc::decode(&keeper.message(&ipc::encode(&Request::WaitForChange { seen })))
+            .unwrap()
+        {
+            Response::Changed { count } => count,
+            other => panic!("{other:?}"),
+        };
+    let settled = wait(None);
+    // The status says this in every phase; this engine never reaches Running.
+    let settings_yaml = "exit_nodes: []\ncaptive_portal_window: false\n".into();
+    let answer = keeper.message(&ipc::encode(&Request::Apply { settings_yaml }));
+    assert!(matches!(ipc::decode(&answer).unwrap(), Response::Ok));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        keeper.changes().peek(),
+        settled,
+        "looked at while nobody waited"
+    );
+
+    let start = Instant::now();
+    let count = wait(Some(settled));
+    assert_ne!(count, settled);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    keeper.stop();
+}
