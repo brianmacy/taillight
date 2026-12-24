@@ -47,7 +47,7 @@ const CONNECT_WAIT: Duration = Duration::from_secs(3);
 
 /// How long the packets of a connection that ended are still taken: the stack gives up on closing it
 /// after this time.
-pub(crate) const CLOSING: Duration = Duration::from_secs(60);
+const CLOSING: Duration = Duration::from_secs(60);
 
 type Client = SendRequest<Full<Bytes>>;
 
@@ -325,6 +325,8 @@ struct Tunnel {
     running: Mutex<Option<Arc<Stack>>>,
     flows: Flows,
     next_port: AtomicU16,
+    /// How long a flow's packets are still taken once its connection is dropped: [`CLOSING`], shorter in tests.
+    closing: Duration,
 }
 
 impl Default for Tunnel {
@@ -336,19 +338,34 @@ impl Default for Tunnel {
             flows: Flows::default(),
             // Not the same at each start: the exit node may still know the last one's connections.
             next_port: AtomicU16::new(RandomState::new().hash_one(0) as u16),
+            closing: CLOSING,
         }
     }
 }
 
-/// A connection of the stack; its packets are taken until it is dropped.
+/// A connection of the stack. Its packets are taken until a closing time after it is dropped, however it ends: the
+/// stack can't close the connection without the other end's last packets.
 pub(crate) struct Flow {
     flows: Flows,
     ends: (SocketAddr, SocketAddr),
+    closing: Duration,
 }
 
 impl Drop for Flow {
     fn drop(&mut self) {
-        self.flows.with(|flows| flows.remove(&self.ends));
+        let (flows, ends, closing) = (self.flows.clone(), self.ends, self.closing);
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    tokio::time::sleep(closing).await;
+                    flows.with(|flows| flows.remove(&ends));
+                });
+            }
+            // No runtime, so no stack left to close it.
+            Err(_) => {
+                flows.with(|flows| flows.remove(&ends));
+            }
+        }
     }
 }
 
@@ -373,16 +390,26 @@ impl Tunnel {
     ) -> Result<(TcpStream, Flow), String> {
         let stack = self.stack(ours).await?;
         let span = PORTS.end() - PORTS.start() + 1;
-        let port = PORTS.start() + self.next_port.fetch_add(1, Ordering::Relaxed) % span;
-        let from = match to {
-            SocketAddr::V4(_) => SocketAddr::from((ours.0, port)),
-            SocketAddr::V6(_) => SocketAddr::from((ours.1, port)),
+        // A port whose last connection to `to` is still closing is passed over.
+        let ends = self.flows.with(|flows| {
+            (0..span).find_map(|_| {
+                let port = PORTS.start() + self.next_port.fetch_add(1, Ordering::Relaxed) % span;
+                let from = match to {
+                    SocketAddr::V4(_) => SocketAddr::from((ours.0, port)),
+                    SocketAddr::V6(_) => SocketAddr::from((ours.1, port)),
+                };
+                flows.insert((to, from)).then_some((to, from))
+            })
+        });
+        let Some(ends) = ends else {
+            return Err("every port to it is still closing".into());
         };
+        let from = ends.1;
         let flow = Flow {
             flows: self.flows.clone(),
-            ends: (to, from),
+            ends,
+            closing: self.closing,
         };
-        self.flows.with(|flows| flows.insert(flow.ends));
         let stream = stack
             .channel
             .tcp_connect(from, to)
@@ -434,10 +461,7 @@ async fn http2_over(
         if let Err(message) = connection.await {
             tracing::debug!(%message, "a DNS connection ended");
         }
-        // The resolver's last packets are the stack's too: without them it can't close.
-        if flow.is_some() {
-            tokio::time::sleep(CLOSING).await;
-        }
+        // The flow keeps taking the resolver's last packets for a while once dropped.
         drop(flow);
     });
     Ok(client)
@@ -670,7 +694,10 @@ mod tests {
             "192.0.2.53:443".parse().unwrap(),
             "[2001:db8::53]:443".parse().unwrap(),
         ];
-        let tunnel = Arc::new(Tunnel::default());
+        let tunnel = Arc::new(Tunnel {
+            closing: Duration::from_millis(200),
+            ..Tunnel::default()
+        });
         assert!(
             tunnel.connect(servers[0], ours).await.is_err(),
             "there is no tunnel yet"
@@ -725,6 +752,8 @@ mod tests {
         other[22..24].copy_from_slice(&flow.ends.1.port().to_be_bytes());
         assert!(tunnel.take(&other));
         drop(flow);
+        assert!(tunnel.take(&other), "still closing");
+        tokio::time::sleep(tunnel.closing * 2).await;
         assert!(!tunnel.take(&other), "its connection is over");
     }
 }

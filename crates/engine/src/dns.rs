@@ -4,7 +4,7 @@
 //! A resolver the tunnel's routes carry (a tailnet or subnet address, or anything while an exit
 //! node is on) is asked with packets from this device's tailnet address, sent into the fork; its
 //! answer is taken out of the packets for macOS by port. Any other resolver is asked from an
-//! ordinary socket, which macOS keeps out of the tunnel. Resolvers over HTTPS: see [`crate::doh`].
+//! ordinary socket, which macOS keeps out of the tunnel. Resolvers over HTTPS: see `doh`.
 
 use std::{
     collections::HashMap,
@@ -396,11 +396,8 @@ impl Dns {
             let ours = view.addresses.ok_or("not signed in yet")?;
             let (stream, flow) = self.doh.connect_through_tunnel(resolver, ours).await?;
             let reply = exchange_over_tcp(stream, query).await;
-            // The resolver's last packets are the stack's too: without them it can't close the connection.
-            tokio::spawn(async move {
-                tokio::time::sleep(crate::doh::CLOSING).await;
-                drop(flow);
-            });
+            // Keeps taking the resolver's last packets for a while.
+            drop(flow);
             reply
         } else {
             let stream = TcpStream::connect(resolver)
