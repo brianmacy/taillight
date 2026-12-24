@@ -1,5 +1,5 @@
 //! A Mach service over XPC that answers one message with one message: the extension serves it, other apps of
-//! the same team ask it. Each message is a dictionary with the bytes under [`KEY`].
+//! the same team ask it. Each message is a dictionary with the bytes under `KEY`.
 
 use std::{
     ffi::{CString, c_char, c_void},

@@ -167,7 +167,7 @@ impl Manager {
     }
 
     /// Whether the saved configuration is as [`Manager::save`] makes it now with `settings_yaml`: one saved by an older
-    /// version lacks [`enforces_routes`].
+    /// version lacks `enforces_routes`.
     pub fn is_current(&self, settings_yaml: &str) -> bool {
         // SAFETY: a getter on a loaded manager.
         let protocol = unsafe { self.0.protocolConfiguration() };

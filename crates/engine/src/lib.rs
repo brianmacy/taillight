@@ -610,9 +610,9 @@ impl Engine {
     /// Packets from macOS for the tailnet. Queries to MagicDNS are answered here; the rest are
     /// dropped until the device is signed in.
     ///
-    /// It waits while the tailnet's side is full, at most [`SEND_WAIT`], so it must not be called from the engine's own
+    /// It waits while the tailnet's side is full, at most `SEND_WAIT`, so it must not be called from the engine's own
     /// threads: macOS calls it from the queue of its packet flow. A panic would end the extension, and what was blocked
-    /// would leave directly until macOS starts it again; [`Faults::guard`] keeps it to these packets.
+    /// would leave directly until macOS starts it again; `Faults::guard` keeps it to these packets.
     pub fn packets_from_os(&self, packets: &[&[u8]]) {
         let faults = &self.shared.faults;
         faults.guard(&faults.from_mac, "packets from macOS", || {
@@ -758,7 +758,7 @@ impl Engine {
         self.shared.stopping.send_replace(true);
     }
 
-    /// Stops the device, waiting for it to clean up (at most [`STOP_TIMEOUT`]), then its tasks. Called from macOS's
+    /// Stops the device, waiting for it to clean up (at most `STOP_TIMEOUT`), then its tasks. Called from macOS's
     /// queue, not from the engine's threads.
     pub fn stop(self) {
         self.let_go();

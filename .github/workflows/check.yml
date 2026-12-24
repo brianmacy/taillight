@@ -67,6 +67,11 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Tests
         run: cargo test --workspace --locked
+      # Every doc link, private items' included, resolves.
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --document-private-items --locked
       # Ad hoc signed: the bundle is checked, and macOS would not run its extension.
       - name: Bundle
         run: package/build.sh
