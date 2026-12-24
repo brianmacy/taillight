@@ -138,25 +138,26 @@ impl Keeper {
     /// Answers a message from the app. A wait for a change waits outside the lock, so that it never holds up a stop
     /// or a restart.
     pub fn message(&self, message: &[u8]) -> Vec<u8> {
-        if let Ok(Request::WaitForChange { seen }) = ipc::decode::<Request>(message) {
+        self.answer(ipc::read(message))
+    }
+
+    /// Answers a message already read: it is read once, here or by the caller, and the request passed down.
+    pub fn answer(&self, question: ipc::Question<Request>) -> Vec<u8> {
+        if let Ok(Request::WaitForChange { seen }) = question.body {
             let count = self.0.changes.wait(seen, ipc::WAIT_FOR_CHANGE);
-            return ipc::answer(message, &Response::Changed { count });
+            return question.answer(&Response::Changed { count });
         }
+        let error = |message: &str| Response::Error {
+            message: message.into(),
+        };
         // A panic is in the system log; the app still gets an answer.
-        catch_unwind(AssertUnwindSafe(|| match &*self.0.running() {
-            Some(Running::Engine(engine)) => engine.message(message),
-            Some(Running::Held(held)) => held.message(message),
-            None => ipc::refuse(
-                message,
-                "the tunnel has no engine: it was stopped or did not start".into(),
-            ),
+        let response = catch_unwind(AssertUnwindSafe(|| match &*self.0.running() {
+            Some(Running::Engine(engine)) => engine.respond(&question.body),
+            Some(Running::Held(held)) => held.respond(&question.body),
+            None => error("the tunnel has no engine: it was stopped or did not start"),
         }))
-        .unwrap_or_else(|_| {
-            ipc::refuse(
-                message,
-                "the tunnel failed while answering; see the system log".into(),
-            )
-        })
+        .unwrap_or_else(|_| error("the tunnel failed while answering; see the system log"));
+        question.answer(&response)
     }
 
     /// Packets from macOS, as [`Engine::packets_from_os`]. Without an engine they are dropped.

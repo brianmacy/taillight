@@ -623,18 +623,79 @@ fn version(bytes: &[u8]) -> Result<u32, IpcError> {
 
 /// Reads a message, checking its size and version first.
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, IpcError> {
-    let version = version(bytes)?;
-    if !is_read(version) {
-        return Err(IpcError::Version(version));
+    read(bytes).body
+}
+
+/// A message from the other side, read once: what it says, and the version to answer it in.
+#[derive(Debug)]
+pub struct Question<T> {
+    /// The message's own version if this build reads it, else this build's.
+    version: u32,
+    /// What it says, or why it can't be read.
+    pub body: Result<T, IpcError>,
+}
+
+impl<T> Question<T> {
+    /// The answer to it, in its version.
+    pub fn answer(&self, response: &Response) -> Vec<u8> {
+        encode_as(self.version, response)
     }
-    let envelope: Envelope<T> =
-        serde_json::from_slice(bytes).map_err(|e| IpcError::Malformed(e.to_string()))?;
-    Ok(envelope.body)
+}
+
+/// Reads a message once, checking its size and version first.
+pub fn read<T: DeserializeOwned>(bytes: &[u8]) -> Question<T> {
+    let malformed = |e: serde_json::Error| IpcError::Malformed(e.to_string());
+    let unread = |e| Question {
+        version: VERSION,
+        body: Err(e),
+    };
+    if bytes.len() > MAX_MESSAGE {
+        return unread(IpcError::TooLarge(bytes.len()));
+    }
+    #[derive(Deserialize)]
+    struct VersionOnly {
+        version: u32,
+    }
+    let value: serde_json::Value = match serde_json::from_slice(bytes) {
+        Ok(value) => value,
+        Err(e) => return unread(malformed(e)),
+    };
+    let version = match VersionOnly::deserialize(&value) {
+        Ok(VersionOnly { version }) => version,
+        Err(e) => return unread(malformed(e)),
+    };
+    if !is_read(version) {
+        return unread(IpcError::Version(version));
+    }
+    Question {
+        version,
+        body: Envelope::<T>::deserialize(value)
+            .map(|envelope| envelope.body)
+            .map_err(malformed),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A message is read once and answered in its own version; one of a version this build doesn't read is answered
+    /// in this build's, with why.
+    #[test]
+    fn a_question_is_read_once_and_answered_in_its_version() {
+        let question = read::<Request>(&encode_as(OLDEST, &Request::Status));
+        assert_eq!(question.body.as_ref().unwrap(), &Request::Status);
+        assert_eq!(version(&question.answer(&Response::Ok)).unwrap(), OLDEST);
+
+        let newer = read::<Request>(&encode_as(VERSION + 1, &Request::Status));
+        assert!(matches!(newer.body, Err(IpcError::Version(v)) if v == VERSION + 1));
+        assert_eq!(version(&newer.answer(&Response::Ok)).unwrap(), VERSION);
+
+        let junk = read::<Request>(b"junk");
+        assert!(matches!(junk.body, Err(IpcError::Malformed(_))));
+        let large = read::<Request>(&vec![b' '; MAX_MESSAGE + 1]);
+        assert!(matches!(large.body, Err(IpcError::TooLarge(_))));
+    }
 
     #[test]
     fn a_short_name_of_several_devices_means_none_of_them() {

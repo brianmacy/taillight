@@ -103,14 +103,13 @@ struct Handler(Keeper);
 impl Handler {
     /// Answers another app of the team, through the Mach service: only what reads.
     fn read_only(&self, message: &[u8]) -> Vec<u8> {
-        match ipc::decode::<Request>(message) {
-            Ok(request) if request.reads_only() => self.message(message.to_vec()),
-            Ok(request) => ipc::refuse(
-                message,
-                format!("`{}` is for the Taillight app only", request.name()),
-            ),
-            Err(e) => ipc::refuse(message, e.to_string()),
-        }
+        let question = ipc::read::<Request>(message);
+        let refused = match &question.body {
+            Ok(request) if request.reads_only() => return self.0.answer(question),
+            Ok(request) => format!("`{}` is for the Taillight app only", request.name()),
+            Err(e) => e.to_string(),
+        };
+        question.answer(&ipc::Response::Error { message: refused })
     }
 }
 

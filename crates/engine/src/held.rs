@@ -152,10 +152,17 @@ impl Held {
     }
 
     /// Answers a message from the app: the status, and new settings, which can let internet traffic out.
+    #[cfg(test)]
     pub fn message(&self, message: &[u8]) -> Vec<u8> {
-        let response = match ipc::decode::<Request>(message) {
+        let question = ipc::read(message);
+        question.answer(&self.respond(&question.body))
+    }
+
+    /// Answers a request from the app, read once by the caller.
+    pub fn respond(&self, request: &Result<Request, ipc::IpcError>) -> Response {
+        match request {
             Ok(Request::Status) => Response::Status(Box::new(self.status())),
-            Ok(Request::Apply { settings_yaml }) => match Settings::from_yaml(&settings_yaml) {
+            Ok(Request::Apply { settings_yaml }) => match Settings::from_yaml(settings_yaml) {
                 Ok((settings, _)) => match self.apply(&settings) {
                     Ok(()) => Response::Ok,
                     Err(message) => Response::Error { message },
@@ -170,7 +177,6 @@ impl Held {
             Err(e) => Response::Error {
                 message: e.to_string(),
             },
-        };
-        ipc::answer(message, &response)
+        }
     }
 }

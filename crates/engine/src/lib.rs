@@ -465,8 +465,15 @@ impl Engine {
 
     /// Answers a message from the app.
     pub fn message(&self, message: &[u8]) -> Vec<u8> {
-        let response = match ipc::decode::<Request>(message) {
+        let question = ipc::read(message);
+        question.answer(&self.respond(&question.body))
+    }
+
+    /// Answers a request from the app, read once by the caller.
+    pub fn respond(&self, request: &Result<Request, ipc::IpcError>) -> Response {
+        let response = match request {
             Ok(request) => {
+                let request = request.clone();
                 let name = request.name();
                 // Status is asked every few seconds, by the menu and by Porthole.
                 if request.reads_only() {
@@ -488,13 +495,10 @@ impl Engine {
             }
         };
         // Whatever a request may have changed is looked at again; asking only for figures changes nothing.
-        if !matches!(
-            ipc::decode::<Request>(message),
-            Ok(Request::Status | Request::Traffic { .. })
-        ) {
+        if !matches!(request, Ok(Request::Status | Request::Traffic { .. })) {
             self.shared.touched.notify_one();
         }
-        ipc::answer(message, &response)
+        response
     }
 
     fn answer(&self, request: Request) -> Response {
