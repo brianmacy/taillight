@@ -781,3 +781,49 @@ fn a_resolver_on_the_tailnet_is_asked_over_tcp_through_the_tunnel() {
     }
     engine.stop();
 }
+
+/// How fast a file comes from the peer through the tunnel's own TCP/IP stack into the inbox (#36), on this machine:
+/// no round trip to speak of, so the window is not what limits it here.
+#[test]
+#[ignore = "a measurement: run alone, in the build being measured"]
+fn taildrop_throughput() {
+    const SIZE: usize = 256 << 20;
+    const CHUNK: usize = 64 << 10;
+    let Tailnet {
+        engine,
+        net,
+        from_tailnet,
+    } = tailnet();
+    packets_flow_both_ways(&engine, &net.runtime, &net.peer, &from_tailnet, b"before");
+    assert_eq!(engine.answer(Request::Taildrop { on: true }), Response::Ok);
+    let port = wait_for_status(&engine, "the PeerAPI", |s| s.peerapi_port.is_some())
+        .peerapi_port
+        .unwrap();
+    let start = Instant::now();
+    let answer = net.runtime.block_on(async {
+        let to = SocketAddr::new(MAC.into(), port);
+        let mut stream = net.peer.tcp_connect(PEER_PORT + 1, to).await.unwrap();
+        let head =
+            format!("PUT /v0/put/big.bin HTTP/1.1\r\nHost: peer\r\nContent-Length: {SIZE}\r\n\r\n");
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let chunk = vec![0x5a; CHUNK];
+        for _ in 0..SIZE / CHUNK {
+            stream.write_all(&chunk).await.unwrap();
+        }
+        let mut answer = vec![0; 1024];
+        let n = tokio::time::timeout(PATIENCE, stream.read(&mut answer))
+            .await
+            .unwrap()
+            .unwrap();
+        String::from_utf8_lossy(&answer[..n]).into_owned()
+    });
+    let took = start.elapsed();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    eprintln!(
+        "TAILDROP {} MiB in {:.2} s: {:.0} MB/s",
+        SIZE >> 20,
+        took.as_secs_f64(),
+        SIZE as f64 / took.as_secs_f64() / 1e6
+    );
+    engine.stop();
+}

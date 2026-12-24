@@ -47,6 +47,8 @@ const HEAD_WAIT: Duration = Duration::from_secs(15);
 /// now and then would otherwise hold its connection for [`FILE_WAIT`].
 const PACE_WAIT: Duration = Duration::from_secs(60);
 const PACE_BYTES: u64 = 256 * 1024;
+/// How much of a file is gathered before it is written.
+const WRITE_BATCH: usize = 1 << 20;
 /// How long a whole file may take.
 const FILE_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 /// How much is stored before the room is looked at again: other files and programs fill the disk meanwhile.
@@ -209,7 +211,11 @@ impl Server {
             .suffix(taildrop::PARTIAL)
             .tempfile_in(&self.folder)
             .map_err(|e| format!("{}: {e}", self.folder.display()))?;
-        let mut file = tokio::fs::File::from_std(partial.reopen().map_err(|e| e.to_string())?);
+        // Frames are a few KiB each: gathered into large writes, so that the disk is written once per WRITE_BATCH.
+        let mut file = tokio::io::BufWriter::with_capacity(
+            WRITE_BATCH,
+            tokio::fs::File::from_std(partial.reopen().map_err(|e| e.to_string())?),
+        );
         let (mut bytes, mut room) = (0, 0);
         let (mut pace_until, mut came) = (Instant::now() + PACE_WAIT, 0);
         loop {
@@ -236,7 +242,8 @@ impl Server {
                 came += length;
             }
         }
-        file.sync_all().await.map_err(|e| e.to_string())?;
+        file.flush().await.map_err(|e| e.to_string())?;
+        file.get_mut().sync_all().await.map_err(|e| e.to_string())?;
         // Another file may take the name meanwhile; then the next free one is tried.
         let mut partial = partial;
         loop {
