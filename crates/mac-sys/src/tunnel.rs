@@ -4,6 +4,7 @@
 //! its own, so a slow start or login never holds up the others.
 
 use std::{
+    ffi::c_void,
     ptr::{self, NonNull},
     sync::{
         OnceLock,
@@ -16,7 +17,7 @@ use std::{
 
 use block2::{DynBlock, RcBlock};
 use objc2::{
-    ClassType, Message, define_class,
+    AllocAnyThread, ClassType, Message, define_class,
     rc::{Retained, autoreleasepool},
     runtime::AnyClass,
     runtime::AnyObject,
@@ -209,11 +210,11 @@ impl Tunnel {
     ///
     /// Called from the engine's threads, which never end and have no autorelease pool: as for
     /// [`Tunnel::set_settings`], one is made for each call, or the memory grows with the traffic.
-    pub fn write_packets(&self, packets: Vec<Vec<u8>>) -> Result<(), String> {
+    pub fn write_packets<P: OwnedPacket>(&self, packets: Vec<P>) -> Result<(), String> {
         autoreleasepool(|_| self.write(packets))
     }
 
-    fn write(&self, packets: Vec<Vec<u8>>) -> Result<(), String> {
+    fn write<P: OwnedPacket>(&self, packets: Vec<P>) -> Result<(), String> {
         let (data, families, skipped) = for_macos(packets);
         if !data.is_empty() {
             // SAFETY: the packet flow belongs to the provider, and both arrays are as long as each other.
@@ -234,16 +235,50 @@ impl Tunnel {
     }
 }
 
+/// A packet's own buffer, which can be handed to macOS without a copy: the bytes it gives stay where they are, and
+/// unchanged, for as long as it lives, wherever it is moved. Dropping it frees the buffer, or returns it to a pool.
+///
+/// # Safety
+///
+/// `as_ref` must give the same bytes, at the same address, every time, until the value is dropped, even after the
+/// value itself has moved.
+pub unsafe trait OwnedPacket: AsRef<[u8]> + Send + 'static {}
+
+// SAFETY: a Vec's bytes are on the heap and move only when it grows, which needs `&mut`, which nobody has once it is
+// handed over.
+unsafe impl OwnedPacket for Vec<u8> {}
+
+/// An `NSData` over `packet`'s own bytes, without a copy; `packet` is dropped when macOS releases it.
+fn no_copy<P: OwnedPacket>(packet: P) -> Retained<NSData> {
+    let bytes = packet.as_ref();
+    let (pointer, length) = (NonNull::from(bytes).cast::<c_void>(), bytes.len());
+    // Called once, when the data is freed, on whatever thread macOS frees it on: `P` is `Send`.
+    let owner = std::cell::Cell::new(Some(packet));
+    let deallocator = RcBlock::new(move |_: NonNull<c_void>, _: usize| drop(owner.take()));
+    // SAFETY: the bytes stay valid and unchanged until the deallocator drops their owner (`OwnedPacket`), and NSData
+    // never writes to bytes it was given this way; the deallocator is retained by the data until it is called.
+    unsafe {
+        NSData::initWithBytesNoCopy_length_deallocator(
+            NSData::alloc(),
+            pointer,
+            length,
+            Some(&deallocator),
+        )
+    }
+}
+
 /// The packets as macOS takes them, each `NSData` over the packet's own buffer, with their families; and how many were
 /// left out as not IP.
-fn for_macos(packets: Vec<Vec<u8>>) -> (Vec<Retained<NSData>>, Vec<Retained<NSNumber>>, usize) {
+fn for_macos<P: OwnedPacket>(
+    packets: Vec<P>,
+) -> (Vec<Retained<NSData>>, Vec<Retained<NSNumber>>, usize) {
     let mut data = Vec::with_capacity(packets.len());
     let mut families = Vec::with_capacity(packets.len());
     let mut skipped = 0;
     for packet in packets {
-        match family(&packet) {
+        match family(packet.as_ref()) {
             Some(family) => {
-                data.push(NSData::from_vec(packet));
+                data.push(no_copy(packet));
                 families.push(family.clone());
             }
             None => skipped += 1,
