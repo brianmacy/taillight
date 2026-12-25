@@ -248,6 +248,10 @@ pub unsafe trait OwnedPacket: AsRef<[u8]> + Send + 'static {}
 // handed over.
 unsafe impl OwnedPacket for Vec<u8> {}
 
+// SAFETY: the fork's packet keeps its bytes in a `BytesMut` on the heap, which moves only when it grows or is split,
+// both of which need `&mut`, which nobody has once it is handed over.
+unsafe impl OwnedPacket for ts_packet::PacketMut {}
+
 /// An `NSData` over `packet`'s own bytes, without a copy; `packet` is dropped when macOS releases it.
 fn no_copy<P: OwnedPacket>(packet: P) -> Retained<NSData> {
     let bytes = packet.as_ref();

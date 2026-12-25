@@ -58,7 +58,7 @@ impl Os for MacOs {
         self.0.set_settings(settings)
     }
 
-    fn write_packets(&self, packets: Vec<Vec<u8>>) -> Result<(), String> {
+    fn write_packets(&self, packets: Vec<taillight_engine::PacketMut>) -> Result<(), String> {
         self.0.write_packets(packets)
     }
 

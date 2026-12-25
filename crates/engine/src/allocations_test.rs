@@ -7,6 +7,7 @@ use taillight_core::udp;
 use taillight_mac_sys::counting_alloc::counted;
 
 use super::{
+    PacketMut,
     full_path_test::{MAC, MAC_PORT, PEER_PORT, Tailnet, tailnet},
     pass_to_os,
 };
@@ -26,9 +27,8 @@ fn per_packet(mut allocations: impl FnMut(usize) -> u64) -> f64 {
     large.saturating_sub(small) as f64 / (LARGE - SMALL) as f64
 }
 
-/// To macOS: no allocation per packet in the engine (the fork's copy out of its own buffers is not counted here: it
-/// is on the fork's side of `PacketReceiver`). From macOS: one per packet, the fork's `PacketMut` that the one copy
-/// goes into, until the fork takes owned batches from a pool.
+/// To macOS: no allocation per packet: the fork's own buffers are handed over. From macOS: next to none, the one copy
+/// going into a buffer the fork cuts from a reused slab (one new slab per a few hundred packets at most).
 #[test]
 fn the_packet_path_keeps_to_its_allocations() {
     let Tailnet {
@@ -41,7 +41,7 @@ fn the_packet_path_keeps_to_its_allocations() {
 
     let for_mac = udp::build(peer, mac, &[0x5a; 1200]).unwrap();
     let down = per_packet(|n| {
-        let packets = vec![for_mac.clone(); n];
+        let packets = (0..n).map(|_| PacketMut::from(&for_mac[..])).collect();
         counted(|| pass_to_os(&engine.shared, packets)).1
     });
     assert!(down == 0.0, "{down} allocations per packet to macOS");
@@ -51,7 +51,7 @@ fn the_packet_path_keeps_to_its_allocations() {
         let packets = vec![&from_mac[..]; n];
         counted(|| engine.packets_from_os(&packets)).1
     });
-    assert!(up <= 1.0, "{up} allocations per packet from macOS");
+    assert!(up < 0.05, "{up} allocations per packet from macOS");
     eprintln!("ALLOCATIONS per packet: to macOS {down}, from macOS {up}");
     engine.stop();
 }

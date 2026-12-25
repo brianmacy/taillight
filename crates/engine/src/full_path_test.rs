@@ -37,14 +37,14 @@ impl Os for Mac {
         Ok(())
     }
 
-    fn write_packets(&self, packets: Vec<Vec<u8>>) -> Result<(), String> {
+    fn write_packets(&self, packets: Vec<PacketMut>) -> Result<(), String> {
         // As macOS takes them: what allocations_test counts is the engine's, not this channel's.
         if taillight_mac_sys::counting_alloc::counting() {
             return Ok(());
         }
         let to_mac = self.0.lock().unwrap();
         for packet in packets {
-            to_mac.send(packet).map_err(|e| e.to_string())?;
+            to_mac.send(packet.to_vec()).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -629,7 +629,13 @@ fn packets_from_a_peerapi_only_peer_or_a_host_scoped_source_are_dropped() {
     ]
     .map(from)
     .to_vec();
-    pass_to_os(&engine.shared, packets);
+    pass_to_os(
+        &engine.shared,
+        packets
+            .iter()
+            .map(|packet| PacketMut::from(&packet[..]))
+            .collect(),
+    );
     let mut arrived = Vec::new();
     while let Ok(packet) = from_tailnet.recv_timeout(Duration::from_millis(500)) {
         arrived.push(String::from_utf8(udp::parse(&packet).unwrap().payload.to_vec()).unwrap());

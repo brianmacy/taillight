@@ -7,6 +7,8 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+# The fork's packet buffers, handed to macOS without a copy.
+ts_packet.workspace = true
 block2.workspace = true
 dispatch2.workspace = true
 ipnet.workspace = true

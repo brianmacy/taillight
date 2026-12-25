@@ -29,6 +29,8 @@ use std::{
     },
     time::Duration,
 };
+/// The fork's packet buffer, which macOS is given without a copy.
+pub use tailscale::PacketMut;
 
 use base64::Engine as _;
 use ipnet::IpNet;
@@ -124,8 +126,9 @@ const SETTLE: Duration = Duration::from_secs(15);
 pub trait Os: Send + Sync + 'static {
     /// Applies the tunnel's network settings; may block until macOS has.
     fn set_settings(&self, settings: &TunnelSettings) -> Result<(), String>;
-    /// Hands packets from the tailnet to macOS, which keeps them as long as it needs: no copy is made of them.
-    fn write_packets(&self, packets: Vec<Vec<u8>>) -> Result<(), String>;
+    /// Hands packets from the tailnet to macOS, which keeps them as long as it needs: no copy is made of them, and each
+    /// buffer goes back to the fork when macOS releases it.
+    fn write_packets(&self, packets: Vec<PacketMut>) -> Result<(), String>;
     /// The Mac's own networks, for `local` in the bypass list.
     fn local_networks(&self) -> Result<Vec<IpNet>, String>;
     /// What the Mac's network interfaces have sent and received, for the traffic's graph.
@@ -297,9 +300,19 @@ impl Shared {
 
     /// Puts packets into the tunnel, and waits while the tailnet's side is full, as Go's reader of a TUN
     /// device does: the packets that come meanwhile wait in macOS's tunnel. See [`Shared::bounded`].
-    async fn send<P: AsRef<[u8]>>(&self, packets: Vec<P>) -> Result<(), String> {
+    /// Each packet is copied once, into a buffer of the fork's with room for its headers, so sealing neither moves
+    /// nor grows it.
+    async fn send(&self, packets: &[&[u8]]) -> Result<(), String> {
         let sender = self.sender()?;
-        self.bounded(sender.send(packets))
+        let owned = packets
+            .iter()
+            .map(|packet| {
+                let mut buffer = sender.buffer(packet.len());
+                buffer.extend_from_slice(packet);
+                buffer
+            })
+            .collect();
+        self.bounded(sender.send_packets(owned))
             .await?
             .map_err(|e| e.to_string())
     }
@@ -669,7 +682,7 @@ impl Engine {
         if !for_tailnet.is_empty() {
             let (count, bytes) = (for_tailnet.len(), for_tailnet.iter().map(|p| p.len()).sum());
             let started = std::time::Instant::now();
-            let sent = self.runtime.block_on(self.shared.send(for_tailnet));
+            let sent = self.runtime.block_on(self.shared.send(&for_tailnet));
             let took = started.elapsed();
             self.shared
                 .traffic
@@ -689,7 +702,7 @@ impl Engine {
             let send = |packet| shared.send_or_drop(vec![packet]);
             let reply = shared.dns.query(&send, client, server, &payload).await;
             if let Some(reply) = reply
-                && let Err(message) = shared.os.write_packets(vec![reply])
+                && let Err(message) = shared.os.write_packets(vec![PacketMut::from(&reply[..])])
             {
                 tracing::warn!(%message, "a DNS answer was not taken");
             }
@@ -714,7 +727,7 @@ impl Engine {
         let weak = Arc::downgrade(&self.shared);
         let out = move |packet: Vec<u8>| {
             if let Some(shared) = weak.upgrade()
-                && let Err(message) = shared.os.write_packets(vec![packet])
+                && let Err(message) = shared.os.write_packets(vec![PacketMut::from(&packet[..])])
             {
                 tracing::debug!(%message, "a packet of MagicDNS over TCP was not taken");
             }
@@ -1041,7 +1054,7 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
     }));
     let for_os = shared.clone();
     tokio::spawn(async move {
-        while let Some(packets) = receiver.recv().await {
+        while let Some(packets) = receiver.recv_packets().await {
             let faults = &for_os.faults;
             faults.guard(&faults.to_mac, "packets for macOS", || {
                 pass_to_os(&for_os, packets);
@@ -1145,7 +1158,7 @@ async fn report_changes(shared: Arc<Shared>) {
 }
 
 /// Packets from the tailnet: those for the engine's own parts go there, the rest to macOS.
-fn pass_to_os(shared: &Shared, mut packets: Vec<Vec<u8>>) {
+fn pass_to_os(shared: &Shared, mut packets: Vec<PacketMut>) {
     use taillight_core::routes::{Header, ICMP, TCP, UDP, is_beyond, is_host_scoped};
     let peerapi = lock(&shared.peerapi).clone();
     let peerapi_only = lock(&shared.peerapi_only).clone();
@@ -1191,7 +1204,10 @@ fn pass_to_os(shared: &Shared, mut packets: Vec<Vec<u8>>) {
     shared
         .from_beyond
         .fetch_add(beyond as u64, Ordering::Relaxed);
-    let (count, bytes) = (packets.len(), packets.iter().map(Vec::len).sum());
+    let (count, bytes) = (
+        packets.len(),
+        packets.iter().map(|packet| packet.len()).sum(),
+    );
     let started = std::time::Instant::now();
     let written = shared.os.write_packets(packets);
     let took = started.elapsed();
