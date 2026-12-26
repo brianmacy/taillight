@@ -32,7 +32,8 @@ in `/Applications/Taillight.app` unless given another path).
   the extension: the team alone is not enough, because it also signs programs that have nothing to do with this. A new
   app that asks has to be added there. A release build of the extension also asks that they be signed with the team's
   Developer ID, not with one of its certificates for development; a development build lets those in, so that the
-  readers' own development builds still work (#38).
+  readers' own development builds still work (#38). A Mac App Store signature meets neither, as its leaf certificate
+  is Apple's and names no team: readers are shipped signed with Developer ID.
 - The answer is the same `Status`.
 - It has the same timeout, and the output is read as it comes.
 
