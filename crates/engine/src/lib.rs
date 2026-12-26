@@ -1952,6 +1952,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
             .collect(),
         routes,
         addresses: Some(addresses),
+        peerapi_only: lock(&shared.peerapi_only).clone(),
     });
     let mut ids: Vec<i64> = std::iter::once(me.device.user_id)
         .chain(peers.iter().map(|p| p.device.user_id))

@@ -74,6 +74,39 @@ pub struct View {
     pub routes: Routes,
     /// This device's tailnet addresses, once signed in.
     pub addresses: Option<(Ipv4Addr, Ipv6Addr)>,
+    /// The addresses of peers that Tailnet Lock lets reach only the PeerAPI: no resolver there is asked, as none of
+    /// them is an exit node.
+    pub peerapi_only: Vec<IpAddr>,
+}
+
+/// The resolvers of `route` that aren't on a peer in `peerapi_only`; a DoH resolver keeps only its other bootstrap
+/// addresses, and is left out if the tailnet gave only such ones.
+fn usable(route: &[Resolver], peerapi_only: &[IpAddr]) -> Vec<Resolver> {
+    let shut_out = |ip: &IpAddr| peerapi_only.contains(ip);
+    route
+        .iter()
+        .filter_map(|resolver| match resolver {
+            Resolver::Plain(at) => (!shut_out(&at.ip())).then(|| resolver.clone()),
+            Resolver::Https(https) => {
+                if https.host.parse::<IpAddr>().is_ok_and(|ip| shut_out(&ip)) {
+                    return None;
+                }
+                let bootstrap: Vec<IpAddr> = https
+                    .bootstrap
+                    .iter()
+                    .copied()
+                    .filter(|ip| !shut_out(ip))
+                    .collect();
+                if bootstrap.is_empty() && !https.bootstrap.is_empty() {
+                    return None;
+                }
+                Some(Resolver::Https(HttpsResolver {
+                    bootstrap,
+                    ..https.clone()
+                }))
+            }
+        })
+        .collect()
 }
 
 type Waiting = HashMap<u16, (SocketAddr, oneshot::Sender<Vec<u8>>)>;
@@ -220,7 +253,11 @@ impl Dns {
                         .upstream(&name, view.exit_node, &view.exit_node_resolvers)
                 };
                 let forwarded = match upstream {
-                    Upstream::Resolvers(resolvers) => {
+                    Upstream::Resolvers(route) => {
+                        let resolvers = &usable(route, &view.peerapi_only)[..];
+                        if resolvers.is_empty() {
+                            return reply_bytes(magic_dns::failure(query));
+                        }
                         // Only forwarded queries wait on resolvers, so only they count: the tailnet's own names are
                         // answered while a resolver that doesn't is asked too often, and so are other routes'.
                         let Some(_waits) = self.wait_on(resolvers) else {
@@ -1136,6 +1173,58 @@ mod tests {
             .unwrap();
         assert_eq!(Packet::parse(&reply).unwrap().answers.len(), 1);
         assert_eq!(over_udp.load(Ordering::Relaxed), 1);
+    }
+
+    /// A resolver on a peer that Tailnet Lock lets reach only the PeerAPI is never asked: with no other, the answer
+    /// is SERVFAIL at once.
+    #[tokio::test]
+    async fn a_resolver_on_a_peerapi_only_peer_is_never_asked() {
+        let (resolver, asked) = resolver(1, false, false).await;
+        let dns = Dns::default();
+        dns.set_view(View {
+            peerapi_only: vec![resolver.ip()],
+            ..view(corp(resolver), Routes::default())
+        });
+        let start = Instant::now();
+        let reply = dns
+            .answer(&no_tunnel, &query("host.corp.example"), false)
+            .await
+            .map(|reply| Packet::parse(&reply).unwrap().rcode());
+        assert_eq!(reply, Some(simple_dns::RCODE::ServerFailure));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(asked.load(Ordering::Relaxed), 0, "the resolver was asked");
+    }
+
+    /// Only a DoH resolver's bootstrap addresses on such peers are left out, and it is left out if those were all.
+    #[test]
+    fn a_doh_resolver_keeps_only_its_other_addresses() {
+        let shut: IpAddr = "100.64.0.7".parse().unwrap();
+        let other: IpAddr = "100.64.0.8".parse().unwrap();
+        let https = |host: &str, bootstrap: Vec<IpAddr>| {
+            Resolver::Https(HttpsResolver {
+                host: host.into(),
+                port: 443,
+                path: "/dns-query".into(),
+                bootstrap,
+            })
+        };
+        let route = [
+            https("doh.example", vec![shut, other]),
+            https("only.example", vec![shut]),
+            https("100.64.0.7", vec![]),
+            https("named.example", vec![]),
+        ];
+        assert_eq!(
+            usable(&route, &[shut]),
+            [
+                https("doh.example", vec![other]),
+                https("named.example", vec![])
+            ]
+        );
     }
 
     /// While every permit waits on a resolver that never answers, the tailnet's own names are still answered.
