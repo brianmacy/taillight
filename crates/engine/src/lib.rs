@@ -1125,14 +1125,17 @@ fn status_of(shared: &Shared) -> Status {
     status
 }
 
-/// Bumps [`Shared::changes`] if what the app sees of the status changed since it was last looked at. The seconds left
-/// of a sign-in window are left out: the app counts them down itself while its menu is open.
+/// Bumps [`Shared::changes`] if what the app sees of the status, or the settings, changed since they were last looked
+/// at: the app reads settings that the status doesn't show, such as the folder for received files, again after each
+/// change (#29). The seconds left of a sign-in window are left out: the app counts them down itself while its menu is
+/// open.
 fn look_again(shared: &Shared) {
     let mut seen = lock(&shared.status_seen);
     let mut status = status_of(shared);
     status.portal_window_left = status.portal_window_left.map(|_| 0);
     let mut hasher = std::hash::DefaultHasher::new();
     ipc::encode(&status).hash(&mut hasher);
+    lock(&shared.settings).to_yaml().hash(&mut hasher);
     let now = hasher.finish();
     if *seen != Some(now) {
         *seen = Some(now);

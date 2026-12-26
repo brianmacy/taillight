@@ -356,6 +356,70 @@ fn settings_applied_while_held_end_a_wait_at_once() {
     keeper.stop();
 }
 
+/// With an engine, too: only the folder changed, and the next wait ends at once.
+#[test]
+fn settings_the_status_does_not_show_end_an_engines_wait_at_once() {
+    let (keeper, _mac, _folder) = alone("taildrop_folder: ~/Downloads\n");
+    let wait =
+        |seen| match ipc::decode(&keeper.message(&ipc::encode(&Request::WaitForChange { seen })))
+            .unwrap()
+        {
+            Response::Changed { count } => count,
+            other => panic!("{other:?}"),
+        };
+    // Until the engine starting changes nothing more for a second.
+    let mut settled = wait(None);
+    loop {
+        let now = keeper.changes().wait(Some(settled), Duration::from_secs(1));
+        if now == settled {
+            break;
+        }
+        settled = wait(None);
+    }
+    let settings_yaml = "taildrop_folder: ~/Desktop\n".into();
+    let answer = keeper.message(&ipc::encode(&Request::Apply { settings_yaml }));
+    assert!(matches!(ipc::decode(&answer).unwrap(), Response::Ok));
+    let start = Instant::now();
+    let count = wait(Some(settled));
+    assert_ne!(count, settled);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    keeper.stop();
+}
+
+/// Held, as an exit node is wanted, with a folder for received files.
+const HELD_WITH_DOWNLOADS: &str = "exit_nodes: [mini]\ntaildrop_folder: ~/Downloads\n";
+
+/// Settings that the status doesn't show, such as only the folder for received files, still end a wait at once: the
+/// app reads its settings again after each change, and would otherwise take up to the whole wait to see them (#29).
+#[test]
+fn settings_the_status_does_not_show_end_a_wait_at_once() {
+    let (mac, _) = mac();
+    let folder = tempfile::tempdir().unwrap();
+    let keeper = Keeper::default();
+    keeper
+        .start_with(mac, Some(HELD_WITH_DOWNLOADS), folder.path(), |_| {
+            panic!("no engine starts in this test")
+        })
+        .unwrap();
+    let before = status(&keeper).unwrap();
+    let seen = keeper.changes().wait(None, Duration::ZERO);
+    let settings_yaml = HELD_WITH_DOWNLOADS.replace("Downloads", "Desktop");
+    let answer = keeper.message(&ipc::encode(&Request::Apply { settings_yaml }));
+    assert_eq!(ipc::decode::<Response>(&answer).unwrap(), Response::Ok);
+    assert_eq!(
+        status(&keeper).unwrap(),
+        before,
+        "the status shows the folder after all"
+    );
+    let count = keeper.changes().wait(Some(seen), Duration::from_secs(2));
+    assert_ne!(count, seen, "no change was told");
+    keeper.stop();
+}
+
 /// Only a few waits for a change at a time: one more is answered at once, and the others still end with a change.
 #[test]
 fn one_wait_too_many_is_answered_at_once() {

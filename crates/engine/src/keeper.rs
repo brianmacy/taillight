@@ -169,10 +169,13 @@ impl Keeper {
         let response = catch_unwind(AssertUnwindSafe(|| match &*self.0.running() {
             Some(Running::Engine(engine)) => engine.respond(&question.body),
             Some(Running::Held(held)) => {
-                // Settings changed while held change the status as well: an app that waits hears of it (#38).
+                // Settings changed while held change the status as well: an app that waits hears of it (#38). So do
+                // settings it doesn't show, such as the folder for received files, which the app reads again (#29).
                 let before = held.status();
                 let response = held.respond(&question.body);
-                if held.status() != before {
+                let applied =
+                    matches!(question.body, Ok(Request::Apply { .. })) && response == Response::Ok;
+                if applied || held.status() != before {
                     self.0.changes.bump();
                 }
                 response
