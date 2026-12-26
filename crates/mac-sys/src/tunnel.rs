@@ -5,6 +5,7 @@
 
 use std::{
     ffi::c_void,
+    ops::Range,
     ptr::{self, NonNull},
     sync::{
         OnceLock,
@@ -216,17 +217,27 @@ impl Tunnel {
 
     fn write<P: OwnedPacket>(&self, packets: Vec<P>) -> Result<(), String> {
         let (data, families, skipped) = for_macos(packets);
-        if !data.is_empty() {
+        let refused = write_or_each(data.len(), |packets: Range<usize>| {
             // SAFETY: the packet flow belongs to the provider, and both arrays are as long as each other.
-            let written = unsafe {
+            unsafe {
                 self.0.packetFlow().writePackets_withProtocols(
-                    &NSArray::from_retained_slice(&data),
-                    &NSArray::from_retained_slice(&families),
+                    &NSArray::from_retained_slice(&data[packets.clone()]),
+                    &NSArray::from_retained_slice(&families[packets]),
                 )
-            };
-            if !written {
-                return Err(format!("macOS refused {} packets", data.len()));
             }
+        });
+        if let Some(&first) = refused.first() {
+            let family = if families[first].as_i32() == libc::AF_INET6 {
+                6
+            } else {
+                4
+            };
+            return Err(format!(
+                "macOS refused {} of {} packets, the first IPv{family} of {} bytes",
+                refused.len(),
+                data.len(),
+                data[first].length()
+            ));
         }
         match skipped {
             0 => Ok(()),
@@ -273,6 +284,20 @@ fn no_copy<P: OwnedPacket>(packet: P) -> Retained<NSData> {
 
 /// The packets as macOS takes them, each `NSData` over the packet's own buffer, with their families; and how many were
 /// left out as not IP.
+/// Writes `count` packets with `write`, which says whether macOS took the ones it is given. If it refuses the batch, each
+/// is written alone, so that one packet it won't take doesn't lose the others (#35); returns those it refused. macOS
+/// doesn't say whether it took a part of a batch it refused: a packet of it may arrive twice, which TCP and DNS bear,
+/// rather than all being lost.
+fn write_or_each(count: usize, mut write: impl FnMut(Range<usize>) -> bool) -> Vec<usize> {
+    if count == 0 || write(0..count) {
+        return Vec::new();
+    }
+    if count == 1 {
+        return vec![0];
+    }
+    (0..count).filter(|&i| !write(i..i + 1)).collect()
+}
+
 fn for_macos<P: OwnedPacket>(
     packets: Vec<P>,
 ) -> (Vec<Retained<NSData>>, Vec<Retained<NSNumber>>, usize) {
@@ -402,6 +427,31 @@ mod tests {
     };
 
     use super::*;
+
+    /// A batch macOS refuses is written packet by packet, and only the packet it refuses again is lost; a batch it takes
+    /// is written once.
+    #[test]
+    fn one_packet_refused_loses_only_itself() {
+        let mut calls = Vec::new();
+        let refused = write_or_each(5, |packets| {
+            calls.push(packets.clone());
+            !packets.contains(&2)
+        });
+        assert_eq!(refused, [2]);
+        assert_eq!(calls, [0..5, 0..1, 1..2, 2..3, 3..4, 4..5]);
+
+        let mut calls = 0;
+        assert!(
+            write_or_each(5, |_| {
+                calls += 1;
+                true
+            })
+            .is_empty()
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(write_or_each(1, |_| false), [0]);
+        assert!(write_or_each(0, |_| unreachable!()).is_empty());
+    }
 
     /// The system's allocator, counting how often the buffer at [`WATCHED`] is freed.
     struct Watching;

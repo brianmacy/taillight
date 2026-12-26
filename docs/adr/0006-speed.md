@@ -97,7 +97,11 @@ After 62 s idle, 9 of 9 trials went direct in 0 to 0.25 s, most first round trip
 ## Seen, not yet explained
 
 - **macOS refused whole batches.** On build 34, `writePackets` refused three batches of 639, 486 and 126 packets within a second
-  (`packets for macOS were not taken` in the log): over 1,200 packets lost at once. Not seen on build 36 so far.
+  (`packets for macOS were not taken` in the log): over 1,200 packets lost at once. Not seen on build 36 so far, nor in this
+  Mac's log of 2026-12-19 to 12-26 (579 minutes with traffic, the busiest 25,342 packets and 31 MB to the Mac in one).
+  macOS says only that it refused, not which packet or why. Since 0.1.7 a refused batch is written again packet by packet,
+  so only the packets macOS refuses again are lost, and the log names how many and the first one's IP version and length
+  (#35). A packet of the refused batch that macOS took after all may then arrive twice.
 - **Batches of hundreds of packets.** The writer to macOS can only get such batches when it has fallen behind, so there are
   stalls in which packets pile up and then go out in a burst. Downloads that vary 5x without loss at the socket or a standing
   queue fit stalls.
