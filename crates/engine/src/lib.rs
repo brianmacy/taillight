@@ -233,6 +233,9 @@ struct Shared {
     measure_until: Mutex<Option<tokio::time::Instant>>,
     /// The addresses of the peers that Tailnet Lock lets reach only the PeerAPI: their other packets are dropped.
     peerapi_only: Mutex<Vec<IpAddr>>,
+    /// Tests: a refresh fails right after it has read the peers, as when a later step does.
+    #[cfg(test)]
+    fail_after_peers: AtomicBool,
     /// The keys should be in the Keychain but are still in their file.
     keys_not_in_keychain: bool,
     /// Panics, and who hears when the engine is broken.
@@ -453,6 +456,8 @@ impl Engine {
             signed_out: AtomicBool::new(false),
             measure_until: Mutex::default(),
             peerapi_only: Mutex::default(),
+            #[cfg(test)]
+            fail_after_peers: AtomicBool::new(false),
             keys_not_in_keychain,
             faults: Faults::new(on_broken),
             stopping: watch::Sender::new(false),
@@ -1168,6 +1173,9 @@ fn pass_to_os(shared: &Shared, mut packets: Vec<PacketMut>) {
     let mut from = LastAnswer::default();
     packets.retain(|packet| {
         // Read once; each taker is asked only for its own protocol, and checks without a lock whether it waits.
+        // They come before the refusal below, so each must take only what it asked for, by source address and port:
+        // a reply from the resolver at the port that waits for it, its own echo, its own flow, or the PeerAPI's port,
+        // which a PeerAPI-only peer may reach anyway (#38).
         let header = Header::parse(packet);
         let protocol = header.map(|h| h.protocol);
         let taken = match protocol {
@@ -1833,6 +1841,25 @@ const FILE_SHARING: &str = "https://tailscale.com/cap/file-sharing";
 /// Reads the peers again, applies what changed, and updates the status.
 async fn refresh(shared: &Shared) -> Result<(), String> {
     let text = |e: tailscale::Error| e.to_string();
+    let peers: Vec<Peer> = shared
+        .device
+        .peers()
+        .await
+        .map_err(text)?
+        .iter()
+        .map(peer)
+        .collect();
+    // First, before anything else can fail: a peer that Tailnet Lock now lets reach only the PeerAPI loses the rest
+    // at once (#38).
+    *lock(&shared.peerapi_only) = peers
+        .iter()
+        .filter(|p| p.device.unsigned_peer_api_only)
+        .flat_map(|p| [IpAddr::V4(p.device.ipv4), IpAddr::V6(p.device.ipv6)])
+        .collect();
+    #[cfg(test)]
+    if shared.fail_after_peers.load(Ordering::Relaxed) {
+        return Err("failing after the peers, as the test asked".into());
+    }
     let me = shared.device.self_node().await.map_err(text)?;
     if me.expired
         && shared.phase.send_if_modified(|phase| {
@@ -1850,14 +1877,6 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
     let key_expiry = me
         .node_key_expiry
         .and_then(|at| u64::try_from(at.as_second()).ok());
-    let peers: Vec<Peer> = shared
-        .device
-        .peers()
-        .await
-        .map_err(text)?
-        .iter()
-        .map(peer)
-        .collect();
     // The paths first: the choice of exit node prefers direct ones.
     let paths = shared.device.peer_paths().await.unwrap_or_else(|e| {
         tracing::warn!(error = %e, "the paths to the peers are unknown");
@@ -1894,11 +1913,6 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         };
         (choice, failover.status(&settings, &peers, now))
     };
-    *lock(&shared.peerapi_only) = peers
-        .iter()
-        .filter(|p| p.device.unsigned_peer_api_only)
-        .flat_map(|p| [IpAddr::V4(p.device.ipv4), IpAddr::V6(p.device.ipv6)])
-        .collect();
     *lock(&shared.subnet_routes) = Arc::new(plan::used_subnet_routes(&peers));
     let plan = plan::plan(
         &settings,

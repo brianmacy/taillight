@@ -644,6 +644,33 @@ fn packets_from_a_peerapi_only_peer_or_a_host_scoped_source_are_dropped() {
     engine.stop();
 }
 
+/// Which peers may reach only the PeerAPI is known again even when the rest of a refresh fails (#38): a peer that
+/// Tailnet Lock demotes doesn't keep its access until a refresh succeeds.
+#[test]
+fn the_peerapi_only_peers_are_known_even_when_a_refresh_fails() {
+    let Tailnet {
+        engine, net: _net, ..
+    } = tailnet();
+    let stale: Vec<IpAddr> = vec!["100.64.0.7".parse().unwrap()];
+    *lock(&engine.shared.peerapi_only) = stale.clone();
+    engine
+        .shared
+        .fail_after_peers
+        .store(true, Ordering::Relaxed);
+    let refreshed = engine.runtime.block_on(crate::refresh(&engine.shared));
+    assert!(refreshed.is_err());
+    assert_ne!(
+        *lock(&engine.shared.peerapi_only),
+        stale,
+        "the list before the refresh was kept"
+    );
+    engine
+        .shared
+        .fail_after_peers
+        .store(false, Ordering::Relaxed);
+    engine.stop();
+}
+
 /// A plain resolver on a peer, through the tunnel, that cuts its answer off over UDP: the cut-off answer is given to a
 /// UDP client as it is, and the client's query over TCP is asked over TCP, on the engine's own netstack (#30).
 #[test]
