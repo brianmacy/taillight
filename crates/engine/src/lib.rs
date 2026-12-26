@@ -250,8 +250,9 @@ struct Shared {
     portal: Mutex<portal::Portal>,
     /// What control was last told of the app.
     app_info: Mutex<AppInfo>,
-    /// Until when the app's word that it installs updates by itself holds: see [`ipc::ALLOWS_UPDATE_LAPSES`].
-    allows_update_until: Mutex<Option<std::time::Instant>>,
+    /// Until when the app's word that it installs updates by itself holds: see [`ipc::ALLOWS_UPDATE_LAPSES`]. Held
+    /// while control is told, so that a word and a lapse are told in turn and neither undoes the other's deadline.
+    allows_update_until: tokio::sync::Mutex<Option<std::time::Instant>>,
     /// MagicDNS over TCP, from the first such connection on.
     dns_tcp: Mutex<Option<Arc<dns_tcp::DnsTcp>>>,
 }
@@ -481,7 +482,7 @@ impl Engine {
             stopping: watch::Sender::new(false),
             portal: Mutex::default(),
             app_info: Mutex::new(app_info),
-            allows_update_until: Mutex::default(),
+            allows_update_until: tokio::sync::Mutex::default(),
             dns_tcp: Mutex::default(),
         });
         // Before macOS counts the tunnel as up, so that nothing leaves meanwhile.
@@ -2121,7 +2122,6 @@ fn tailnet_dns(shared: &Shared, config: Option<DnsConfig>) -> TailnetDns {
     made
 }
 
-/// A node of the netmap, as the engine plans with it.
 /// Takes the app's word, given `at`, on whether it installs updates by itself, and tells control: a yes holds until
 /// [`ipc::ALLOWS_UPDATE_LAPSES`] after `at`.
 async fn told_allows_update(
@@ -2129,15 +2129,16 @@ async fn told_allows_update(
     allows_update: bool,
     at: std::time::Instant,
 ) -> Result<(), String> {
-    *lock(&shared.allows_update_until) = allows_update.then(|| at + ipc::ALLOWS_UPDATE_LAPSES);
+    let mut until = shared.allows_update_until.lock().await;
+    *until = allows_update.then(|| at + ipc::ALLOWS_UPDATE_LAPSES);
     tell_allows_update(shared, allows_update).await
 }
 
 /// Tells control that updates don't install by themselves once the app's yes lapsed, as `now`: the app crashed or was
 /// forced to quit. If control can't be told, it is tried again at the next refresh.
 async fn lapse_allows_update(shared: &Shared, now: std::time::Instant) {
-    let lapsed = lock(&shared.allows_update_until).is_some_and(|until| now >= until);
-    if !lapsed {
+    let mut until = shared.allows_update_until.lock().await;
+    if !until.is_some_and(|until| now >= until) {
         return;
     }
     match tell_allows_update(shared, false).await {
@@ -2145,7 +2146,7 @@ async fn lapse_allows_update(shared: &Shared, now: std::time::Instant) {
             tracing::info!(
                 "the app didn't say again that updates install by themselves: control is told they don't"
             );
-            *lock(&shared.allows_update_until) = None;
+            *until = None;
         }
         Err(message) => {
             tracing::warn!(%message, "control was not told that updates no longer install by themselves");
@@ -2195,6 +2196,7 @@ fn path_text(path: Option<&PeerPath>) -> (String, String) {
     }
 }
 
+/// A node of the netmap, as the engine plans with it.
 fn peer(node: &NodeInfo) -> Peer {
     let dns_name = match &node.tailnet {
         Some(tailnet) => format!("{}.{tailnet}", node.hostname),

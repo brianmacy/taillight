@@ -39,7 +39,8 @@ const CHUNK: usize = 256 * 1024;
 /// get to hear that they may not.
 const CONNECTIONS: usize = 32;
 const STRANGERS: usize = 4;
-/// How many of [`CONNECTIONS`] one device may have, so that none keeps the others out.
+/// How many of the connections from devices that may send one device may have at once, so that none keeps
+/// the others out.
 pub const PER_SENDER: usize = 8;
 /// How long a sender may take over a request's head.
 const HEAD_WAIT: Duration = Duration::from_secs(15);

@@ -275,6 +275,23 @@ impl Net {
             "UserProfiles": [{"ID": 1, "LoginName": "someone@example.com", "DisplayName": "Someone"}],
         }));
         self.peer.knows_described(mac, 0..=u16::MAX);
+        self.mac_has_its_port();
+    }
+
+    /// Fails within 30 s if the engine got the UDP port that the netmap gives the peer for it neither for IPv4 nor for
+    /// IPv6: another program took it between [`free_port`] and the engine's start, and the engine took others (#37).
+    /// The peer would send to the wrong port for as long as a test waits. With one of the two, the peer finds the Mac
+    /// on the other loopback address.
+    pub(super) fn mac_has_its_port(&self) {
+        let port = self.mac_port;
+        let said = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.control_runtime
+                .block_on(self.control.wait_for_endpoint(port))
+        }));
+        assert!(
+            said.is_ok(),
+            "the engine didn't say it has UDP port {port}, which the peer is told: another program may have taken it first"
+        );
     }
 }
 
@@ -292,7 +309,9 @@ pub(super) fn describe_mac(keys: &NodeState, disco_key: Value, udp_port: u16) ->
         "Addresses": addresses,
         "AllowedIPs": addresses,
         "HomeDERP": 1,
-        "Endpoints": [format!("127.0.0.1:{udp_port}")],
+        // Both, as a Mac says it is at both: the engine binds the port for each on its own, and may get one of them
+        // only (#37).
+        "Endpoints": [format!("127.0.0.1:{udp_port}"), format!("[::1]:{udp_port}")],
     })
 }
 
@@ -391,6 +410,31 @@ fn the_apps_word_on_updates_lapses_unless_given_again() {
     std::thread::sleep(second);
     assert!(told(), "a word given again in time lapsed");
     at(t0 + round + lapses + second);
+    becomes(false);
+
+    // A lapse already telling control, and a fresh yes meanwhile: the yes comes last and keeps its deadline.
+    let t1 = Instant::now();
+    engine
+        .runtime
+        .block_on(crate::told_allows_update(shared, true, t1))
+        .unwrap();
+    becomes(true);
+    let after_lapse = t1 + lapses + second;
+    engine.runtime.block_on(async {
+        let (_, yes) = tokio::join!(
+            crate::lapse_allows_update(shared, after_lapse),
+            crate::told_allows_update(shared, true, after_lapse),
+        );
+        yes.unwrap();
+    });
+    becomes(true);
+    let until = *engine.runtime.block_on(shared.allows_update_until.lock());
+    assert_eq!(
+        until,
+        Some(after_lapse + lapses),
+        "the fresh yes lost its deadline"
+    );
+    at(after_lapse + lapses + second);
     becomes(false);
     engine.stop();
 }
