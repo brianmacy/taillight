@@ -80,7 +80,7 @@ covers it.
 
 ## Live tests that need a yes
 
-Each one runs on the test Mac (Taillight 0.1.6) with two test exit nodes, A and B: Tailscale 1.106.6 in userspace mode, in
+Each one runs on the test Mac (Taillight 0.1.7) with two test exit nodes, A and B: Tailscale 1.106.6 in userspace mode, in
 containers.
 
 Rules for all of them:
@@ -91,7 +91,7 @@ Rules for all of them:
 
 | | Test | Rows | What goes offline, how long | How it undoes itself | Recovery |
 |---|---|---|---|---|---|
-| L1 | Fail-over and fail-back again, on 0.1.6 and `.32`: `taillight exit-node A B`, a curl every 2 s, then cut A | 1, 2, 3, 10 | A forwards nothing for 90 s; this Mac's internet for up to 10 s | in A's container, one command: `iptables -I OUTPUT -j DROP; sleep 90; iptables -D OUTPUT -j DROP` | `taillight exit-node off` |
+| L1 | Fail-over and fail-back again, on 0.1.7 and `.36`: `taillight exit-node A B`, a curl every 2 s, then cut A | 1, 2, 3, 10 | A forwards nothing for 90 s; this Mac's internet for up to 10 s | in A's container, one command: `iptables -I OUTPUT -j DROP; sleep 90; iptables -D OUTPUT -j DROP` | `taillight exit-node off` |
 | L2 | Both nodes down, once with `block` and once with `direct` | 5, 6 | both containers forward nothing for 60 s; with `block`, this Mac's internet for those 60 s | the same one-command rule in each container, 60 s | `taillight exit-node off` |
 | L3 | Flapping: A cut 20 s, open 20 s, for 10 min | 7 | A half the time; this Mac's internet up to 4 s per fail-back | in A's container: `trap 'iptables -D OUTPUT -j DROP' EXIT; for i in $(seq 15); do iptables -I OUTPUT -j DROP; sleep 20; iptables -D OUTPUT -j DROP; sleep 20; done` | `taillight exit-node off` |
 | L4 | Control and DERP cut, open states killed, with the exit node set and `debug_log` on for path discovery (ADR 0007's way), 4 min. Closes the open case of row 8 or reproduces it | 8, 9, 10 | this Mac's connections to control and all DERP nodes, 4 min | a pf anchor loaded with its own unload timer started first: `(sleep 240; sudo pfctl -a taillight-cut -F all) &`. Needs sudo, so the user runs it | `sudo pfctl -a taillight-cut -F all` |
