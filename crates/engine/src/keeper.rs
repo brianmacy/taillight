@@ -159,7 +159,15 @@ impl Keeper {
         // A panic is in the system log; the app still gets an answer.
         let response = catch_unwind(AssertUnwindSafe(|| match &*self.0.running() {
             Some(Running::Engine(engine)) => engine.respond(&question.body),
-            Some(Running::Held(held)) => held.respond(&question.body),
+            Some(Running::Held(held)) => {
+                // Settings changed while held change the status as well: an app that waits hears of it (#38).
+                let before = held.status();
+                let response = held.respond(&question.body);
+                if held.status() != before {
+                    self.0.changes.bump();
+                }
+                response
+            }
             None => error("the tunnel has no engine: it was stopped or did not start"),
         }))
         .unwrap_or_else(|_| error("the tunnel failed while answering; see the system log"));

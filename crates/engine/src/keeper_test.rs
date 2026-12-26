@@ -328,3 +328,30 @@ fn a_change_while_nobody_waits_ends_the_next_wait_at_once() {
     );
     keeper.stop();
 }
+
+/// Settings applied while no engine runs end a wait for a change at once, as an engine's do (#38).
+#[test]
+fn settings_applied_while_held_end_a_wait_at_once() {
+    let (mac, _) = mac();
+    let folder = tempfile::tempdir().unwrap();
+    let keeper = Keeper::default();
+    keeper
+        .start_with(mac, Some("exit_nodes: [mini]\n"), folder.path(), |_| {
+            panic!("no engine starts in this test")
+        })
+        .unwrap();
+    assert_eq!(status(&keeper).unwrap().state, State::Stopped);
+    let seen = keeper.changes().wait(None, Duration::ZERO);
+    let settings_yaml = "exit_nodes: [other]\n".into();
+    let answer = keeper.message(&ipc::encode(&Request::Apply { settings_yaml }));
+    assert_eq!(ipc::decode::<Response>(&answer).unwrap(), Response::Ok);
+    let start = Instant::now();
+    let count = keeper.changes().wait(Some(seen), Duration::from_secs(5));
+    assert_ne!(count, seen, "no change was told");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    keeper.stop();
+}

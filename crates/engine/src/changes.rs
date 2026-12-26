@@ -60,23 +60,32 @@ impl Changes {
 
     /// The count, once it is no longer `seen`, or after `wait`. At once if `seen` is `None`.
     pub fn wait(&self, seen: Option<u64>, wait: Duration) -> u64 {
+        /// One waits while it lives, also if a look panics (#38).
+        struct Waits<'a>(&'a AtomicUsize);
+        impl Drop for Waits<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
         self.waiting.fetch_add(1, Ordering::SeqCst);
+        let _waits = Waits(&self.waiting);
         let look = self
             .look
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        if let Some(look) = look {
-            look();
+        if let Some(look) = look
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| look())).is_err()
+        {
+            // The wait goes on: what the look missed shows at the next change, or after `wait`.
+            tracing::error!("looking at the status for changes failed; see the system log");
         }
         let count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
         let (count, _) = self
             .changed
             .wait_timeout_while(count, wait, |count| seen == Some(*count))
             .unwrap_or_else(PoisonError::into_inner);
-        let count = *count;
-        self.waiting.fetch_sub(1, Ordering::SeqCst);
-        count
+        *count
     }
 }
 
@@ -85,6 +94,17 @@ mod tests {
     use std::{sync::Arc, time::Instant};
 
     use super::*;
+
+    #[test]
+    fn a_look_that_panics_still_waits_and_leaves_nobody_waiting() {
+        let changes = Changes::default();
+        changes.set_look(Some(Arc::new(|| panic!("a look that fails"))));
+        let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            changes.wait(None, Duration::ZERO)
+        }));
+        assert!(waited.is_ok(), "the wait failed with its look");
+        assert!(!changes.anyone_waits(), "one still counts as waiting");
+    }
 
     #[test]
     fn a_wait_ends_at_a_change_or_its_time() {
