@@ -603,6 +603,110 @@ fn throughput() {
     engine.stop();
 }
 
+/// How long a MagicDNS query waits while macOS sends bulk traffic into the tunnel as fast as the engine takes it (#36):
+/// macOS hands packets over on one thread, so a query waits for the batch before it to be taken. Prints the answer
+/// times of queries alone and of queries between bulk batches, and how long a bulk batch took to hand over.
+#[test]
+#[ignore = "a measurement: run alone, in the build being measured"]
+fn magic_dns_behind_bulk_traffic() {
+    use simple_dns::{CLASS, Name, Packet, QCLASS, QTYPE, Question, TYPE};
+    let Tailnet {
+        engine,
+        net,
+        from_tailnet,
+    } = tailnet();
+    packets_flow_both_ways(&engine, &net.runtime, &net.peer, &from_tailnet, b"warm");
+    let name = wait_for_status(&engine, "the peer's name", |s| !s.peers.is_empty()).peers[0]
+        .dns_name
+        .clone();
+    let magic = SocketAddr::new(taillight_core::dns::MAGIC_DNS_V4.into(), 53);
+    let client = SocketAddr::new(MAC.into(), 50_053);
+    let query = |id: u16| {
+        let mut packet = Packet::new_query(id);
+        packet.questions.push(Question::new(
+            Name::new_unchecked(&name),
+            QTYPE::TYPE(TYPE::A),
+            QCLASS::CLASS(CLASS::IN),
+            false,
+        ));
+        udp::build(client, magic, &packet.build_bytes_vec().unwrap()).unwrap()
+    };
+    // The answers, by id, as they come.
+    let answered = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let noted = answered.clone();
+    let watching = std::thread::spawn(move || {
+        while let Ok(packet) = from_tailnet.recv_timeout(Duration::from_secs(2)) {
+            if let Some(datagram) = udp::parse(&packet).filter(|d| d.src == magic)
+                && let Ok(reply) = Packet::parse(datagram.payload)
+            {
+                lock(&noted).insert(reply.id(), Instant::now());
+            }
+        }
+    });
+    let mut sent = Vec::new();
+    for id in 0..20 {
+        sent.push((id, Instant::now()));
+        engine.packets_from_os(&[&query(id)[..]]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let peer_at = SocketAddr::new(net.peer.address().into(), PEER_PORT);
+    let bulk = udp::build(
+        SocketAddr::new(MAC.into(), MAC_PORT),
+        peer_at,
+        &[0x5a; BULK_PAYLOAD],
+    )
+    .unwrap();
+    let mut handing = Vec::new();
+    let start = Instant::now();
+    let mut id = 1000;
+    while start.elapsed() < Duration::from_secs(3) {
+        for _ in 0..16 {
+            let at = Instant::now();
+            engine.packets_from_os(&[&bulk[..]; BULK_BATCH]);
+            handing.push(at.elapsed());
+        }
+        sent.push((id, Instant::now()));
+        engine.packets_from_os(&[&query(id)[..]]);
+        id += 1;
+    }
+    watching.join().unwrap();
+    let answered = lock(&answered);
+    let times = |ids: std::ops::Range<u16>| {
+        let mut times: Vec<Duration> = sent
+            .iter()
+            .filter(|(id, _)| ids.contains(id))
+            .filter_map(|(id, at)| answered.get(id).map(|got| *got - *at))
+            .collect();
+        let asked = sent.iter().filter(|(id, _)| ids.contains(id)).count();
+        times.sort();
+        let at = |q: f64| {
+            times
+                .get(((times.len() as f64 - 1.0) * q) as usize)
+                .copied()
+                .unwrap_or_default()
+        };
+        format!(
+            "{}/{asked} answered, median {:.2?}, 99% {:.2?}, longest {:.2?}",
+            times.len(),
+            at(0.5),
+            at(0.99),
+            times.last().copied().unwrap_or_default()
+        )
+    };
+    handing.sort();
+    let at = |q: f64| handing[((handing.len() as f64 - 1.0) * q) as usize];
+    eprintln!("MAGICDNS alone: {}", times(0..1000));
+    eprintln!("MAGICDNS behind bulk: {}", times(1000..u16::MAX));
+    eprintln!(
+        "MAGICDNS bulk batches of {BULK_BATCH}: {} handed over, median {:.2?}, 99% {:.2?}, longest {:.2?}",
+        handing.len(),
+        at(0.5),
+        at(0.99),
+        handing.last().unwrap()
+    );
+    engine.stop();
+}
+
 /// Out of the tunnel, `pass_to_os` keeps what a peer may send this Mac and drops the rest: anything from a peer that
 /// Tailnet Lock lets reach only the PeerAPI (#23), and anything claiming one of this Mac's own addresses.
 #[test]
