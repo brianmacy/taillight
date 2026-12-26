@@ -23,6 +23,13 @@ use crate::stack::{Stack, tcp_ends};
 const TCP_BUFFER: usize = 64 * 1024;
 /// How long a connection may wait for its next query before it is closed.
 const IDLE: Duration = Duration::from_secs(10);
+/// How long one query may take once its length came: the rest of it, its answer and the reply's writing. A client
+/// that sends slowly or never reads loses its connection.
+const TURN: Duration = Duration::from_secs(10);
+/// How long one connection may stay, and how many queries it may ask: a client that holds its connection with a
+/// query now and then gives way to others (#38).
+const LIFETIME: Duration = Duration::from_secs(30);
+const MAX_QUERIES: usize = 100;
 /// The most connections answered at once; more wait to be accepted.
 const MAX_CONNECTIONS: usize = 32;
 
@@ -108,38 +115,41 @@ impl Drop for DnsTcp {
     }
 }
 
-/// Answers the queries of one connection, each a 2-byte length and the message, until it closes or idles.
+/// Answers the queries of one connection, each a 2-byte length and the message, until it closes, idles, takes too
+/// long over a query, or has had its time or its queries.
 async fn serve<S, A, F>(mut stream: S, answer: A)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     A: Fn(Vec<u8>) -> F,
     F: Future<Output = Option<Vec<u8>>>,
 {
-    loop {
-        let mut length = [0; 2];
-        let Ok(Ok(_)) = tokio::time::timeout(IDLE, stream.read_exact(&mut length)).await else {
-            return;
-        };
-        let mut query = vec![0; usize::from(u16::from_be_bytes(length))];
-        let Ok(Ok(_)) = tokio::time::timeout(IDLE, stream.read_exact(&mut query)).await else {
-            return;
-        };
-        let Some(reply) = answer(query).await else {
-            return;
-        };
-        let Ok(length) = u16::try_from(reply.len()) else {
-            tracing::warn!(
-                bytes = reply.len(),
-                "a DNS answer too long for TCP was dropped"
-            );
-            return;
-        };
-        let mut message = length.to_be_bytes().to_vec();
-        message.extend_from_slice(&reply);
-        if stream.write_all(&message).await.is_err() {
-            return;
+    let queries = async {
+        for _ in 0..MAX_QUERIES {
+            let mut length = [0; 2];
+            let Ok(Ok(_)) = tokio::time::timeout(IDLE, stream.read_exact(&mut length)).await else {
+                return;
+            };
+            let turn = async {
+                let mut query = vec![0; usize::from(u16::from_be_bytes(length))];
+                stream.read_exact(&mut query).await.ok()?;
+                let reply = answer(query).await?;
+                let Ok(length) = u16::try_from(reply.len()) else {
+                    tracing::warn!(
+                        bytes = reply.len(),
+                        "a DNS answer too long for TCP was dropped"
+                    );
+                    return None;
+                };
+                let mut message = length.to_be_bytes().to_vec();
+                message.extend_from_slice(&reply);
+                stream.write_all(&message).await.ok()
+            };
+            let Ok(Some(())) = tokio::time::timeout(TURN, turn).await else {
+                return;
+            };
         }
-    }
+    };
+    let _ = tokio::time::timeout(LIFETIME, queries).await;
 }
 
 #[cfg(test)]
@@ -192,6 +202,69 @@ mod tests {
         }
         assert!(dns.runs());
         tasks.iter().for_each(JoinHandle::abort);
+    }
+
+    /// A client's query: its length, then its bytes.
+    fn framed(query: &[u8]) -> Vec<u8> {
+        let mut message = u16::try_from(query.len()).unwrap().to_be_bytes().to_vec();
+        message.extend_from_slice(query);
+        message
+    }
+
+    /// A connection kept with one query just inside the idle time is closed once its time is up.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_kept_with_a_query_now_and_then_is_closed_in_time() {
+        let (server, mut client) = tokio::io::duplex(64 * 1024);
+        let answer = |query: Vec<u8>| async move { Some(query) };
+        let served = tokio::spawn(serve(server, answer));
+        let client = tokio::spawn(async move {
+            let mut reply = [0; 5];
+            loop {
+                if client.write_all(&framed(b"abc")).await.is_err()
+                    || client.read_exact(&mut reply).await.is_err()
+                {
+                    return;
+                }
+                tokio::time::sleep(IDLE - Duration::from_secs(1)).await;
+            }
+        });
+        let ended = tokio::time::timeout(LIFETIME + IDLE, served).await;
+        client.abort();
+        assert!(ended.is_ok(), "the connection was still kept");
+    }
+
+    /// A client that sends queries and never reads their replies loses its connection.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_never_reads_loses_its_connection() {
+        let (server, mut client) = tokio::io::duplex(1024);
+        let answer = |query: Vec<u8>| async move { Some(query) };
+        let served = tokio::spawn(serve(server, answer));
+        let query = framed(&[0; 500]);
+        // Replies fill the pipe; the queries go on until the server stops reading them.
+        let sender = tokio::spawn(async move { while client.write_all(&query).await.is_ok() {} });
+        let ended = tokio::time::timeout(TURN + Duration::from_secs(1), served).await;
+        sender.abort();
+        assert!(ended.is_ok(), "the connection was still kept");
+    }
+
+    /// No connection asks more than its share of queries.
+    #[tokio::test]
+    async fn a_connection_asks_at_most_its_queries() {
+        let (server, mut client) = tokio::io::duplex(64 * 1024);
+        let answer = |query: Vec<u8>| async move { Some(query) };
+        let served = tokio::spawn(serve(server, answer));
+        let asking = async {
+            let (mut answered, mut reply) = (0, [0; 5]);
+            while client.write_all(&framed(b"abc")).await.is_ok()
+                && client.read_exact(&mut reply).await.is_ok()
+            {
+                answered += 1;
+            }
+            answered
+        };
+        let answered = tokio::time::timeout(Duration::from_secs(10), asking).await;
+        served.abort();
+        assert_eq!(answered.ok(), Some(MAX_QUERIES));
     }
 
     #[test]
