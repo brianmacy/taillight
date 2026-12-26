@@ -30,7 +30,9 @@ in `/Applications/Taillight.app` unless given another path).
   Taillight's identifier.
 - On the Mach route, the extension answers only Taillight and Porthole (`ipc::READERS`), and the client talks only to
   the extension: the team alone is not enough, because it also signs programs that have nothing to do with this. A new
-  app that asks has to be added there.
+  app that asks has to be added there. A release build of the extension also asks that they be signed with the team's
+  Developer ID, not with one of its certificates for development; a development build lets those in, so that the
+  readers' own development builds still work (#38).
 - The answer is the same `Status`.
 - It has the same timeout, and the output is read as it comes.
 

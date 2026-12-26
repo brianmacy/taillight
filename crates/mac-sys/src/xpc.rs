@@ -209,8 +209,8 @@ fn serve(
     }
 }
 
-/// A code signing requirement met only by programs that Apple's Developer ID or App Store signing says are
-/// the team's, and that have one of these bundle identifiers.
+/// A code signing requirement met only by programs that a certificate from Apple says are the team's (any of its
+/// certificates, those for development too), and that have one of these bundle identifiers.
 pub fn one_of(team_id: &str, identifiers: &[&str]) -> String {
     let identifiers: Vec<String> = (identifiers.iter())
         .map(|it| format!("identifier \"{it}\""))
@@ -218,6 +218,16 @@ pub fn one_of(team_id: &str, identifiers: &[&str]) -> String {
     format!(
         "anchor apple generic and certificate leaf[subject.OU] = \"{team_id}\" and ({})",
         identifiers.join(" or ")
+    )
+}
+
+/// As [`one_of`], and only for programs signed for distribution with the team's Developer ID, not with a
+/// certificate for development (#38).
+pub fn developer_id_one_of(team_id: &str, identifiers: &[&str]) -> String {
+    // Apple's Developer ID intermediate, and the leaf of a Developer ID Application certificate.
+    format!(
+        "{} and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists",
+        one_of(team_id, identifiers)
     )
 }
 
@@ -412,6 +422,22 @@ mod tests {
         assert!(read.status.success(), "{read:?}");
         assert!(
             said.contains("com.example.a") && said.contains(" or "),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn the_developer_id_requirement_is_one_that_macos_reads() {
+        let requirement = developer_id_one_of("0000000000", &["com.example.a"]);
+        let read = std::process::Command::new("/usr/bin/csreq")
+            .arg(format!("-r={requirement}"))
+            .arg("-t")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&read.stdout).into_owned();
+        assert!(read.status.success(), "{read:?}");
+        assert!(
+            said.contains("1.2.840.113635.100.6.2.6") && said.contains("1.2.840.113635.100.6.1.13"),
             "{said}"
         );
     }

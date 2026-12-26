@@ -34,6 +34,12 @@ impl std::fmt::Debug for Changes {
 }
 
 impl Changes {
+    /// How many wait now.
+    #[cfg(test)]
+    pub fn waiters(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
+    }
+
     /// The count now, without looking or waiting.
     #[cfg(test)]
     pub fn peek(&self) -> u64 {
@@ -60,6 +66,22 @@ impl Changes {
 
     /// The count, once it is no longer `seen`, or after `wait`. At once if `seen` is `None`.
     pub fn wait(&self, seen: Option<u64>, wait: Duration) -> u64 {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        self.waited(seen, wait)
+    }
+
+    /// As [`Changes::wait`], unless `most` wait already: then `None` at once (#38).
+    pub fn wait_unless(&self, most: usize, seen: Option<u64>, wait: Duration) -> Option<u64> {
+        self.waiting
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < most).then_some(n + 1)
+            })
+            .ok()?;
+        Some(self.waited(seen, wait))
+    }
+
+    /// The wait of one already counted in `waiting`.
+    fn waited(&self, seen: Option<u64>, wait: Duration) -> u64 {
         /// One waits while it lives, also if a look panics (#38).
         struct Waits<'a>(&'a AtomicUsize);
         impl Drop for Waits<'_> {
@@ -67,7 +89,6 @@ impl Changes {
                 self.0.fetch_sub(1, Ordering::SeqCst);
             }
         }
-        self.waiting.fetch_add(1, Ordering::SeqCst);
         let _waits = Waits(&self.waiting);
         let look = self
             .look

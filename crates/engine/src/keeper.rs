@@ -17,6 +17,8 @@ use tailscale::Config;
 
 use crate::{Changes, Engine, Held, Os, lock};
 
+/// How many waits for a change there may be at once: each holds a thread, and Taillight's app has one.
+pub(crate) const MOST_WAITING: usize = 8;
 /// The pause before the second engine in a row is started, and the longest one. The first starts at once.
 const PAUSE: Duration = Duration::from_secs(30);
 const LONGEST_PAUSE: Duration = Duration::from_secs(600);
@@ -150,8 +152,15 @@ impl Keeper {
     /// Answers a message already read: it is read once, here or by the caller, and the request passed down.
     pub fn answer(&self, question: ipc::Question<Request>) -> Vec<u8> {
         if let Ok(Request::WaitForChange { seen }) = question.body {
-            let count = self.0.changes.wait(seen, ipc::WAIT_FOR_CHANGE);
-            return question.answer(&Response::Changed { count });
+            // Each wait holds a thread for its time: a few at once, and the others answered at once (#38).
+            let changes = &self.0.changes;
+            let response = match changes.wait_unless(MOST_WAITING, seen, ipc::WAIT_FOR_CHANGE) {
+                Some(count) => Response::Changed { count },
+                None => Response::Error {
+                    message: "too many waits for a change at once".into(),
+                },
+            };
+            return question.answer(&response);
         }
         let error = |message: &str| Response::Error {
             message: message.into(),

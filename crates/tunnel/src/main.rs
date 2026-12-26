@@ -113,6 +113,17 @@ impl Handler {
     }
 }
 
+/// What a program that asks for the status must be: one of [`ipc::READERS`] of the team, and in a `release` build
+/// only one signed with its Developer ID (#38). A development build also lets in the readers' own development builds,
+/// signed with the team's development certificates.
+fn readers(team: &str, release: bool) -> String {
+    if release {
+        xpc::developer_id_one_of(team, &ipc::READERS)
+    } else {
+        xpc::one_of(team, &ipc::READERS)
+    }
+}
+
 /// The Mach service, for the life of the process.
 static SERVICE: OnceLock<xpc::Listener> = OnceLock::new();
 
@@ -124,7 +135,7 @@ fn serve(handler: Handler) {
         return;
     };
     let team = name.split('.').next().unwrap_or_default();
-    let requirement = xpc::one_of(team, &ipc::READERS);
+    let requirement = readers(team, !cfg!(debug_assertions));
     let listener = xpc::listen(&name, &requirement, move |message| {
         handler.read_only(message)
     });
@@ -197,6 +208,21 @@ mod tests {
     use taillight_core::ipc::Response;
 
     use super::*;
+
+    /// A release build lets in only Developer ID signatures of the readers; a development build those of the team.
+    #[test]
+    fn only_a_release_build_asks_readers_for_developer_id() {
+        let release = readers("0000000000", true);
+        assert!(
+            release.contains("1.2.840.113635.100.6.1.13")
+                && release.contains("1.2.840.113635.100.6.2.6"),
+            "{release}"
+        );
+        assert_eq!(
+            readers("0000000000", false),
+            xpc::one_of("0000000000", &ipc::READERS)
+        );
+    }
 
     fn answer(handler: &Handler, request: &Request) -> Response {
         ipc::decode(&handler.read_only(&ipc::encode(request))).unwrap()

@@ -355,3 +355,42 @@ fn settings_applied_while_held_end_a_wait_at_once() {
     );
     keeper.stop();
 }
+
+/// Only a few waits for a change at a time: one more is answered at once, and the others still end with a change.
+#[test]
+fn one_wait_too_many_is_answered_at_once() {
+    let keeper = Arc::new(Keeper::default());
+    let seen = keeper.changes().wait(None, Duration::ZERO);
+    let wait = move |keeper: &Keeper| {
+        keeper.message(&ipc::encode(&Request::WaitForChange { seen: Some(seen) }))
+    };
+    let waiting: Vec<_> = (0..crate::keeper::MOST_WAITING)
+        .map(|_| {
+            let keeper = keeper.clone();
+            std::thread::spawn(move || wait(&keeper))
+        })
+        .collect();
+    let start = Instant::now();
+    while keeper.changes().waiters() < crate::keeper::MOST_WAITING {
+        assert!(start.elapsed() < PATIENCE, "the waits didn't begin");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let start = Instant::now();
+    let answer = ipc::decode::<Response>(&wait(&keeper)).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(matches!(answer, Response::Error { .. }), "{answer:?}");
+    keeper.changes().bump();
+    for waited in waiting {
+        let answer = ipc::decode::<Response>(&waited.join().unwrap()).unwrap();
+        assert_eq!(
+            answer,
+            Response::Changed {
+                count: seen.wrapping_add(1)
+            }
+        );
+    }
+}
