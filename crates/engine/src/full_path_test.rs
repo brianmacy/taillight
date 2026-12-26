@@ -103,8 +103,9 @@ fn packets_flow_both_ways(
     let arrived = loop {
         assert!(
             start.elapsed() < PATIENCE,
-            "no packet from the peer reached macOS: {sent} sent, {others} other packets came out; {}",
-            what_the_engine_sees(engine)
+            "no packet from the peer reached macOS: {sent} sent, {others} other packets came out; {}; {}",
+            what_the_engine_sees(engine),
+            what_the_peer_sees(peer_runtime, peer)
         );
         peer_runtime.block_on(socket.send_to(mac_at, word)).unwrap();
         sent += 1;
@@ -149,6 +150,57 @@ fn what_the_engine_sees(engine: &Engine) -> String {
         status.problem,
         peers.join("; ")
     )
+}
+
+/// The peer's own view, for a failure's message: whether control has registered it, the peers in its netmap with
+/// what it knows of the way to each, the path it sends to each by, and the packets its dataplane dropped. Each
+/// question waits at most 2 s, since a peer that has no netmap yet doesn't answer for its peers.
+fn what_the_peer_sees(runtime: &tokio::runtime::Runtime, peer: &TestNode) -> String {
+    let ask = Duration::from_secs(2);
+    runtime.block_on(async {
+        let registered = match tokio::time::timeout(
+            ask,
+            peer.runtime.ask(ts_runtime::ControlConnection),
+        )
+        .await
+        {
+            Ok(Ok(connection)) => format!("{}", connection.is_some()),
+            Ok(Err(e)) => format!("unknown ({e})"),
+            Err(_) => "no answer".into(),
+        };
+        let peers = match tokio::time::timeout(ask, peer.runtime.ask(ts_runtime::AllPeers)).await {
+            Ok(Ok(nodes)) => nodes
+                .iter()
+                .map(|n| {
+                    format!(
+                        "{} {} at {:?} region {:?} disco {}",
+                        n.hostname,
+                        n.node_key,
+                        n.underlay_addresses,
+                        n.derp_region,
+                        n.disco_key.is_some()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+            Ok(Err(e)) => format!("unknown ({e})"),
+            Err(_) => "no answer: no netmap yet".into(),
+        };
+        let paths = match tokio::time::timeout(ask, peer.runtime.ask(ts_runtime::PeerPaths)).await {
+            Ok(Ok(paths)) => format!("{paths:?}"),
+            Ok(Err(e)) => format!("unknown ({e})"),
+            Err(_) => "no answer".into(),
+        };
+        let dropped =
+            match tokio::time::timeout(ask, peer.runtime.ask(ts_runtime::DroppedPackets)).await {
+                Ok(Ok((dropped,))) => format!("{dropped:?}"),
+                Ok(Err(e)) => format!("unknown ({e})"),
+                Err(_) => "no answer".into(),
+            };
+        format!(
+            "the peer: registered {registered}, peers [{peers}], paths {paths}, dropped {dropped}"
+        )
+    })
 }
 
 /// A tailnet on this machine: control, a peer, and the engine's keys, written where it keeps them, so that control can
