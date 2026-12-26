@@ -49,8 +49,10 @@ const STAGGER: Duration = Duration::from_millis(200);
 const RESEND: Duration = Duration::from_secs(1);
 /// How long a resolver that didn't answer is asked after the others of its route.
 const FAILING_FOR: Duration = Duration::from_secs(60);
-/// The most queries answered at once; more are dropped, and macOS asks again.
+/// The most forwarded queries at once; more are answered SERVFAIL at once.
 const MAX_IN_FLIGHT: usize = 256;
+/// The most of them that may wait on one route's resolvers: one that never answers leaves room for the others (#38).
+const MAX_PER_ROUTE: usize = MAX_IN_FLIGHT / 2;
 /// The source ports of queries sent through the tunnel: below macOS's ephemeral ports, so they
 /// never meet a flow of its own.
 pub(crate) const PORTS: RangeInclusive<u16> = 40000..=49151;
@@ -76,12 +78,33 @@ pub struct View {
 
 type Waiting = HashMap<u16, (SocketAddr, oneshot::Sender<Vec<u8>>)>;
 
+/// A query's place among those in flight, given back when it is dropped.
+struct Waits<'a> {
+    dns: &'a Dns,
+    route: Vec<Resolver>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        let mut per_route = lock(&self.dns.per_route);
+        if let Some(at) = per_route.iter().position(|(r, _)| *r == self.route) {
+            per_route[at].1 -= 1;
+            if per_route[at].1 == 0 {
+                per_route.swap_remove(at);
+            }
+        }
+    }
+}
+
 /// The engine's DNS.
 pub struct Dns {
     view: Mutex<Arc<View>>,
     waiting: Watched<Waiting>,
     next_port: AtomicU16,
     in_flight: Arc<Semaphore>,
+    /// How many queries wait on each route's resolvers.
+    per_route: Mutex<Vec<(Vec<Resolver>, usize)>>,
     /// Resolvers that didn't answer, and when: they are asked last for [`FAILING_FOR`].
     failing: Mutex<Vec<(Resolver, Instant)>>,
     /// The resolvers asked over HTTPS.
@@ -129,6 +152,7 @@ impl Default for Dns {
             waiting: Watched::default(),
             next_port: AtomicU16::new(*PORTS.start()),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            per_route: Mutex::default(),
             failing: Mutex::default(),
             doh: Doh::default(),
         }
@@ -189,12 +213,6 @@ impl Dns {
             Answer::Reply(bytes) => bytes,
             Answer::Drop => return None,
             Answer::Forward(name) => {
-                // Only forwarded queries wait on resolvers, so only they count: the tailnet's own names are answered
-                // while a resolver that doesn't is asked too often.
-                let Ok(_permit) = self.in_flight.clone().try_acquire_owned() else {
-                    tracing::warn!("too many DNS queries at once; one was dropped");
-                    return None;
-                };
                 let upstream = if view.tailnet.is_resolvers_name(&name) {
                     Upstream::Resolvers(&view.exit_node_resolvers)
                 } else {
@@ -203,6 +221,14 @@ impl Dns {
                 };
                 let forwarded = match upstream {
                     Upstream::Resolvers(resolvers) => {
+                        // Only forwarded queries wait on resolvers, so only they count: the tailnet's own names are
+                        // answered while a resolver that doesn't is asked too often, and so are other routes'.
+                        let Some(_waits) = self.wait_on(resolvers) else {
+                            tracing::warn!(
+                                "too many DNS queries at once; one was answered SERVFAIL"
+                            );
+                            return reply_bytes(magic_dns::failure(query));
+                        };
                         self.forward(&view, resolvers, query, send, over_tcp).await
                     }
                     Upstream::Nowhere => None,
@@ -214,6 +240,22 @@ impl Dns {
             }
         };
         Some(reply)
+    }
+
+    /// A place among the queries in flight for one to `route`, if there is room for it in all and in that route's share.
+    fn wait_on(&self, route: &[Resolver]) -> Option<Waits<'_>> {
+        let permit = self.in_flight.clone().try_acquire_owned().ok()?;
+        let mut per_route = lock(&self.per_route);
+        match per_route.iter_mut().find(|(r, _)| r == route) {
+            Some((_, count)) if *count >= MAX_PER_ROUTE => return None,
+            Some((_, count)) => *count += 1,
+            None => per_route.push((route.to_vec(), 1)),
+        }
+        Some(Waits {
+            dns: self,
+            route: route.to_vec(),
+            _permit: permit,
+        })
     }
 
     /// Asks `resolver`, through the tunnel, for the root's name servers: the probe through the exit node
@@ -1102,7 +1144,7 @@ mod tests {
         let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let dns = Arc::new(Dns::default());
         dns.set_view(view(corp(silent.local_addr().unwrap()), Routes::default()));
-        let waiting: Vec<_> = (0..MAX_IN_FLIGHT)
+        let waiting: Vec<_> = (0..MAX_PER_ROUTE)
             .map(|_| {
                 let dns = dns.clone();
                 tokio::spawn(async move {
@@ -1111,7 +1153,7 @@ mod tests {
                 })
             })
             .collect();
-        while dns.in_flight.available_permits() > 0 {
+        while dns.in_flight.available_permits() > MAX_IN_FLIGHT - MAX_PER_ROUTE {
             tokio::task::yield_now().await;
         }
         let local = dns
@@ -1124,11 +1166,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read(&local).3, Some(Ipv4Addr::new(100, 64, 0, 2)));
-        assert!(
-            dns.answer(&no_tunnel, &query("other.corp.example"), false)
-                .await
-                .is_none(),
-            "one forwarded query too many is dropped"
+        waiting.iter().for_each(|task| task.abort());
+    }
+
+    /// While a resolver that never answers has all the queries one program sends it, another route's resolver still
+    /// gets its queries, and one query too many for the silent one is answered SERVFAIL at once.
+    #[tokio::test]
+    async fn a_silent_resolver_leaves_room_for_one_that_answers() {
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (answering, _) = resolver(1, false, false).await;
+        let mut tailnet = corp(silent.local_addr().unwrap());
+        tailnet
+            .routes
+            .insert("other.example".into(), vec![Resolver::Plain(answering)]);
+        let dns = Arc::new(Dns::default());
+        dns.set_view(view(tailnet, Routes::default()));
+        let waiting: Vec<_> = (0..MAX_IN_FLIGHT)
+            .map(|_| {
+                let dns = dns.clone();
+                tokio::spawn(async move {
+                    dns.answer(&no_tunnel, &query("host.corp.example"), false)
+                        .await
+                })
+            })
+            .collect();
+        // On this one thread, each query runs until it waits before the test goes on.
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        let at_once = tokio::time::timeout(
+            Duration::from_secs(1),
+            dns.answer(&no_tunnel, &query("more.corp.example"), false),
+        )
+        .await;
+        let failed = at_once
+            .ok()
+            .flatten()
+            .map(|reply| Packet::parse(&reply).unwrap().rcode());
+        assert_eq!(failed, Some(simple_dns::RCODE::ServerFailure));
+        let other = dns
+            .answer(&no_tunnel, &query("host.other.example"), false)
+            .await;
+        let answered = other.map(|reply| Packet::parse(&reply).unwrap().answers.len());
+        assert_eq!(
+            answered,
+            Some(1),
+            "the other route's resolver was not asked"
         );
         waiting.iter().for_each(|task| task.abort());
     }
