@@ -99,12 +99,15 @@ fn packets_flow_both_ways(
 
     // Tailnet to macOS.
     let start = Instant::now();
+    let (mut sent, mut others) = (0, 0);
     let arrived = loop {
         assert!(
             start.elapsed() < PATIENCE,
-            "no packet from the peer reached macOS"
+            "no packet from the peer reached macOS: {sent} sent, {others} other packets came out; {}",
+            what_the_engine_sees(engine)
         );
         peer_runtime.block_on(socket.send_to(mac_at, word)).unwrap();
+        sent += 1;
         let Ok(packet) = from_tailnet.recv_timeout(Duration::from_secs(1)) else {
             continue;
         };
@@ -113,6 +116,7 @@ fn packets_flow_both_ways(
         {
             break (datagram.src, datagram.dst);
         }
+        others += 1;
     };
     assert_eq!(arrived, (peer_at, mac_at));
 
@@ -124,6 +128,27 @@ fn packets_flow_both_ways(
         .expect("macOS's packet reached the peer")
         .unwrap();
     assert_eq!((from, payload.as_ref()), (mac_at, &b"reply"[..]));
+}
+
+/// The engine's state and its peers, with the way to each, for a failure's message.
+fn what_the_engine_sees(engine: &Engine) -> String {
+    let status = engine.status();
+    let peers: Vec<String> = status
+        .peers
+        .iter()
+        .map(|p| {
+            format!(
+                "{} online {} direct {:?} relay {:?}",
+                p.dns_name, p.online, p.cur_addr, p.relay
+            )
+        })
+        .collect();
+    format!(
+        "state {:?} ({}), peers [{}]",
+        status.state,
+        status.problem,
+        peers.join("; ")
+    )
 }
 
 /// A tailnet on this machine: control, a peer, and the engine's keys, written where it keeps them, so that control can
