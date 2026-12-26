@@ -19,6 +19,12 @@ No worse than Tailscale's own app on the same path: round trip, time to a direct
 Run it with Taillight connected, then with Tailscale's own app connected and `io.tailscale.ipn.macsys.network-extension` as
 `PROCESS`, on the same Mac, network and peer, one right after the other.
 
+`package/measure-exit.sh DOWN_URL UP_URL PING_HOST [PROCESS]` does the same through an exit node that is already on, to
+hosts outside the tailnet (brianmacy/taillight#32): the round trip to `PING_HOST` idle and during a download (median and
+95%, lost pings counted), three downloads of `DOWN_URL` and three uploads of 100 MB to `UP_URL` (each speed and the
+median), and the tunnel's processor time over the whole run and its largest memory. It changes no setting. `TRIES`,
+`UP_BYTES`, `LOADED` and `MAX_TIME` change how much it does. The fail-over time is live test L1's.
+
 ## Measurements
 
 The MacBook on Wi-Fi; the peer is a NAS on another subnet of the same house, reached directly over UDP through the router.
