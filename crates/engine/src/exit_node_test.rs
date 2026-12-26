@@ -421,8 +421,12 @@ fn stops_forwarding_and_comes_back() {
             back.elapsed(),
             setup.status().exit_node
         );
+        // Asked twice: the nodes reach each other over this machine's loopback, where the kernel drops datagrams
+        // when other work floods it ("dlil_input_async lo0 burst limit 8192 exceeded" in its log), and one packet
+        // dropped there is not traffic lost by the engine (#37). Lost twice in a row is.
         assert!(
-            setup.reaches_the_internet(b"meanwhile"),
+            setup.reaches_the_internet(b"meanwhile")
+                || setup.reaches_the_internet(b"meanwhile, again"),
             "lost while waiting to fail back"
         );
         std::thread::sleep(Duration::from_secs(1));
