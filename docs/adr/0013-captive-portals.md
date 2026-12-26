@@ -110,7 +110,11 @@ The last sentence goes once the live test below shows that macOS ends them.
   Then `block` and the exit node come back at once. **Block always wins.**
 - **Never remembered:** a window lives only in the running tunnel's memory. It isn't saved anywhere, so a restarted
   tunnel starts without one.
-- **No extension:** another 5 minutes needs a new window, with a new confirmation.
+- **No extension:** another 5 minutes needs a new window, with a new confirmation. Asking while one is open leaves
+  its end where it is.
+- **Without a portal found:** a window still opens, as the check can miss a portal, but only once every 30 minutes
+  (`UNCONFIRMED_EVERY`), so that asking again and again can't keep `block` off. A portal that the last check found
+  gets a window whenever it is asked for (#38).
 - **How it shows while open:**
   - **Icon and menu:** the icon shows *Direct*, and the menu says "Signing in to this network: 4:12 left" with
     *End Sign-In*.

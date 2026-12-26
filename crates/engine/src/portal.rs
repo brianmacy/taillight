@@ -9,6 +9,7 @@ use std::{
     hash::{BuildHasher, RandomState},
     net::{IpAddr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 
 use taillight_core::{
@@ -26,6 +27,10 @@ use taillight_core::Settings;
 
 use crate::{Phase, Shared, failover::Choice, lock};
 
+/// How long after a window that opened with no portal found another may: a portal the check misses still gets one,
+/// but asking again and again doesn't keep `block` off (#38).
+pub(crate) const UNCONFIRMED_EVERY: Duration = Duration::from_secs(30 * 60);
+
 /// What is known of a portal on this network, and the user's window to sign in to it.
 #[derive(Debug, Default)]
 pub(crate) struct Portal {
@@ -33,6 +38,8 @@ pub(crate) struct Portal {
     pub(crate) found: Option<CaptivePortal>,
     /// Until when the window is open.
     window_until: Option<Instant>,
+    /// When the last window opened with no portal found.
+    unconfirmed_at: Option<Instant>,
     /// When the check last ran by itself.
     checked_at: Option<Instant>,
     /// How the last check the user asked for went.
@@ -50,6 +57,28 @@ impl Portal {
         self.window_until
             .filter(|&until| now < until)
             .map(|until| until.duration_since(now).as_secs())
+    }
+
+    /// Opens a window at `now`, or says why not; returns whether it opened one. One already open keeps its end.
+    pub(crate) fn open(&mut self, now: Instant) -> Result<bool, String> {
+        if self.window_open(now) {
+            return Ok(false);
+        }
+        if self.found != Some(CaptivePortal::Found) {
+            if let Some(next) = self
+                .unconfirmed_at
+                .map(|at| at + UNCONFIRMED_EVERY)
+                .filter(|&next| now < next)
+            {
+                let minutes = next.duration_since(now).as_secs().div_ceil(60);
+                return Err(format!(
+                    "no captive portal was found on this network; another window can open in {minutes} min"
+                ));
+            }
+            self.unconfirmed_at = Some(now);
+        }
+        self.window_until = Some(now + portal::WINDOW);
+        Ok(true)
     }
 
     /// Ends the window, if one is open; returns whether one was.
@@ -86,7 +115,9 @@ pub(crate) fn open_window(shared: &Shared) -> Result<(), String> {
     if *shared.phase.borrow() != Phase::Running {
         return Err("Taillight hasn't connected yet".into());
     }
-    lock(&shared.portal).window_until = Some(Instant::now() + portal::WINDOW);
+    if !lock(&shared.portal).open(Instant::now())? {
+        return Ok(());
+    }
     tracing::warn!(
         minutes = portal::WINDOW.as_secs() / 60,
         "the user opened a window to sign in to this network: traffic goes directly meanwhile"
@@ -365,6 +396,44 @@ pub(crate) fn start_check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window opens once with no portal found, not again until the cool-down is over, and always with one found;
+    /// asking again while it is open never moves its end.
+    #[test]
+    fn a_window_without_a_portal_found_opens_once_per_cool_down_and_none_is_extended() {
+        let start = Instant::now();
+        let mut portal = Portal::default();
+        assert_eq!(portal.open(start), Ok(true));
+        let ends = portal.window_left(start);
+        let later = start + Duration::from_secs(4 * 60);
+        assert_eq!(portal.open(later), Ok(false));
+        assert_eq!(
+            portal.window_left(start),
+            ends,
+            "asking again moved the window's end"
+        );
+
+        let after = start + portal::WINDOW + Duration::from_secs(1);
+        assert!(!portal.window_open(after));
+        let refused = portal.open(after).unwrap_err();
+        assert!(refused.contains("no captive portal was found"), "{refused}");
+        assert!(!portal.window_open(after));
+
+        portal.found = Some(CaptivePortal::Found);
+        assert_eq!(portal.open(after), Ok(true), "a portal found gets a window");
+        portal.end_window("signed in");
+        portal.found = None;
+        assert!(
+            portal
+                .open(start + UNCONFIRMED_EVERY - Duration::from_secs(1))
+                .is_err()
+        );
+        assert_eq!(
+            portal.open(start + UNCONFIRMED_EVERY),
+            Ok(true),
+            "the cool-down is over"
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_window_ends_by_itself() {

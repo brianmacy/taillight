@@ -561,7 +561,19 @@ fn window_goes_direct() {
     }
     let status = setup.status();
     assert!(!status.blocking);
-    assert!(status.portal_window_left.is_some_and(|left| left > 200));
+    let left = status.portal_window_left.unwrap();
+    assert!(left > 200);
+    // Asked again, it stays as it was (#38).
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        setup.ask(&Request::PortalWindow { open: true }),
+        Response::Ok
+    );
+    let left_after = setup.status().portal_window_left.unwrap();
+    assert!(
+        left_after < left,
+        "the window was made longer: {left} s, then {left_after} s"
+    );
 
     setup.engine.sleep();
     let start = Instant::now();
@@ -569,6 +581,12 @@ fn window_goes_direct() {
         assert!(start.elapsed() < PATIENCE, "block didn't come back");
         std::thread::sleep(Duration::from_millis(200));
     }
+    assert_eq!(setup.status().portal_window_left, None);
+    // No portal was found, so no second window opens yet.
+    assert!(matches!(
+        setup.ask(&Request::PortalWindow { open: true }),
+        Response::Error { .. }
+    ));
     assert_eq!(setup.status().portal_window_left, None);
     setup.engine.wake();
     setup.engine.stop();
