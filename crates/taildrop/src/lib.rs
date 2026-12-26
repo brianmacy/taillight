@@ -109,6 +109,19 @@ impl Held<'_> {
         *reserved = (*reserved - self.holds) + holds;
         self.holds = holds;
     }
+
+    /// Holds up to `most` bytes more, of what `room` says is free and no other file holds; returns how many. One step
+    /// under the lock, so that files coming at once never get the same room.
+    fn grow(&mut self, room: &Room, most: u64) -> Result<u64, String> {
+        let mut reserved = self
+            .reserved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let more = room()?.saturating_sub(*reserved).min(most);
+        *reserved += more;
+        self.holds += more;
+        Ok(more)
+    }
 }
 
 impl Drop for Held<'_> {
@@ -235,7 +248,16 @@ impl Server {
     async fn take(&self, name: &str, body: Incoming) -> Result<(PathBuf, u64), Refused> {
         // Before anything is stored, if the sender says how much it is.
         let announced = hyper::body::Body::size_hint(&body).lower();
-        if announced > (self.room)().map_err(Refused::NoRoom)? {
+        let free = {
+            let reserved = self
+                .reserved
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (self.room)()
+                .map_err(Refused::NoRoom)?
+                .saturating_sub(*reserved)
+        };
+        if announced > free {
             return Err(Refused::no_room());
         }
         tokio::time::timeout(FILE_WAIT, self.store(name, body))
@@ -274,15 +296,9 @@ impl Server {
             if let Ok(data) = frame.into_data() {
                 let length = data.len() as u64;
                 if bytes + length > granted {
-                    let reserved = *self
-                        .reserved
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let free = (self.room)()
-                        .map_err(Refused::NoRoom)?
-                        .saturating_sub(reserved);
-                    granted += free.min(ROOM_FOR);
-                    held.set(held.holds + free.min(ROOM_FOR));
+                    granted += held
+                        .grow(self.room.as_ref(), ROOM_FOR)
+                        .map_err(Refused::NoRoom)?;
                     if bytes + length > granted {
                         return Err(Refused::no_room());
                     }
@@ -684,9 +700,67 @@ mod tests {
         let mut second = start("second.txt").await;
         let refused = answer(&mut second).await;
         assert!(refused.starts_with("HTTP/1.1 507"), "{refused}");
+        // One that says it is 60 bytes is refused before it sends them.
+        let mut announced = TcpStream::connect(address).await.unwrap();
+        announced
+            .write_all(b"PUT /v0/put/third.txt HTTP/1.1\r\nHost: x\r\nContent-Length: 60\r\n\r\n")
+            .await
+            .unwrap();
+        let refused = answer(&mut announced).await;
+        assert!(refused.starts_with("HTTP/1.1 507"), "{refused}");
         first.write_all(b"0\r\n\r\n").await.unwrap();
         let taken = answer(&mut first).await;
         assert!(taken.starts_with("HTTP/1.1 200"), "{taken}");
+    }
+
+    /// Files that come at once on several threads, each asking for room while the others do, still get only the room
+    /// there is: one of them, and the others are refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn files_that_ask_for_room_together_never_get_the_same() {
+        const FILES: usize = 4;
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let address = listener.local_addr().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let accept = move || {
+            let listener = listener.clone();
+            async move { listener.accept().await.map_err(|e| e.to_string()) }
+        };
+        // Slow to say, so that the files would all be inside it together.
+        let room = || {
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(100)
+        };
+        tokio::spawn(serve_from(
+            accept,
+            folder.path().to_owned(),
+            Arc::new(|_| Some(phone("phone"))),
+            Arc::new(|_| {}),
+            Arc::new(room),
+        ));
+        async fn one(address: SocketAddr, i: usize) -> Option<String> {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let head = format!(
+                "PUT /v0/put/{i}.txt HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3c\r\n{}\r\n",
+                "a".repeat(60)
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            let mut answer = vec![0; 512];
+            let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut answer)).await;
+            // The one that has room waits for the rest of its file.
+            read.ok()
+                .map(|n| String::from_utf8_lossy(&answer[..n.unwrap()]).into_owned())
+        }
+        let tasks: Vec<_> = (0..FILES).map(|i| tokio::spawn(one(address, i))).collect();
+        let mut answers = Vec::new();
+        for task in tasks {
+            answers.push(task.await.unwrap());
+        }
+        let refused = answers
+            .iter()
+            .flatten()
+            .filter(|a| a.starts_with("HTTP/1.1 507"))
+            .count();
+        assert_eq!(refused, FILES - 1, "{answers:?}");
     }
 
     fn files(dir: &Path) -> Vec<String> {
