@@ -282,8 +282,6 @@ fn no_copy<P: OwnedPacket>(packet: P) -> Retained<NSData> {
     }
 }
 
-/// The packets as macOS takes them, each `NSData` over the packet's own buffer, with their families; and how many were
-/// left out as not IP.
 /// Writes `count` packets with `write`, which says whether macOS took the ones it is given. If it refuses the batch, each
 /// is written alone, so that one packet it won't take doesn't lose the others (#35); returns those it refused. macOS
 /// doesn't say whether it took a part of a batch it refused: a packet of it may arrive twice, which TCP and DNS bear,
@@ -298,6 +296,8 @@ fn write_or_each(count: usize, mut write: impl FnMut(Range<usize>) -> bool) -> V
     (0..count).filter(|&i| !write(i..i + 1)).collect()
 }
 
+/// The packets as macOS takes them, each `NSData` over the packet's own buffer, with their families; and how many were
+/// left out as not IP.
 fn for_macos<P: OwnedPacket>(
     packets: Vec<P>,
 ) -> (Vec<Retained<NSData>>, Vec<Retained<NSNumber>>, usize) {

@@ -53,7 +53,7 @@ Check it on one Mac:
 ```
 
 It prints the company's defaults, or why they are not used. Taillight takes a changed profile within a minute while its menu bar
-app runs. Each person still signs in.
+app runs, the folder for received files included. Each person still signs in.
 
 macOS accepts the part that approves the system extension only from an MDM. To try the defaults on a Mac without one, delete that
 part from your copy, open the file and install it in System Settings.
