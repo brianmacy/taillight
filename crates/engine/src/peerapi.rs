@@ -84,50 +84,72 @@ impl PeerApi {
         let channel = &stack.channel;
         let mut tasks = Vec::new();
         let stop = |tasks: Vec<JoinHandle<()>>| tasks.iter().for_each(JoinHandle::abort);
+        // One server for every address, so that its limits count a sender's connections to all of them (#38).
+        let (connected, connections) = tokio::sync::mpsc::channel(1);
         for ip in &ips {
             let listener = match channel.tcp_listen(SocketAddr::new(*ip, port)).await {
-                Ok(listener) => Arc::new(listener),
+                Ok(listener) => listener,
                 Err(e) => {
                     stop(tasks);
                     return Err(format!("the PeerAPI on {ip} port {port}: {e}"));
                 }
             };
-            let accept = move || {
-                let listener = listener.clone();
-                async move {
-                    let stream = listener.accept().await.map_err(|e| e.to_string())?;
-                    let peer = stream.remote_addr();
-                    Ok((stream, peer))
-                }
-            };
-            let received: Arc<OnReceived> = Arc::new({
-                let (inbox, on_arrival) = (inbox.clone(), on_arrival.clone());
-                move |file: Received| {
-                    arrived(&inbox, file);
-                    if let Some(on_arrival) = &*lock(&on_arrival) {
-                        on_arrival();
-                    }
-                }
-            });
-            let room: Arc<Room> = Arc::new({
-                let (inbox, folder) = (inbox.clone(), folder.clone());
-                move || {
-                    if lock(&inbox).len() >= MOST_WAITING {
-                        return Err("too many files wait to be taken".into());
-                    }
-                    let sizes = sizes(&folder).map_err(|e| format!("the folder's size: {e}"))?;
-                    Ok(room(sizes))
-                }
-            });
-            let (folder, senders) = (folder.clone(), senders.clone());
+            let connected = connected.clone();
             tasks.push(tokio::spawn(async move {
+                loop {
+                    let accepted =
+                        listener
+                            .accept()
+                            .await
+                            .map_err(|e| e.to_string())
+                            .map(|stream| {
+                                let peer = stream.remote_addr();
+                                (stream, peer)
+                            });
+                    let failed = accepted.is_err();
+                    if connected.send(accepted).await.is_err() || failed {
+                        return;
+                    }
+                }
+            }));
+        }
+        let connections = Arc::new(tokio::sync::Mutex::new(connections));
+        let accept = move || {
+            let connections = connections.clone();
+            async move {
+                let next = connections.lock().await.recv().await;
+                next.unwrap_or_else(|| Err("the PeerAPI's listeners stopped".into()))
+            }
+        };
+        let received: Arc<OnReceived> = Arc::new({
+            let (inbox, on_arrival) = (inbox.clone(), on_arrival.clone());
+            move |file: Received| {
+                arrived(&inbox, file);
+                if let Some(on_arrival) = &*lock(&on_arrival) {
+                    on_arrival();
+                }
+            }
+        });
+        let room: Arc<Room> = Arc::new({
+            let (inbox, folder) = (inbox.clone(), folder.clone());
+            move || {
+                if lock(&inbox).len() >= MOST_WAITING {
+                    return Err("too many files wait to be taken".into());
+                }
+                let sizes = sizes(&folder).map_err(|e| format!("the folder's size: {e}"))?;
+                Ok(room(sizes))
+            }
+        });
+        tasks.push(tokio::spawn({
+            let folder = folder.clone();
+            async move {
                 if let Err(e) =
                     taillight_taildrop::serve_from(accept, folder, senders, received, room).await
                 {
                     tracing::warn!(error = %e, "the PeerAPI stopped");
                 }
-            }));
-        }
+            }
+        }));
         Ok(PeerApi {
             port,
             ips,
@@ -309,15 +331,32 @@ mod tests {
         netsock::TcpStream,
     };
 
+    use taillight_taildrop::Sender;
+
     use super::*;
 
     const ME: [u8; 4] = [100, 64, 0, 1];
     const PHONE: [u8; 4] = [100, 64, 0, 2];
+    const ME_V6: [u16; 8] = [0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1];
+    const PHONE_V6: [u16; 8] = [0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 2];
     const PORT: u16 = 51000;
 
     /// A phone on a second stack whose packets go only to the PeerAPI's `take`, and back: nothing of
     /// macOS is in between.
     async fn phone_and_peerapi(folder: &Path) -> (Arc<PeerApi>, TcpStream, Vec<JoinHandle<()>>) {
+        let (api, channel, tasks) = phone_on_both(folder).await;
+        let stream = channel
+            .tcp_connect(
+                SocketAddr::from((PHONE, 40000)),
+                SocketAddr::from((ME, PORT)),
+            )
+            .await
+            .unwrap();
+        (api, stream, tasks)
+    }
+
+    /// The phone, on IPv4 and IPv6, and the PeerAPI on both: the phone's stack, to connect from.
+    async fn phone_on_both(folder: &Path) -> (Arc<PeerApi>, netcore::Channel, Vec<JoinHandle<()>>) {
         let (mut phone, pipe) = ts_netstack_smoltcp::piped(netcore::Config::default());
         let channel = phone.command_channel();
         let ts_netstack_smoltcp::WakingPipe {
@@ -325,13 +364,22 @@ mod tests {
             tx: to_phone,
         } = pipe;
         let mut tasks = vec![tokio::spawn(async move { phone.run_tokio().await })];
-        channel.set_ips([IpAddr::from(PHONE)]).await.unwrap();
-        let senders: Arc<Senders> =
-            Arc::new(|from: IpAddr| (from == IpAddr::from(PHONE)).then(|| "phone".to_string()));
+        channel
+            .set_ips([IpAddr::from(PHONE), IpAddr::from(PHONE_V6)])
+            .await
+            .unwrap();
+        let senders: Arc<Senders> = Arc::new(|from: IpAddr| {
+            [IpAddr::from(PHONE), IpAddr::from(PHONE_V6)]
+                .contains(&from)
+                .then(|| Sender {
+                    key: "phone's key".into(),
+                    name: "phone".into(),
+                })
+        });
         let out = move |packet: Vec<u8>| to_phone.send(&packet);
         let api = Arc::new(
             PeerApi::start(
-                vec![IpAddr::from(ME)],
+                vec![IpAddr::from(ME), IpAddr::from(ME_V6)],
                 PORT,
                 folder.to_path_buf(),
                 senders,
@@ -347,14 +395,46 @@ mod tests {
                 assert!(taker.take(&packet), "the phone sent only to the PeerAPI");
             }
         }));
-        let stream = channel
-            .tcp_connect(
-                SocketAddr::from((PHONE, 40000)),
+        (api, channel, tasks)
+    }
+
+    /// A device's connections to both of the PeerAPI's addresses count together.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sender_has_one_share_of_connections_on_both_addresses() {
+        let folder = tempfile::tempdir().unwrap();
+        let (_api, channel, tasks) = phone_on_both(folder.path()).await;
+        let ask = async |from: SocketAddr, to: SocketAddr| {
+            let mut stream = channel.tcp_connect(from, to).await.ok()?;
+            stream
+                .write_all(b"GET /v0/put/a.txt HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .ok()?;
+            let mut answer = vec![0; 512];
+            let read = tokio::time::timeout(
+                Duration::from_secs(5),
+                AsyncReadExt::read(&mut stream, &mut answer),
+            );
+            let n = read.await.ok()?.ok()?;
+            (n > 0).then_some(stream)
+        };
+        let mut open = Vec::new();
+        for i in 0..taillight_taildrop::PER_SENDER as u16 {
+            let place = ask(
+                SocketAddr::from((PHONE, 40000 + i)),
                 SocketAddr::from((ME, PORT)),
-            )
-            .await
-            .unwrap();
-        (api, stream, tasks)
+            );
+            open.push(place.await.expect("a place"));
+        }
+        let over_v6 = ask(
+            SocketAddr::from((PHONE_V6, 41000)),
+            SocketAddr::from((ME_V6, PORT)),
+        );
+        assert!(
+            over_v6.await.is_none(),
+            "one more than its share, over IPv6"
+        );
+        drop(open);
+        tasks.iter().for_each(JoinHandle::abort);
     }
 
     async fn put(stream: &mut TcpStream, name: &str, body: &[u8]) -> String {

@@ -1324,13 +1324,16 @@ fn peerapi_port() -> u16 {
 }
 
 /// The name of the peer at `from`, if it may send this Mac files: the same user's, untagged.
-fn may_send(status: &Status, from: IpAddr) -> Option<String> {
+fn may_send(status: &Status, from: IpAddr) -> Option<taillight_taildrop::Sender> {
     let me = status.this_device.as_ref()?;
     let peer = status
         .peers
         .iter()
         .find(|peer| IpAddr::V4(peer.ipv4) == from || IpAddr::V6(peer.ipv6) == from)?;
-    taillight_core::taildrop::may_send(peer, me).then(|| peer.name.clone())
+    taillight_core::taildrop::may_send(peer, me).then(|| taillight_taildrop::Sender {
+        key: peer.key.clone(),
+        name: peer.name.clone(),
+    })
 }
 
 /// Logs the traffic's counts every few seconds while there is traffic, to see where a slow transfer waits.

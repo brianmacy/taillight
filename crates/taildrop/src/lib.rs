@@ -8,7 +8,7 @@ use std::{
     convert::Infallible,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -40,7 +40,7 @@ const CHUNK: usize = 256 * 1024;
 const CONNECTIONS: usize = 32;
 const STRANGERS: usize = 4;
 /// How many of [`CONNECTIONS`] one device may have, so that none keeps the others out.
-const PER_SENDER: usize = 8;
+pub const PER_SENDER: usize = 8;
 /// How long a sender may take over a request's head.
 const HEAD_WAIT: Duration = Duration::from_secs(15);
 /// The slowest a file may come: this much in each stretch of this long, except the last. A sender that sends a byte
@@ -53,6 +53,8 @@ const WRITE_BATCH: usize = 1 << 20;
 const FILE_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 /// How much is stored before the room is looked at again: other files and programs fill the disk meanwhile.
 const ROOM_FOR: u64 = 64 << 20;
+/// How much of what was written may not be in the file yet: what Tokio's file is still writing.
+const IN_WRITING: u64 = 2 << 20;
 
 /// A file that arrived whole.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,7 +68,16 @@ pub struct Received {
 }
 
 /// The name of the device at an address, if it may send files to this Mac.
-pub type Senders = dyn Fn(IpAddr) -> Option<String> + Send + Sync;
+pub type Senders = dyn Fn(IpAddr) -> Option<Sender> + Send + Sync;
+
+/// A device that may send files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sender {
+    /// What tells it apart from every other device, such as its node key: its places are counted by it.
+    pub key: String,
+    /// Its name, for the user.
+    pub name: String,
+}
 /// Told of each file that arrived.
 pub type OnReceived = dyn Fn(Received) + Send + Sync;
 /// How many more bytes may be stored now, or why no file may come at all.
@@ -78,6 +89,32 @@ struct Server {
     senders: Arc<Senders>,
     received: Arc<OnReceived>,
     room: Arc<Room>,
+    /// The room given to files still coming that isn't in their partial files yet: [`Room`] doesn't see it.
+    reserved: Mutex<u64>,
+}
+
+/// The room a file holds, as part of [`Server::reserved`]; given back when it is dropped.
+struct Held<'a> {
+    reserved: &'a Mutex<u64>,
+    holds: u64,
+}
+
+impl Held<'_> {
+    /// Holds `holds` bytes from now on.
+    fn set(&mut self, holds: u64) {
+        let mut reserved = self
+            .reserved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *reserved = (*reserved - self.holds) + holds;
+        self.holds = holds;
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.set(0);
+    }
 }
 
 /// Takes files on `listener` into `folder` until the task is dropped.
@@ -117,6 +154,7 @@ where
         senders,
         received,
         room,
+        reserved: Mutex::new(0),
     });
     let (known, strangers) = (
         Arc::new(Semaphore::new(CONNECTIONS)),
@@ -130,7 +168,7 @@ where
             Some(sender) => {
                 each.retain(|_, places| places.available_permits() < PER_SENDER);
                 let own = each
-                    .entry(sender)
+                    .entry(sender.key)
                     .or_insert_with(|| Arc::new(Semaphore::new(PER_SENDER)));
                 (&known, Some(own.clone()))
             }
@@ -180,7 +218,7 @@ impl Server {
                 Ok((path, bytes)) => {
                     (self.received)(Received {
                         path,
-                        sender,
+                        sender: sender.name,
                         bytes,
                     });
                     answer(StatusCode::OK, "{}")
@@ -216,7 +254,12 @@ impl Server {
             WRITE_BATCH,
             tokio::fs::File::from_std(partial.reopen().map_err(|e| e.to_string())?),
         );
-        let (mut bytes, mut room) = (0, 0);
+        // Room is asked for as the file comes; what reached the file is in the room's count and is given back.
+        let mut held = Held {
+            reserved: &self.reserved,
+            holds: 0,
+        };
+        let (mut bytes, mut granted) = (0u64, 0u64);
         let (mut pace_until, mut came) = (Instant::now() + PACE_WAIT, 0);
         loop {
             let Ok(frame) = tokio::time::timeout_at(pace_until, body.frame()).await else {
@@ -230,16 +273,28 @@ impl Server {
             let frame = frame.map_err(|e| format!("the sender stopped: {e}"))?;
             if let Ok(data) = frame.into_data() {
                 let length = data.len() as u64;
-                if length > room {
-                    room = (self.room)().map_err(Refused::NoRoom)?.min(ROOM_FOR);
+                if bytes + length > granted {
+                    let reserved = *self
+                        .reserved
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let free = (self.room)()
+                        .map_err(Refused::NoRoom)?
+                        .saturating_sub(reserved);
+                    granted += free.min(ROOM_FOR);
+                    held.set(held.holds + free.min(ROOM_FOR));
+                    if bytes + length > granted {
+                        return Err(Refused::no_room());
+                    }
                 }
-                room = room.checked_sub(length).ok_or_else(Refused::no_room)?;
                 let writing = Instant::now();
                 file.write_all(&data).await.map_err(|e| e.to_string())?;
                 // A slow disk here is not the sender's fault.
                 pace_until += writing.elapsed();
                 bytes += length;
                 came += length;
+                let in_file = (bytes - file.buffer().len() as u64).saturating_sub(IN_WRITING);
+                held.set(granted - in_file);
             }
         }
         file.flush().await.map_err(|e| e.to_string())?;
@@ -371,7 +426,6 @@ fn unescape(escaped: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
 
     use super::*;
 
@@ -381,7 +435,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let folder = tempfile::tempdir().unwrap();
         let got = Arc::new(Mutex::new(Vec::new()));
-        let senders: Arc<Senders> = Arc::new(move |_| allowed.then(|| "phone".to_string()));
+        let senders: Arc<Senders> = Arc::new(move |_| allowed.then(|| phone("phone")));
         let received: Arc<OnReceived> = {
             let got = got.clone();
             Arc::new(move |file| got.lock().unwrap().push(file))
@@ -419,8 +473,14 @@ mod tests {
         tokio::spawn(serve_from(
             accept,
             folder.path().to_owned(),
-            // A name for each kind of address: several addresses can be one sender.
-            Arc::new(|from| Some(if from.is_ipv6() { "phone" } else { "tablet" }.to_string())),
+            // Two devices of the same name, one on each kind of address: several addresses can be one sender, and
+            // the key, not the name, tells them apart.
+            Arc::new(|from| {
+                Some(Sender {
+                    key: if from.is_ipv6() { "key-a" } else { "key-b" }.into(),
+                    name: "phone".into(),
+                })
+            }),
             Arc::new(|_| {}),
             Arc::new(|| Ok(u64::MAX)),
         ));
@@ -525,7 +585,7 @@ mod tests {
         tokio::spawn(serve_from(
             accept,
             folder.path().to_owned(),
-            Arc::new(|_| Some("phone".to_string())),
+            Arc::new(|_| Some(phone("phone"))),
             Arc::new(|_| panic!("nothing may arrive")),
             Arc::new(move || Ok(left.lock().unwrap().pop().unwrap())),
         ));
@@ -555,7 +615,7 @@ mod tests {
         tokio::spawn(serve_from(
             accept,
             folder.path().to_owned(),
-            Arc::new(|_| Some("phone".to_string())),
+            Arc::new(|_| Some(phone("phone"))),
             Arc::new(|_| panic!("nothing may arrive")),
             Arc::new(|| Err("too many files wait to be taken".into())),
         ));
@@ -568,6 +628,65 @@ mod tests {
         let n = stream.read(&mut answer).await.unwrap();
         assert!(answer[..n].starts_with(b"HTTP/1.1 507"));
         assert!(files(folder.path()).is_empty());
+    }
+
+    /// A sender whose key is its name.
+    fn phone(name: &str) -> Sender {
+        Sender {
+            key: name.into(),
+            name: name.into(),
+        }
+    }
+
+    /// Two files that come at once can't both have the same room: the second gets only what the first left.
+    #[tokio::test]
+    async fn files_that_come_at_once_share_the_room() {
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let address = listener.local_addr().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let accept = move || {
+            let listener = listener.clone();
+            async move { listener.accept().await.map_err(|e| e.to_string()) }
+        };
+        // 100 bytes of room, as nothing has reached the disk yet.
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = asked.clone();
+        tokio::spawn(serve_from(
+            accept,
+            folder.path().to_owned(),
+            Arc::new(|_| Some(phone("phone"))),
+            Arc::new(|_| {}),
+            Arc::new(move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(100)
+            }),
+        ));
+        let start = |name: &'static str| async move {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let head = format!(
+                "PUT /v0/put/{name} HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3c\r\n{}\r\n",
+                "a".repeat(60)
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream
+        };
+        let answer = async |stream: &mut TcpStream| {
+            let mut answer = vec![0; 512];
+            let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut answer));
+            let n = read.await.expect("no answer").unwrap();
+            String::from_utf8_lossy(&answer[..n]).into_owned()
+        };
+        // The first file is under way once its 60 bytes were given room: it asked when it began and when they came.
+        let mut first = start("first.txt").await;
+        while asked.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut second = start("second.txt").await;
+        let refused = answer(&mut second).await;
+        assert!(refused.starts_with("HTTP/1.1 507"), "{refused}");
+        first.write_all(b"0\r\n\r\n").await.unwrap();
+        let taken = answer(&mut first).await;
+        assert!(taken.starts_with("HTTP/1.1 200"), "{taken}");
     }
 
     fn files(dir: &Path) -> Vec<String> {
