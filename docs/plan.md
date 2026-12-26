@@ -662,7 +662,7 @@ sends to and takes files from only this user's own untagged devices.
 connections, so the tunnel runs the PeerAPI on its own TCP/IP stack (`engine::peerapi`), on a port from 20000 to 39999: macOS
 gives its own connections ports from 49152, whose packets the stack would take.
 - IPC, version 3: `Request::Taildrop { on }` in place of `Request::PeerApi`, `TakeFile`, `FileTaken` and `Status::inbox`.
-- Files wait in the tunnel's state folder, at most 500. `receive.rs` looks every 2 s, saves each to `taildrop_folder` and has
+- Files wait in the tunnel's state folder, at most 500. `receive.rs` looks after each change of the tunnel's status (a file arriving is one), at least every 25 s (every 2 s with a tunnel that can't wait), saves each to `taildrop_folder` and has
   the tunnel delete its copy. One that can't be saved does not hold up the others; it is tried again each minute, and
   Notification Center says so once.
 - The app's request holds for 30 s, so the tunnel stops taking files soon after the app quits or crashes.

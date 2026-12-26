@@ -593,6 +593,13 @@ mod tests {
         assert!(!api.is_unwanted());
     }
 
+    /// The app looks for files again after a wait for the tunnel's next change: that wait, and a little more for the
+    /// look, must end before the tunnel stops taking files for want of the app.
+    #[test]
+    fn the_app_asks_again_before_files_are_no_longer_taken() {
+        assert!(taillight_core::ipc::WAIT_FOR_CHANGE + Duration::from_secs(3) < WANTED_FOR);
+    }
+
     #[test]
     fn only_tcp_for_the_peerapi_is_taken() {
         let mut v4 = vec![0u8; 40];

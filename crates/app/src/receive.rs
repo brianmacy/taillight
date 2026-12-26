@@ -3,7 +3,8 @@
 //! is not in the way; files wait in the tunnel. While the app runs and the `taildrop_folder` setting
 //! names a folder, it turns that on, moves each file that arrived into the folder, owned by the user,
 //! and Notification Center says who sent what. It asks for
-//! files again and again: half a minute after the app is gone, the tunnel takes no more.
+//! files again and again: half a minute after the app is gone, the tunnel takes no more. Between two looks it waits for
+//! the tunnel's next change, which a file's arrival is, rather than asking every few seconds (#29).
 
 use std::{
     collections::HashMap,
@@ -24,7 +25,7 @@ use crate::{
     run,
 };
 
-/// How often the app looks for files and checks the tunnel takes them.
+/// How often the app looks for files and checks the tunnel takes them while the tunnel can't say when they come.
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
 
 /// How long a file that could not be saved waits for its next try.
@@ -35,6 +36,7 @@ pub fn start() {
     std::thread::spawn(|| {
         let mut files = Files::default();
         let mut last_problem = None;
+        let mut seen = None;
         loop {
             let problem = step(&mut files).err();
             // Once, not every time it looks.
@@ -44,9 +46,28 @@ pub fn start() {
                 log_failure("files can't be taken", why);
             }
             last_problem = problem;
-            std::thread::sleep(LOOK_AGAIN);
+            seen = wait(seen);
         }
     });
+}
+
+/// Waits until the tunnel's status changes from `seen`, as a file arriving changes it, or [`taillight_core::ipc::WAIT_FOR_CHANGE`] at
+/// most, which is shorter than the half minute the tunnel keeps taking files after the app last asked; returns the
+/// count of changes. Without a tunnel that can tell, as one of the version before, waits [`LOOK_AGAIN`].
+fn wait(seen: Option<u64>) -> Option<u64> {
+    let changed = run::installed()
+        .ok()
+        .filter(|manager| manager.status() == VpnStatus::Connected)
+        .and_then(
+            |manager| match run::ask(&manager, &Request::WaitForChange { seen }) {
+                Ok(Response::Changed { count }) => Some(count),
+                _ => None,
+            },
+        );
+    if changed.is_none() {
+        std::thread::sleep(LOOK_AGAIN);
+    }
+    changed
 }
 
 /// What became of the files that still wait in the tunnel.
