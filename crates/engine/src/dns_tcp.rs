@@ -26,8 +26,9 @@ const IDLE: Duration = Duration::from_secs(10);
 /// How long one query may take once its length came: the rest of it, its answer and the reply's writing. A client
 /// that sends slowly or never reads loses its connection.
 const TURN: Duration = Duration::from_secs(10);
-/// How long one connection may stay, and how many queries it may ask: a client that holds its connection with a
-/// query now and then gives way to others (#38).
+/// How long one connection may take new queries, and how many it may ask: a client that holds its connection with a
+/// query now and then gives way to others (#38). A query begun before the end is answered, so a connection lasts at
+/// most `LIFETIME` + [`TURN`].
 const LIFETIME: Duration = Duration::from_secs(30);
 const MAX_QUERIES: usize = 100;
 /// The most connections answered at once; more wait to be accepted.
@@ -123,33 +124,38 @@ where
     A: Fn(Vec<u8>) -> F,
     F: Future<Output = Option<Vec<u8>>>,
 {
-    let queries = async {
-        for _ in 0..MAX_QUERIES {
-            let mut length = [0; 2];
-            let Ok(Ok(_)) = tokio::time::timeout(IDLE, stream.read_exact(&mut length)).await else {
-                return;
+    let start = tokio::time::Instant::now();
+    for _ in 0..MAX_QUERIES {
+        let Some(left) = LIFETIME
+            .checked_sub(start.elapsed())
+            .filter(|left| !left.is_zero())
+        else {
+            return;
+        };
+        let mut length = [0; 2];
+        let Ok(Ok(_)) = tokio::time::timeout(IDLE.min(left), stream.read_exact(&mut length)).await
+        else {
+            return;
+        };
+        let turn = async {
+            let mut query = vec![0; usize::from(u16::from_be_bytes(length))];
+            stream.read_exact(&mut query).await.ok()?;
+            let reply = answer(query).await?;
+            let Ok(length) = u16::try_from(reply.len()) else {
+                tracing::warn!(
+                    bytes = reply.len(),
+                    "a DNS answer too long for TCP was dropped"
+                );
+                return None;
             };
-            let turn = async {
-                let mut query = vec![0; usize::from(u16::from_be_bytes(length))];
-                stream.read_exact(&mut query).await.ok()?;
-                let reply = answer(query).await?;
-                let Ok(length) = u16::try_from(reply.len()) else {
-                    tracing::warn!(
-                        bytes = reply.len(),
-                        "a DNS answer too long for TCP was dropped"
-                    );
-                    return None;
-                };
-                let mut message = length.to_be_bytes().to_vec();
-                message.extend_from_slice(&reply);
-                stream.write_all(&message).await.ok()
-            };
-            let Ok(Some(())) = tokio::time::timeout(TURN, turn).await else {
-                return;
-            };
-        }
-    };
-    let _ = tokio::time::timeout(LIFETIME, queries).await;
+            let mut message = length.to_be_bytes().to_vec();
+            message.extend_from_slice(&reply);
+            stream.write_all(&message).await.ok()
+        };
+        let Ok(Some(())) = tokio::time::timeout(TURN, turn).await else {
+            return;
+        };
+    }
 }
 
 #[cfg(test)]
@@ -231,6 +237,32 @@ mod tests {
         let ended = tokio::time::timeout(LIFETIME + IDLE, served).await;
         client.abort();
         assert!(ended.is_ok(), "the connection was still kept");
+    }
+
+    /// A query under way when the connection's time is up is still answered: only new ones are not taken.
+    #[tokio::test(start_paused = true)]
+    async fn a_query_under_way_at_the_end_is_answered() {
+        let (server, mut client) = tokio::io::duplex(64 * 1024);
+        // Each answer takes 4 s, as a slow resolver's does, and the client asks again at once: the query it begins at
+        // 28 s ends after the connection's time.
+        let answer = |query: Vec<u8>| async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            Some(query)
+        };
+        let start = tokio::time::Instant::now();
+        let served = tokio::spawn(serve(server, answer));
+        let (mut reply, mut last) = ([0; 5], None);
+        while client.write_all(&framed(b"abc")).await.is_ok()
+            && client.read_exact(&mut reply).await.is_ok()
+        {
+            last = Some(start.elapsed());
+        }
+        served.await.unwrap();
+        let last = last.unwrap();
+        assert!(
+            last > LIFETIME && last <= LIFETIME + TURN,
+            "the last answer came at {last:?}"
+        );
     }
 
     /// A client that sends queries and never reads their replies loses its connection.
