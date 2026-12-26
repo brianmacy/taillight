@@ -332,6 +332,69 @@ fn control_is_told_the_version_where_the_keys_are_and_whether_updates_install() 
     engine.stop();
 }
 
+/// The app's word that it installs updates by itself lapses when it isn't given again in time: told yes and then
+/// nothing, control hears no once [`ipc::ALLOWS_UPDATE_LAPSES`] passed; told again in time, it stays yes. The refresh
+/// that runs anyway checks with the real time, so here the times are given.
+#[test]
+fn the_apps_word_on_updates_lapses_unless_given_again() {
+    let Tailnet { engine, net, .. } = tailnet();
+    let told = || {
+        net.control.host_info()["AllowsUpdate"]
+            .as_bool()
+            .unwrap_or(false)
+    };
+    let becomes = |wanted: bool| {
+        let start = Instant::now();
+        while told() != wanted {
+            assert!(
+                start.elapsed() < PATIENCE,
+                "control was not told {wanted}: {}",
+                net.control.host_info()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let lapses = taillight_core::ipc::ALLOWS_UPDATE_LAPSES;
+    let round = taillight_core::ipc::ALLOWS_UPDATE_EVERY;
+    let second = Duration::from_secs(1);
+    let shared = &engine.shared;
+    let at = |when: Instant| {
+        engine
+            .runtime
+            .block_on(crate::lapse_allows_update(shared, when))
+    };
+
+    // Told yes, then nothing.
+    let t0 = Instant::now();
+    engine
+        .runtime
+        .block_on(crate::told_allows_update(shared, true, t0))
+        .unwrap();
+    becomes(true);
+    at(t0 + lapses - second);
+    std::thread::sleep(second);
+    assert!(told(), "it lapsed too soon");
+    at(t0 + lapses + second);
+    becomes(false);
+
+    // Told yes, and again a round later, as the app does: still yes past the first deadline, no after the second.
+    engine
+        .runtime
+        .block_on(crate::told_allows_update(shared, true, t0))
+        .unwrap();
+    becomes(true);
+    engine
+        .runtime
+        .block_on(crate::told_allows_update(shared, true, t0 + round))
+        .unwrap();
+    at(t0 + lapses + second);
+    std::thread::sleep(second);
+    assert!(told(), "a word given again in time lapsed");
+    at(t0 + round + lapses + second);
+    becomes(false);
+    engine.stop();
+}
+
 /// How long control stays cut off: past a minute, the longest that control's keep-alives leave a stream quiet.
 const CONTROL_CUT_OFF: Duration = Duration::from_secs(70);
 

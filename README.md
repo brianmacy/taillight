@@ -146,8 +146,9 @@ posture rules see:
 - whether the node's keys are kept encrypted: yes only while every one of them is read from the Keychain, no while they
   are in `keys.json` ([ADR 0012](docs/adr/0012-keys-in-the-keychain.md)). An encrypted disk doesn't count;
 - whether it installs its updates by itself: yes only while the menu bar app runs, both switches are on (or a profile sets
-  them), and this copy can update itself ([ADR 0008](docs/adr/0008-updates.md)). An update that an admin starts from the
-  console is answered as not supported.
+  them), and this copy can update itself ([ADR 0008](docs/adr/0008-updates.md)). The app says so again every 10 minutes and
+  says no when it quits; if it stops without saying so, as in a crash, control is told no 25 minutes after it last said
+  yes. An update that an admin starts from the console is answered as not supported.
 
 How it was installed (Homebrew or the disk image) is not sent, since the copies are the same and it can't be told for
 certain.

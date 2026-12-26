@@ -47,7 +47,10 @@ checking on by default, installing on a click by default. Taillight follows it s
    - Control is told whether this copy installs updates by itself (`HostInfo.AllowsUpdate`, fork `.36`): yes only while
      both switches are on, by the user or a profile, and the copy can update itself. The menu bar app says so to the
      tunnel after each change of the settings and every 10 minutes while it runs, in a request of its own, since the
-     tunnel never sees the switches. An exit node only puts an installation off, so it doesn't change the answer.
+     tunnel never sees the switches, and says no when it quits. The tunnel takes a yes for 25 minutes, a bit more than
+     two of the app's rounds (`ipc::ALLOWS_UPDATE_EVERY` and `ALLOWS_UPDATE_LAPSES`, side by side), and then tells
+     control no, checked at its refresh that runs every 30 s anyway: a crash or a forced quit leaves no yes behind, since
+     access rules may rest on it. An exit node only puts an installation off, so it doesn't change the answer.
    - MDM can lock both with Tailscale's names (`SUEnableAutomaticChecks`, `SUAutomaticallyUpdate`) in Taillight's
      domain.
 5. **Tests.** Real `codesign`, `spctl`, `hdiutil` and files, no mocks:

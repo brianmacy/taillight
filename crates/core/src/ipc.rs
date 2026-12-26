@@ -59,6 +59,15 @@ pub enum PortalCheck {
     NoAnswer,
 }
 
+/// How often the app says again, with [`Request::AllowsUpdate`], whether it installs updates by itself.
+pub const ALLOWS_UPDATE_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// How long the tunnel takes the app's word that it installs updates by itself: a bit more than two of the app's
+/// rounds of [`ALLOWS_UPDATE_EVERY`]. After that, as when the app crashed or was forced to quit, control is told it
+/// doesn't, since access rules may rest on it.
+pub const ALLOWS_UPDATE_LAPSES: std::time::Duration =
+    std::time::Duration::from_secs(2 * ALLOWS_UPDATE_EVERY.as_secs() + 5 * 60);
+
 /// The longest a [`Request::WaitForChange`] waits.
 pub const WAIT_FOR_CHANGE: std::time::Duration = std::time::Duration::from_secs(25);
 
@@ -128,8 +137,9 @@ pub enum Request {
         seen: Option<u64>,
     },
     /// Whether this copy of the app installs Taillight's updates by itself now, for control
-    /// (`HostInfo.AllowsUpdate`): the app says so after each change of the settings and while it runs. Until it does,
-    /// the tunnel tells control it doesn't. A tunnel of the version before answers an error.
+    /// (`HostInfo.AllowsUpdate`): the app says so after each change of the settings, every [`ALLOWS_UPDATE_EVERY`]
+    /// while it runs, and says it doesn't when it quits. Until it says so, and once [`ALLOWS_UPDATE_LAPSES`] passed
+    /// since it last did, the tunnel tells control it doesn't. A tunnel of the version before answers an error.
     AllowsUpdate {
         /// Whether it does.
         allows_update: bool,

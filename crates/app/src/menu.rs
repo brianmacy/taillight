@@ -302,6 +302,8 @@ impl MenuHandler for AppMenu {
     }
 
     fn quitting(&self) {
+        // While it doesn't run, it installs no update: control is told so, not left with a yes.
+        run::tell_no_updates();
         // Block always wins: a window to sign in to a portal doesn't outlive the app (ADR 0013).
         if !*lock(&self.portal_window) {
             return;

@@ -756,11 +756,19 @@ static TOLD_ALLOWS_UPDATE: Mutex<Option<String>> = Mutex::new(None);
 /// Tells the tunnel, if it is up, whether this copy installs its updates by itself now, for control. A tunnel of the
 /// version before doesn't know the request: that is logged once, and the settings still apply.
 pub(crate) fn tell_allows_update(settings: &Settings) {
+    tell(crate::updates::installs_by_itself(settings));
+}
+
+/// Tells the tunnel, as the app quits, that updates no longer install by themselves.
+pub(crate) fn tell_no_updates() {
+    tell(false);
+}
+
+fn tell(allows_update: bool) {
     let manager = match Manager::load() {
         Ok(Some(manager)) if manager.status() == VpnStatus::Connected => manager,
         _ => return,
     };
-    let allows_update = crate::updates::installs_by_itself(settings);
     let failed = match ask(&manager, &Request::AllowsUpdate { allows_update }) {
         Ok(Response::Ok) => None,
         Ok(Response::Error { message }) => Some(message),

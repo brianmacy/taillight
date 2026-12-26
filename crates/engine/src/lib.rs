@@ -250,6 +250,8 @@ struct Shared {
     portal: Mutex<portal::Portal>,
     /// What control was last told of the app.
     app_info: Mutex<AppInfo>,
+    /// Until when the app's word that it installs updates by itself holds: see [`ipc::ALLOWS_UPDATE_LAPSES`].
+    allows_update_until: Mutex<Option<std::time::Instant>>,
     /// MagicDNS over TCP, from the first such connection on.
     dns_tcp: Mutex<Option<Arc<dns_tcp::DnsTcp>>>,
 }
@@ -479,6 +481,7 @@ impl Engine {
             stopping: watch::Sender::new(false),
             portal: Mutex::default(),
             app_info: Mutex::new(app_info),
+            allows_update_until: Mutex::default(),
             dns_tcp: Mutex::default(),
         });
         // Before macOS counts the tunnel as up, so that nothing leaves meanwhile.
@@ -626,24 +629,12 @@ impl Engine {
                     message: e.to_string(),
                 },
             },
-            Request::AllowsUpdate { allows_update } => {
-                let info = AppInfo {
-                    allows_update,
-                    ..lock(&self.shared.app_info).clone()
-                };
-                match self
-                    .runtime
-                    .block_on(self.shared.device.set_app_info(info.clone()))
-                {
-                    Ok(()) => {
-                        *lock(&self.shared.app_info) = info;
-                        Response::Ok
-                    }
-                    Err(e) => Response::Error {
-                        message: e.to_string(),
-                    },
-                }
-            }
+            Request::AllowsUpdate { allows_update } => match self.runtime.block_on(
+                told_allows_update(&self.shared, allows_update, std::time::Instant::now()),
+            ) {
+                Ok(()) => Response::Ok,
+                Err(message) => Response::Error { message },
+            },
             Request::Apply { settings_yaml } => match Settings::from_yaml(&settings_yaml) {
                 Ok((settings, _)) => {
                     debug_log::set(&settings.debug_log);
@@ -1878,6 +1869,8 @@ const FILE_SHARING: &str = "https://tailscale.com/cap/file-sharing";
 
 /// Reads the peers again, applies what changed, and updates the status.
 async fn refresh(shared: &Shared) -> Result<(), String> {
+    // First, since it runs anyway, and nothing after it may keep it from running.
+    lapse_allows_update(shared, std::time::Instant::now()).await;
     let text = |e: tailscale::Error| e.to_string();
     let peers: Vec<Peer> = shared
         .device
@@ -2129,6 +2122,52 @@ fn tailnet_dns(shared: &Shared, config: Option<DnsConfig>) -> TailnetDns {
 }
 
 /// A node of the netmap, as the engine plans with it.
+/// Takes the app's word, given `at`, on whether it installs updates by itself, and tells control: a yes holds until
+/// [`ipc::ALLOWS_UPDATE_LAPSES`] after `at`.
+async fn told_allows_update(
+    shared: &Shared,
+    allows_update: bool,
+    at: std::time::Instant,
+) -> Result<(), String> {
+    *lock(&shared.allows_update_until) = allows_update.then(|| at + ipc::ALLOWS_UPDATE_LAPSES);
+    tell_allows_update(shared, allows_update).await
+}
+
+/// Tells control that updates don't install by themselves once the app's yes lapsed, as `now`: the app crashed or was
+/// forced to quit. If control can't be told, it is tried again at the next refresh.
+async fn lapse_allows_update(shared: &Shared, now: std::time::Instant) {
+    let lapsed = lock(&shared.allows_update_until).is_some_and(|until| now >= until);
+    if !lapsed {
+        return;
+    }
+    match tell_allows_update(shared, false).await {
+        Ok(()) => {
+            tracing::info!(
+                "the app didn't say again that updates install by themselves: control is told they don't"
+            );
+            *lock(&shared.allows_update_until) = None;
+        }
+        Err(message) => {
+            tracing::warn!(%message, "control was not told that updates no longer install by themselves");
+        }
+    }
+}
+
+/// Tells control whether the app installs updates by itself, the rest of what it says of itself unchanged.
+async fn tell_allows_update(shared: &Shared, allows_update: bool) -> Result<(), String> {
+    let info = AppInfo {
+        allows_update,
+        ..lock(&shared.app_info).clone()
+    };
+    shared
+        .device
+        .set_app_info(info.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    *lock(&shared.app_info) = info;
+    Ok(())
+}
+
 /// This Mac as the status shows it: control's view of the node says neither that it is online nor what it runs.
 fn this_mac(mut me: Peer, version: Option<&str>) -> Peer {
     me.device.online = true;

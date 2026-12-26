@@ -20,7 +20,8 @@ const TRIAL: &str = "updates.yaml";
 const FORCED_CHECK: &str = "SUEnableAutomaticChecks";
 const FORCED_INSTALL: &str = "SUAutomaticallyUpdate";
 /// How often the app looks whether it is time to check, or a good moment to install.
-const FOLLOW: Duration = Duration::from_secs(10 * 60);
+/// Also how often the tunnel is told again whether updates install by themselves, so that its word doesn't lapse.
+const FOLLOW: Duration = taillight_core::ipc::ALLOWS_UPDATE_EVERY;
 
 static STATE: Mutex<State> = Mutex::new(State::Idle);
 
