@@ -60,6 +60,10 @@ impl Os for Mac {
     fn host_name(&self) -> Option<String> {
         Some("test-mac".into())
     }
+
+    fn app_version(&self) -> Option<String> {
+        Some("9.8.7".into())
+    }
 }
 
 /// Waits until `done` is true of the engine's status.
@@ -298,6 +302,34 @@ const WATCHDOG: Duration = Duration::from_secs(180);
 #[test]
 fn packets_flow_and_the_state_stays_running_with_taildrop_on() {
     with_watchdog(full_path_with_taildrop);
+}
+
+/// What control is told of the app: its version after its name, keys in a plain file, as this Os keeps them, and
+/// updates installed by the app only once it says so.
+#[test]
+fn control_is_told_the_version_where_the_keys_are_and_whether_updates_install() {
+    let Tailnet { engine, net, .. } = tailnet();
+    let told = |key: &str| net.control.host_info()[key].clone();
+    assert_eq!(told("App"), "tailscale-rs (Taillight 9.8.7)");
+    assert_eq!(told("StateEncrypted"), false);
+    assert_eq!(told("Package"), Value::Null);
+    assert!(!told("AllowsUpdate").as_bool().unwrap_or(false));
+    assert_eq!(
+        engine.answer(Request::AllowsUpdate {
+            allows_update: true
+        }),
+        Response::Ok
+    );
+    let start = Instant::now();
+    while told("AllowsUpdate") != true {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "control was not told: {}",
+            net.control.host_info()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    engine.stop();
 }
 
 /// How long control stays cut off: past a minute, the longest that control's keep-alives leave a stream quiet.

@@ -85,6 +85,12 @@ impl Keys {
         self.secrets.is_some() && self.file.exists()
     }
 
+    /// Whether every one of the node's private keys is read from the store of secrets: one is used, and `keys.json`,
+    /// where they stay whenever the store can't take them or can't be read, is not there.
+    pub(crate) fn in_store(&self) -> bool {
+        self.secrets.is_some() && !self.file.exists()
+    }
+
     /// Whether `keys.json` is there.
     pub(crate) fn file_exists(&self) -> bool {
         self.file.exists()
@@ -246,5 +252,21 @@ mod tests {
         let kept = Keys::new(dir.path(), Some(Box::new(Broken)));
         assert_eq!(machine(&kept.load().await.unwrap()), machine(&before));
         assert!(dir.path().join(KEY_FILE).exists());
+    }
+
+    /// The keys count as kept encrypted only while every one of them is read from the store of secrets.
+    #[tokio::test]
+    async fn the_keys_are_in_the_store_only_without_their_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = Keys::new(dir.path(), None);
+        plain.load().await.unwrap();
+        assert!(!plain.in_store(), "no store, a file");
+        // The store can't take them: they stay in their file.
+        let refused = Keys::new(dir.path(), Some(Box::new(Broken)));
+        refused.load().await.unwrap();
+        assert!(!refused.in_store(), "a store that refuses, a file");
+        let stored = Keys::new(dir.path(), Some(Box::new(Memory::default())));
+        stored.load().await.unwrap();
+        assert!(stored.in_store(), "moved into the store");
     }
 }

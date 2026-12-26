@@ -140,6 +140,18 @@ only if it is signed by this project's developer and notarized by Apple. It inst
 leaves directly meanwhile. A copy you built yourself does not update itself. To try an update without publishing one, see
 [`package/test-update.sh`](package/test-update.sh).
 
+**What control is told of the app.** Besides what Tailscale's own app sends about the Mac, the admin console and its device
+posture rules see:
+- the app as `tailscale-rs (Taillight 0.1.7)`, with the version from its bundle;
+- whether the node's keys are kept encrypted: yes only while every one of them is read from the Keychain, no while they
+  are in `keys.json` ([ADR 0012](docs/adr/0012-keys-in-the-keychain.md)). An encrypted disk doesn't count;
+- whether it installs its updates by itself: yes only while the menu bar app runs, both switches are on (or a profile sets
+  them), and this copy can update itself ([ADR 0008](docs/adr/0008-updates.md)). An update that an admin starts from the
+  console is answered as not supported.
+
+How it was installed (Homebrew or the disk image) is not sent, since the copies are the same and it can't be told for
+certain.
+
 **Taildrop.** While the menu bar app runs and Taillight is connected, your own devices can send files to this Mac: they land
 in `taildrop_folder` (`~/Downloads` unless set; `""` takes none) under their own name, or `name (1).ext` if it is taken, and
 Notification Center says who sent what. They are in quarantine, as a browser's downloads are, so macOS checks a program among them before it runs. *Send File…* in the menu, or `taillight file cp`, sends to them. Only devices of

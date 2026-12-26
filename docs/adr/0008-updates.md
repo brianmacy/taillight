@@ -44,6 +44,10 @@ checking on by default, installing on a click by default. Taillight follows it s
      defaults (ADR 0010). The tunnel never sees them, because an older one would refuse keys it does not know.
    - With `install_updates: true`, an update is installed only while no exit node is chosen and no password is needed,
      so the cut never lands mid-call through an exit node.
+   - Control is told whether this copy installs updates by itself (`HostInfo.AllowsUpdate`, fork `.36`): yes only while
+     both switches are on, by the user or a profile, and the copy can update itself. The menu bar app says so to the
+     tunnel after each change of the settings and every 10 minutes while it runs, in a request of its own, since the
+     tunnel never sees the switches. An exit node only puts an installation off, so it doesn't change the answer.
    - MDM can lock both with Tailscale's names (`SUEnableAutomaticChecks`, `SUAutomaticallyUpdate`) in Taillight's
      domain.
 5. **Tests.** Real `codesign`, `spctl`, `hdiutil` and files, no mocks:

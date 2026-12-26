@@ -127,6 +127,13 @@ pub enum Request {
         /// The count the app last had.
         seen: Option<u64>,
     },
+    /// Whether this copy of the app installs Taillight's updates by itself now, for control
+    /// (`HostInfo.AllowsUpdate`): the app says so after each change of the settings and while it runs. Until it does,
+    /// the tunnel tells control it doesn't. A tunnel of the version before answers an error.
+    AllowsUpdate {
+        /// Whether it does.
+        allows_update: bool,
+    },
 }
 
 impl Request {
@@ -152,6 +159,7 @@ impl Request {
             Request::CheckForPortal => "check-for-portal",
             Request::PortalWindow { .. } => "portal-window",
             Request::WaitForChange { .. } => "wait-for-change",
+            Request::AllowsUpdate { .. } => "allows-update",
         }
     }
 }
@@ -794,6 +802,9 @@ mod tests {
             Request::CheckForPortal,
             Request::PortalWindow { open: true },
             Request::WaitForChange { seen: Some(7) },
+            Request::AllowsUpdate {
+                allows_update: true,
+            },
         ] {
             assert_eq!(decode::<Request>(&encode(&request)).unwrap(), request);
         }

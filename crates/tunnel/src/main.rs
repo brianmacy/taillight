@@ -74,6 +74,10 @@ impl Os for MacOs {
         host::host_name()
     }
 
+    fn app_version(&self) -> Option<String> {
+        taillight_mac_sys::program::version()
+    }
+
     fn network_resolvers(&self) -> Vec<std::net::SocketAddr> {
         let dns = 53;
         network_dns::network_resolvers()
@@ -255,6 +259,9 @@ mod tests {
             Request::PortalWindow { open: true },
             // It holds a thread for a while.
             Request::WaitForChange { seen: None },
+            Request::AllowsUpdate {
+                allows_update: true,
+            },
         ] {
             let Response::Error { message } = answer(&handler, &request) else {
                 panic!("{} answered", request.name())

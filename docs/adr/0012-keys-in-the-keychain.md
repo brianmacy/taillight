@@ -34,6 +34,10 @@ state in the Keychain, and so do Apple's guidelines for secrets.
    the tunnel's settings only when off, so that a tunnel of the version before still reads the settings of a Mac that keeps the
    default ([ADR 0011](0011-message-versions.md)). The user's own setting still wins over the company's, as for every setting: nothing is locked (ADR 0010).
 
+7. **Control is told** whether the keys are kept encrypted (`HostInfo.StateEncrypted`, fork `.36`): yes only while every
+   private key of the node (machine, node and Tailnet Lock keys) is read from the Keychain, no while `keys.json` is there,
+   whether from `encrypt_state: false` or because the Keychain can't take or give them. An encrypted disk doesn't count.
+
 ## What it does not do
 
 A program running as root can still do much on a Mac: it can't read the item without being the tunnel, but it can, for example,

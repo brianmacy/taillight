@@ -26,6 +26,13 @@ pub fn build() -> Option<String> {
     Some(build.downcast::<NSString>().ok()?.to_string())
 }
 
+/// This bundle's version, such as `0.1.7` (`CFBundleShortVersionString`); `None` outside a bundle.
+pub fn version() -> Option<String> {
+    let version = NSBundle::mainBundle()
+        .objectForInfoDictionaryKey(&NSString::from_str("CFBundleShortVersionString"))?;
+    Some(version.downcast::<NSString>().ok()?.to_string())
+}
+
 /// Quits this app, from any thread.
 pub fn quit() {
     on_main(|main| NSApplication::sharedApplication(main).terminate(None));

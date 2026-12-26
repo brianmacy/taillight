@@ -43,7 +43,7 @@ use taillight_core::{
 };
 use tailscale::{
     AuthState, Config, Device, DnsConfig, DnsResolver, DnsResolverAddr, NodeInfo, PacketSender,
-    PacketTunnel, PeerPath, RoutePrefs, StableNodeId, TailnetLockState,
+    PacketTunnel, PeerPath, RoutePrefs, StableNodeId, TailnetLockState, config::AppInfo,
 };
 use tokio::{
     runtime::Runtime,
@@ -135,6 +135,10 @@ pub trait Os: Send + Sync + 'static {
     fn counters(&self) -> Result<taillight_core::traffic::Counters, String>;
     /// The name the device registers with, as Tailscale's own app names it.
     fn host_name(&self) -> Option<String>;
+    /// The app's own version, from its bundle, for control. `None` if it can't be told.
+    fn app_version(&self) -> Option<String> {
+        None
+    }
     /// Where the node's keys are kept apart from files: the Keychain on a Mac. `None` keeps them in the state folder.
     fn secrets(&self) -> Option<Box<dyn Secrets>> {
         None
@@ -244,6 +248,8 @@ struct Shared {
     stopping: watch::Sender<bool>,
     /// A captive portal on this network, and the user's window to sign in to it (ADR 0013).
     portal: Mutex<portal::Portal>,
+    /// What control was last told of the app.
+    app_info: Mutex<AppInfo>,
     /// MagicDNS over TCP, from the first such connection on.
     dns_tcp: Mutex<Option<Arc<dns_tcp::DnsTcp>>>,
 }
@@ -405,6 +411,15 @@ impl Engine {
             tracing::error!("the keys are still in their file: the Keychain did not take them");
         }
         let host_name = os.host_name();
+        let app_info = AppInfo {
+            version: os.app_version(),
+            // Whether it was installed by Homebrew or from the disk image can't be told for certain: the copies are
+            // the same.
+            package: None,
+            // Until the app says it does.
+            allows_update: false,
+            state_encrypted: Some(keys.in_store()),
+        };
         let old_node_key = old_node_key(state_dir);
         let device = runtime
             .block_on(async {
@@ -413,6 +428,7 @@ impl Engine {
                     ..Config::default()
                 };
                 config.client_name = Some(CLIENT_NAME.into());
+                config.app_info = app_info.clone();
                 config.requested_hostname = host_name;
                 config.old_node_key = old_node_key;
                 config.tailnet_lock_dir = Some(state_dir.join(TAILNET_LOCK_FOLDER));
@@ -462,6 +478,7 @@ impl Engine {
             faults: Faults::new(on_broken),
             stopping: watch::Sender::new(false),
             portal: Mutex::default(),
+            app_info: Mutex::new(app_info),
             dns_tcp: Mutex::default(),
         });
         // Before macOS counts the tunnel as up, so that nothing leaves meanwhile.
@@ -609,6 +626,24 @@ impl Engine {
                     message: e.to_string(),
                 },
             },
+            Request::AllowsUpdate { allows_update } => {
+                let info = AppInfo {
+                    allows_update,
+                    ..lock(&self.shared.app_info).clone()
+                };
+                match self
+                    .runtime
+                    .block_on(self.shared.device.set_app_info(info.clone()))
+                {
+                    Ok(()) => {
+                        *lock(&self.shared.app_info) = info;
+                        Response::Ok
+                    }
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
             Request::Apply { settings_yaml } => match Settings::from_yaml(&settings_yaml) {
                 Ok((settings, _)) => {
                     debug_log::set(&settings.debug_log);
@@ -1936,7 +1971,8 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         status.blocking = leaving.blocking;
     }
     applying?;
-    let me = this_mac(peer(&me));
+    let version = lock(&shared.app_info).version.clone();
+    let me = this_mac(peer(&me), version.as_deref());
     let mut records = plan::magic_dns_records(&tailnet_dns, &me.device, &peers);
     if let Some((config, _)) = &lock(&shared.applied).dns {
         for extra in &config.extra_records {
@@ -2094,11 +2130,12 @@ fn tailnet_dns(shared: &Shared, config: Option<DnsConfig>) -> TailnetDns {
 
 /// A node of the netmap, as the engine plans with it.
 /// This Mac as the status shows it: control's view of the node says neither that it is online nor what it runs.
-fn this_mac(mut me: Peer) -> Peer {
+fn this_mac(mut me: Peer, version: Option<&str>) -> Peer {
     me.device.online = true;
     me.device.os = "macOS".into();
-    // As the fork announces it (`Config::format_client_name`).
-    me.device.app = format!("tailscale-rs ({CLIENT_NAME})");
+    // As the fork announces it (`Config::format_client_name`), with the app's version if it has one.
+    let version = version.map(|v| format!(" {v}")).unwrap_or_default();
+    me.device.app = format!("tailscale-rs ({CLIENT_NAME}{version})");
     me
 }
 
@@ -2454,10 +2491,12 @@ mod tests {
     fn this_mac_is_online_and_says_what_it_runs() {
         let mut me = plan::tests::peer("mac", 1, false, &[]);
         me.device.online = false;
-        let me = this_mac(me);
+        let without = this_mac(me.clone(), None);
+        assert_eq!(without.device.app, "tailscale-rs (Taillight)");
+        let me = this_mac(me, Some("0.1.7"));
         assert!(me.device.online);
         assert_eq!(me.device.os, "macOS");
-        assert_eq!(me.device.app, "tailscale-rs (Taillight)");
+        assert_eq!(me.device.app, "tailscale-rs (Taillight 0.1.7)");
     }
 
     #[test]

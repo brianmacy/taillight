@@ -750,6 +750,35 @@ pub(crate) fn apply(settings: &Settings) -> Result<(), String> {
     send(&settings)
 }
 
+/// What went wrong when the tunnel was last told whether updates install by themselves, so that it is logged once.
+static TOLD_ALLOWS_UPDATE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Tells the tunnel, if it is up, whether this copy installs its updates by itself now, for control. A tunnel of the
+/// version before doesn't know the request: that is logged once, and the settings still apply.
+pub(crate) fn tell_allows_update(settings: &Settings) {
+    let manager = match Manager::load() {
+        Ok(Some(manager)) if manager.status() == VpnStatus::Connected => manager,
+        _ => return,
+    };
+    let allows_update = crate::updates::installs_by_itself(settings);
+    let failed = match ask(&manager, &Request::AllowsUpdate { allows_update }) {
+        Ok(Response::Ok) => None,
+        Ok(Response::Error { message }) => Some(message),
+        Ok(other) => Some(format!("unexpected answer: {other:?}")),
+        Err(e) => Some(e),
+    };
+    let mut told = lock(&TOLD_ALLOWS_UPDATE);
+    if failed != *told
+        && let Some(why) = &failed
+    {
+        crate::menu::log_failure(
+            "the tunnel was not told whether updates install by themselves",
+            why,
+        );
+    }
+    *told = failed;
+}
+
 /// Saves the settings into the VPN configuration and sends them to the tunnel if it is up.
 fn send(settings: &Settings) -> Result<(), String> {
     if let Some(manager) = Manager::load()? {
@@ -766,6 +795,7 @@ fn send(settings: &Settings) -> Result<(), String> {
                 Response::Error { message } => return Err(message),
                 other => return Err(format!("unexpected answer: {other:?}")),
             }
+            tell_allows_update(settings);
         }
     }
     Ok(())

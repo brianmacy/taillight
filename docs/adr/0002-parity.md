@@ -42,7 +42,8 @@ MacBook has switched, before the mini does. **No** rows are left out; each says 
 | Serve, Funnel, HTTPS certificates | no | | | |
 | Tailscale SSH server | no | | Porthole has its own SSH | |
 | Taildrive | no | | | |
-| Log upload to Tailscale, device posture | no | | not sending them is also a privacy gain | |
+| Log upload to Tailscale | no | | not sending them is also a privacy gain | |
+| Device posture | partly | | the app's version, whether the keys are kept encrypted, whether it updates itself (README, *What control is told*); not how it was installed | |
 
 ## Not already in the fork's list of gaps
 

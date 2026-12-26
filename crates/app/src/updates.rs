@@ -87,6 +87,13 @@ fn switches(settings: &Settings) -> (Switch, Switch) {
     )
 }
 
+/// Whether this copy installs updates by itself now: it can update itself, and it looks for updates and installs them
+/// by itself, by the user's switches or a profile's. An exit node only puts an installation off, so it doesn't count.
+pub(crate) fn installs_by_itself(settings: &Settings) -> bool {
+    let (check, install) = switches(settings);
+    check.on && install.on && updater().is_ok_and(|updater| updater.way() == Ok(Way::Swap))
+}
+
 /// Looks for updates when it is time, for as long as the app runs, and installs them if the user wants that.
 pub(crate) fn follow() {
     thread::spawn(|| {
@@ -100,7 +107,11 @@ pub(crate) fn follow() {
         set(updater.start());
         while !matches!(state(), State::Unsupported(_)) {
             match run::load_settings() {
-                Ok(settings) => when_due(&updater, &settings),
+                Ok(settings) => {
+                    // Again now and then: a tunnel that started again since knows nothing of it.
+                    run::tell_allows_update(&settings);
+                    when_due(&updater, &settings);
+                }
                 Err(why) => log_failure("no update check without the settings", &why),
             }
             thread::sleep(FOLLOW);
