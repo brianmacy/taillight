@@ -3,7 +3,10 @@
 use std::{
     io,
     path::PathBuf,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -750,6 +753,44 @@ pub(crate) fn apply(settings: &Settings) -> Result<(), String> {
     send(&settings)
 }
 
+/// Whether the app is telling a tunnel that hasn't heard it yet, so that the menu's states start one telling at most.
+static TELLING_A_NEW_TUNNEL: AtomicBool = AtomicBool::new(false);
+
+/// Whether a tunnel's status says that it hasn't heard yet whether updates install by themselves: it started since the
+/// app last told one, after an update of the extension, a new connection or an engine started again. A tunnel of the
+/// version before says nothing, and isn't asked.
+pub(crate) fn has_not_heard(status: &Status) -> bool {
+    status.allows_update_heard == Some(false)
+}
+
+/// Tells a tunnel whose status says it hasn't heard whether updates install by themselves, away from the caller's
+/// thread, so that control isn't left with a no until the next of [`crate::updates`]'s rounds, 10 minutes away.
+pub(crate) fn tell_if_not_heard(status: &Status) {
+    if !has_not_heard(status) || TELLING_A_NEW_TUNNEL.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let telling = Telling;
+    thread::spawn(move || {
+        let _telling = telling;
+        match load_settings() {
+            Ok(settings) => tell_allows_update(&settings),
+            Err(why) => crate::menu::log_failure(
+                "the tunnel was not told whether updates install by themselves",
+                &why,
+            ),
+        }
+    });
+}
+
+/// A telling under way: it is over once this is dropped, even by a panic, so that a later state may start one again.
+struct Telling;
+
+impl Drop for Telling {
+    fn drop(&mut self) {
+        TELLING_A_NEW_TUNNEL.store(false, Ordering::SeqCst);
+    }
+}
+
 /// What went wrong when the tunnel was last told whether updates install by themselves, so that it is logged once.
 static TOLD_ALLOWS_UPDATE: Mutex<Option<String>> = Mutex::new(None);
 
@@ -839,4 +880,39 @@ fn bypass(command: BypassCommand) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_tunnel_that_says_it_has_not_heard_is_told() {
+        // A tunnel of the version before sends no such field: it isn't asked, since it doesn't know the request.
+        let mut old = serde_json::to_value(Status::default()).unwrap();
+        old.as_object_mut().unwrap().remove("allows_update_heard");
+        let old: Status = serde_json::from_value(old).unwrap();
+        assert_eq!(old.allows_update_heard, None);
+        assert!(!has_not_heard(&old));
+
+        let new = |heard| Status {
+            allows_update_heard: Some(heard),
+            ..Status::default()
+        };
+        assert!(has_not_heard(&new(false)));
+        assert!(!has_not_heard(&new(true)));
+    }
+
+    #[test]
+    fn a_telling_that_panics_lets_the_next_one_start() {
+        TELLING_A_NEW_TUNNEL.store(true, Ordering::SeqCst);
+        let telling = Telling;
+        let panicked = thread::spawn(move || {
+            let _telling = telling;
+            panic!("a telling that went wrong");
+        })
+        .join();
+        assert!(panicked.is_err());
+        assert!(!TELLING_A_NEW_TUNNEL.load(Ordering::SeqCst));
+    }
 }

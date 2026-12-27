@@ -231,7 +231,10 @@ impl MenuHandler for AppMenu {
         let turning = lock(&self.turning).to;
         let tunnel = tunnel().while_turning(turning);
         let trouble = match &tunnel {
-            Tunnel::Up(status) => trouble(status),
+            Tunnel::Up(status) => {
+                run::tell_if_not_heard(status);
+                trouble(status)
+            }
             _ => None,
         };
         let before = std::mem::replace(&mut *lock(&self.trouble), trouble);

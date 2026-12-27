@@ -253,6 +253,8 @@ struct Shared {
     /// Until when the app's word that it installs updates by itself holds: see [`ipc::ALLOWS_UPDATE_LAPSES`]. Held
     /// while control is told, so that a word and a lapse are told in turn and neither undoes the other's deadline.
     allows_update_until: tokio::sync::Mutex<Option<std::time::Instant>>,
+    /// Whether the app's word on that has been taken since this engine started: see [`ipc::Status::allows_update_heard`].
+    allows_update_heard: AtomicBool,
     /// MagicDNS over TCP, from the first such connection on.
     dns_tcp: Mutex<Option<Arc<dns_tcp::DnsTcp>>>,
 }
@@ -483,6 +485,7 @@ impl Engine {
             portal: Mutex::default(),
             app_info: Mutex::new(app_info),
             allows_update_until: tokio::sync::Mutex::default(),
+            allows_update_heard: AtomicBool::new(false),
             dns_tcp: Mutex::default(),
         });
         // Before macOS counts the tunnel as up, so that nothing leaves meanwhile.
@@ -1135,6 +1138,7 @@ fn status_of(shared: &Shared) -> Status {
     status.portal_window_forbidden = !lock(&shared.settings).captive_portal_window;
     status.inbox = peerapi.map(|api| api.inbox()).unwrap_or_default();
     status.keys_not_in_keychain = shared.keys_not_in_keychain;
+    status.allows_update_heard = Some(shared.allows_update_heard.load(Ordering::Relaxed));
     status.state = match &*shared.phase.borrow() {
         Phase::Starting => State::Starting,
         Phase::NeedsLogin(_) => State::NeedsLogin,
@@ -2131,7 +2135,9 @@ async fn told_allows_update(
 ) -> Result<(), String> {
     let mut until = shared.allows_update_until.lock().await;
     *until = allows_update.then(|| at + ipc::ALLOWS_UPDATE_LAPSES);
-    tell_allows_update(shared, allows_update).await
+    tell_allows_update(shared, allows_update).await?;
+    shared.allows_update_heard.store(true, Ordering::Relaxed);
+    Ok(())
 }
 
 /// Tells control that updates don't install by themselves once the app's yes lapsed, as `now`: the app crashed or was
@@ -2154,16 +2160,20 @@ async fn lapse_allows_update(shared: &Shared, now: std::time::Instant) {
     }
 }
 
+/// How long the fork has to take what the app says of itself.
+const APP_INFO_WAIT: Duration = Duration::from_secs(10);
+
 /// Tells control whether the app installs updates by itself, the rest of what it says of itself unchanged.
 async fn tell_allows_update(shared: &Shared, allows_update: bool) -> Result<(), String> {
     let info = AppInfo {
         allows_update,
         ..lock(&shared.app_info).clone()
     };
-    shared
-        .device
-        .set_app_info(info.clone())
+    // The lock on the deadline is held meanwhile: a fork that doesn't answer must not hold it, and the app's next word,
+    // for good.
+    tokio::time::timeout(APP_INFO_WAIT, shared.device.set_app_info(info.clone()))
         .await
+        .map_err(|_| format!("the fork did not take it within {APP_INFO_WAIT:?}"))?
         .map_err(|e| e.to_string())?;
     *lock(&shared.app_info) = info;
     Ok(())

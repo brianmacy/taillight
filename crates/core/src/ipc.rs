@@ -307,6 +307,12 @@ pub struct Status {
     /// file (ADR 0012). A field with a default: a reader of the version before skips it.
     #[serde(default)]
     pub keys_not_in_keychain: bool,
+    /// Whether this tunnel has taken the app's word on whether updates install by themselves
+    /// ([`Request::AllowsUpdate`]) since it started, so that the app can tell a tunnel that started since. `None` from a
+    /// tunnel of the version before, which doesn't know the request. A field with a default: a reader of the version
+    /// before skips it.
+    #[serde(default)]
+    pub allows_update_heard: Option<bool>,
     /// Whether the tailnet lets this device send and take files (Taildrop).
     #[serde(default)]
     pub taildrop: bool,
@@ -909,6 +915,7 @@ mod tests {
                 portal_window_left: Some(299),
                 portal_window_forbidden: true,
                 portal_check: Some(PortalCheck::NoAnswer),
+                allows_update_heard: Some(false),
                 taildrop: true,
                 peerapi_port: Some(41000),
                 dns_unusable: false,

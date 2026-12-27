@@ -333,12 +333,15 @@ fn control_is_told_the_version_where_the_keys_are_and_whether_updates_install() 
     assert_eq!(told("StateEncrypted"), false);
     assert_eq!(told("Package"), Value::Null);
     assert!(!told("AllowsUpdate").as_bool().unwrap_or(false));
+    // A tunnel that started since the app last told one says so, and the app tells it at once.
+    assert_eq!(engine.status().allows_update_heard, Some(false));
     assert_eq!(
         engine.answer(Request::AllowsUpdate {
             allows_update: true
         }),
         Response::Ok
     );
+    assert_eq!(engine.status().allows_update_heard, Some(true));
     let start = Instant::now();
     while told("AllowsUpdate") != true {
         assert!(
