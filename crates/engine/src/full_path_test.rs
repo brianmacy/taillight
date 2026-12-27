@@ -524,6 +524,33 @@ struct Delay {
     for_peer: u16,
     /// The port that the engine sends to for the peer.
     for_mac: u16,
+    /// What went each way.
+    to_mac: Arc<Way>,
+    to_peer: Arc<Way>,
+}
+
+/// What one way of a [`Delay`] took in and passed on.
+#[derive(Default)]
+struct Way {
+    /// Datagrams taken in.
+    taken: std::sync::atomic::AtomicUsize,
+    /// Datagrams passed on, and their bytes.
+    passed: std::sync::atomic::AtomicUsize,
+    bytes: std::sync::atomic::AtomicUsize,
+    /// Datagrams that the system didn't take to send.
+    lost: std::sync::atomic::AtomicUsize,
+}
+
+impl std::fmt::Display for Way {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [taken, passed, bytes, lost] =
+            [&self.taken, &self.passed, &self.bytes, &self.lost].map(|n| n.load(Ordering::Relaxed));
+        let held = taken.saturating_sub(passed + lost);
+        write!(
+            f,
+            "taken {taken}, passed {passed} ({bytes} bytes), lost {lost}, held {held}"
+        )
+    }
 }
 
 impl Delay {
@@ -539,16 +566,26 @@ impl Delay {
             );
             let hold = round_trip / 2;
             let at = |port| SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
+            let (to_mac, to_peer) = (Arc::<Way>::default(), Arc::<Way>::default());
             tokio::spawn(hold_and_pass(
                 for_peer.clone(),
                 for_mac.clone(),
                 at(mac),
                 hold,
+                to_mac.clone(),
             ));
-            tokio::spawn(hold_and_pass(for_mac, for_peer, at(peer), hold));
+            tokio::spawn(hold_and_pass(
+                for_mac,
+                for_peer,
+                at(peer),
+                hold,
+                to_peer.clone(),
+            ));
             Delay {
                 for_peer: ports.0,
                 for_mac: ports.1,
+                to_mac,
+                to_peer,
             }
         })
     }
@@ -560,16 +597,24 @@ async fn hold_and_pass(
     by: Arc<tokio::net::UdpSocket>,
     to: SocketAddr,
     hold: Duration,
+    way: Arc<Way>,
 ) {
     let (held, mut due) = tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+    let out = way.clone();
     tokio::spawn(async move {
         while let Some((at, datagram)) = due.recv().await {
             tokio::time::sleep_until(at).await;
-            by.send_to(&datagram, to).await.ok();
+            if by.send_to(&datagram, to).await.is_ok() {
+                out.passed.fetch_add(1, Ordering::Relaxed);
+                out.bytes.fetch_add(datagram.len(), Ordering::Relaxed);
+            } else {
+                out.lost.fetch_add(1, Ordering::Relaxed);
+            }
         }
     });
     let mut buffer = vec![0; 65536];
     while let Ok((n, _)) = from.recv_from(&mut buffer).await {
+        way.taken.fetch_add(1, Ordering::Relaxed);
         if held
             .send((tokio::time::Instant::now() + hold, buffer[..n].to_vec()))
             .is_err()
@@ -1224,7 +1269,7 @@ fn a_resolver_on_the_tailnet_is_asked_over_tcp_through_the_tunnel() {
 #[test]
 #[ignore = "a measurement: run alone, in the build being measured"]
 fn taildrop_throughput() {
-    send_a_file(tailnet(), "");
+    send_a_file(tailnet(), None, "");
 }
 
 /// As [`taildrop_throughput`], from a peer at a round trip of `TAILLIGHT_TEST_ROUND_TRIP_MS` (50 if not set), where
@@ -1238,7 +1283,8 @@ fn taildrop_throughput_over_a_round_trip() {
             .and_then(|ms| ms.parse().ok())
             .unwrap_or(50),
     );
-    let (tailnet, _delay) = tailnet_by(|net| Some(Delay::start(net, round_trip)));
+    let (tailnet, delay) = tailnet_by(|net| Some(Delay::start(net, round_trip)));
+    let delay = delay.unwrap();
     // The delay is the only way between them.
     let start = Instant::now();
     packets_flow_both_ways(
@@ -1249,12 +1295,20 @@ fn taildrop_throughput_over_a_round_trip() {
         b"ping",
     );
     assert!(start.elapsed() >= round_trip, "{:?}", start.elapsed());
-    send_a_file(tailnet, &format!(" at a round trip of {round_trip:?}"));
+    send_a_file(
+        tailnet,
+        Some(&delay),
+        &format!(" at a round trip of {round_trip:?}"),
+    );
+    eprintln!(
+        "DELAY to the Mac: {}; to the peer: {}",
+        delay.to_mac, delay.to_peer
+    );
 }
 
 /// Sends a file of `TAILLIGHT_TEST_TAILDROP_MIB` MiB (256 if not set) from the peer into the inbox, and says how long
-/// it took.
-fn send_a_file(tailnet: Tailnet, how: &str) {
+/// it took. If it stops moving for [`STALLED_AFTER`], fails with how far the sender got and what the path `delay` did.
+fn send_a_file(tailnet: Tailnet, delay: Option<&Delay>, how: &str) {
     const CHUNK: usize = 64 << 10;
     let mib: usize = std::env::var("TAILLIGHT_TEST_TAILDROP_MIB")
         .ok()
@@ -1271,23 +1325,79 @@ fn send_a_file(tailnet: Tailnet, how: &str) {
     let port = wait_for_status(&engine, "the PeerAPI", |s| s.peerapi_port.is_some())
         .peerapi_port
         .unwrap();
+    let written = std::sync::atomic::AtomicUsize::new(0);
     let start = Instant::now();
-    let answer = net.runtime.block_on(async {
-        let to = SocketAddr::new(MAC.into(), port);
-        let mut stream = net.peer.tcp_connect(PEER_PORT + 1, to).await.unwrap();
-        let head =
-            format!("PUT /v0/put/big.bin HTTP/1.1\r\nHost: peer\r\nContent-Length: {size}\r\n\r\n");
-        stream.write_all(head.as_bytes()).await.unwrap();
-        let chunk = vec![0x5a; CHUNK];
-        for _ in 0..size / CHUNK {
-            stream.write_all(&chunk).await.unwrap();
+    // As the app does while it runs: without, the PeerAPI stops when the app has not asked for 30 s, and a file still
+    // coming is cut (fork issue #62 was this).
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let answer = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                assert_eq!(engine.answer(Request::Taildrop { on: true }), Response::Ok);
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+        // Also when the transfer panics, or the scope would wait for the thread for ever.
+        struct Done<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
         }
-        let mut answer = vec![0; 1024];
-        let n = tokio::time::timeout(PATIENCE, stream.read(&mut answer))
-            .await
-            .unwrap()
-            .unwrap();
-        String::from_utf8_lossy(&answer[..n]).into_owned()
+        let _done = Done(&done);
+        net.runtime.block_on(async {
+            let transfer = async {
+                let to = SocketAddr::new(MAC.into(), port);
+                let mut stream = net.peer.tcp_connect(PEER_PORT + 1, to).await.unwrap();
+                let head = format!(
+                    "PUT /v0/put/big.bin HTTP/1.1\r\nHost: peer\r\nContent-Length: {size}\r\n\r\n"
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                let chunk = vec![0x5a; CHUNK];
+                for _ in 0..size / CHUNK {
+                    stream.write_all(&chunk).await.unwrap();
+                    written.fetch_add(CHUNK, Ordering::Relaxed);
+                }
+                let mut answer = vec![0; 1024];
+                let n = tokio::time::timeout(PATIENCE, stream.read(&mut answer))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                String::from_utf8_lossy(&answer[..n]).into_owned()
+            };
+            // Moving: the sender wrote more, or more than a few segments' worth went through the path.
+            let moved = || {
+                let bytes = delay.map_or(0, |d| d.to_mac.bytes.load(Ordering::Relaxed));
+                (written.load(Ordering::Relaxed), bytes)
+            };
+            let watchdog = async {
+                let (mut last, mut since) = (moved(), Instant::now());
+                loop {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let now = moved();
+                    if now.0 > last.0 || now.1 > last.1 + (64 << 10) {
+                        (last, since) = (now, Instant::now());
+                    } else if since.elapsed() >= STALLED_AFTER {
+                        return since;
+                    }
+                }
+            };
+            tokio::select! {
+                answer = transfer => answer,
+                since = watchdog => {
+                    let path = delay.map_or_else(
+                        || "direct".to_owned(),
+                        |d| format!("to the Mac: {}; to the peer: {}", d.to_mac, d.to_peer),
+                    );
+                    panic!(
+                        "STALLED for {STALLED_AFTER:?}, {:.1} s into the transfer: the peer wrote {} of {size} bytes. \
+                         Path: {path}.",
+                        since.duration_since(start).as_secs_f64(),
+                        written.load(Ordering::Relaxed),
+                    )
+                }
+            }
+        })
     });
     let took = start.elapsed();
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
@@ -1299,6 +1409,9 @@ fn send_a_file(tailnet: Tailnet, how: &str) {
     );
     engine.stop();
 }
+
+/// How long a transfer may stand still before it counts as stalled.
+const STALLED_AFTER: Duration = Duration::from_secs(5);
 
 /// This process's resident memory, in bytes, as `ps` reads it.
 fn resident() -> u64 {
