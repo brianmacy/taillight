@@ -1204,6 +1204,73 @@ fn the_peerapi_only_peers_are_known_even_when_a_refresh_fails() {
     engine.stop();
 }
 
+/// What a sender sees when the PeerAPI stops while its file comes, as the app went away or Taildrop was switched off.
+/// The test's Mac drops what reaches it, as macOS may behind a firewall that blocks all incoming connections, so only
+/// the PeerAPI's reset can tell the sender: within a second, not TCP's own timeout.
+#[test]
+fn a_sender_hears_at_once_when_files_are_no_longer_taken() {
+    with_watchdog(|| {
+        for app_gone in [true, false] {
+            let Tailnet {
+                engine,
+                net,
+                from_tailnet,
+            } = tailnet();
+            packets_flow_both_ways(&engine, &net.runtime, &net.peer, &from_tailnet, b"before");
+            assert_eq!(engine.answer(Request::Taildrop { on: true }), Response::Ok);
+            let port = wait_for_status(&engine, "the PeerAPI", |s| s.peerapi_port.is_some())
+                .peerapi_port
+                .unwrap();
+            let chunk = vec![0x5a; 64 << 10];
+            let mut stream = net.runtime.block_on(async {
+                let to = SocketAddr::new(MAC.into(), port);
+                let mut stream = net.peer.tcp_connect(PEER_PORT + 1, to).await.unwrap();
+                let head = "PUT /v0/put/big.bin HTTP/1.1\r\nHost: peer\r\nContent-Length: 1073741824\r\n\r\n";
+                stream.write_all(head.as_bytes()).await.unwrap();
+                for _ in 0..16 {
+                    stream.write_all(&chunk).await.unwrap();
+                }
+                stream
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            let stopped = Instant::now();
+            if app_gone {
+                let api = lock(&engine.shared.peerapi).clone().unwrap();
+                api.wanted_long_ago();
+                engine
+                    .runtime
+                    .block_on(crate::stop_unwanted_taildrop(&engine.shared))
+                    .unwrap();
+            } else {
+                assert_eq!(engine.answer(Request::Taildrop { on: false }), Response::Ok);
+            }
+            let heard = net
+                .runtime
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        loop {
+                            if let Err(e) = stream.write_all(&chunk).await {
+                                return e;
+                            }
+                        }
+                    })
+                    .await
+                })
+                .expect("the sender heard nothing for 2 s");
+            let how = if app_gone {
+                "the app went"
+            } else {
+                "Taildrop was switched off"
+            };
+            eprintln!(
+                "{how}: the sender heard \"{heard}\" after {:?}",
+                stopped.elapsed()
+            );
+            engine.stop();
+        }
+    });
+}
+
 /// A plain resolver on a peer, through the tunnel, that cuts its answer off over UDP: the cut-off answer is given to a
 /// UDP client as it is, and the client's query over TCP is asked over TCP, on the engine's own netstack (#30).
 #[test]

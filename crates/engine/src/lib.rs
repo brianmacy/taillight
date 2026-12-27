@@ -818,7 +818,8 @@ impl Engine {
     }
 
     /// Stops the device, waiting for it to clean up (at most `STOP_TIMEOUT`), then its tasks. Called from macOS's
-    /// queue, not from the engine's threads.
+    /// queue, not from the engine's threads. A file still coming is not reset, unlike when only Taildrop stops: the
+    /// device closes too, so its sender sees this Mac go as if it went to sleep (docs/plan.md).
     pub fn stop(self) {
         self.let_go();
         let device = &self.shared.device;
@@ -1300,7 +1301,11 @@ async fn set_taildrop(shared: &Arc<Shared>, on: bool) -> Result<(), String> {
         return Ok(());
     }
     if !on {
-        lock(&shared.peerapi).take();
+        let stopped = lock(&shared.peerapi).take();
+        // A file still coming is cut: its sender hears it at once.
+        if let Some(api) = stopped {
+            api.stop().await;
+        }
         return shared
             .device
             .set_peerapi_port(None)

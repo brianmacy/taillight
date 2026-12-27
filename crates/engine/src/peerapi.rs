@@ -8,16 +8,25 @@ use std::{
     io::{Read, Seek, SeekFrom},
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    pin::Pin,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
 use taillight_core::{ipc::InboxFile, taildrop};
 use taillight_taildrop::{OnReceived, Received, Room, Senders};
-use tokio::task::JoinHandle;
-use ts_netstack_smoltcp::netsock::CreateSocket;
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    sync::watch,
+    task::JoinHandle,
+};
+use ts_netstack_smoltcp::netsock::{CreateSocket, TcpStream};
 
-use crate::stack::{Stack, tcp_ends};
+use crate::stack::{Stack, is_reset, tcp_ends};
 
 /// How much of a file one [`PeerApi::chunk`] gives: its base64 must fit in a message.
 pub const CHUNK: usize = 256 * 1024;
@@ -44,6 +53,8 @@ const KEEP_FREE: u64 = 10 << 30;
 /// On a disk with less free than that, small files still come: this much may wait together, and this much stays free.
 const SMALL_BYTES: u64 = 256 << 20;
 const KEEP_FREE_OF_SMALL: u64 = 2 << 30;
+/// How long [`PeerApi::stop`] waits for the stack to send the resets of the connections it ends.
+const RESETS_WAIT: Duration = Duration::from_secs(1);
 /// How long files are taken after the app last asked for them: it asks every few seconds.
 const WANTED_FOR: Duration = Duration::from_secs(30);
 
@@ -59,6 +70,112 @@ pub struct PeerApi {
     wanted_at: Mutex<Instant>,
     /// Called when a file has arrived.
     on_arrival: Arc<Mutex<Option<OnArrival>>>,
+    /// Set when it stops: its connections end ([`Connection`]).
+    stopping: watch::Sender<bool>,
+    /// How many connections are open.
+    open: Arc<AtomicUsize>,
+    /// How many resets the stack has sent.
+    resets: watch::Receiver<usize>,
+}
+
+/// A connection to the PeerAPI. When the PeerAPI stops, it fails at once and is ended with a reset, so that a sender
+/// hears at once that its file won't be taken. Without, the stack would go with the connection still open, and a
+/// sender would wait for TCP's own timeout wherever nothing else answers for this Mac, as behind a firewall that drops
+/// what comes in.
+struct Connection {
+    /// Until it is dropped.
+    stream: Option<TcpStream>,
+    stopping: watch::Receiver<bool>,
+    /// Ready once the PeerAPI stops; none once it was.
+    stopped: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    /// Counts it while it is.
+    open: Arc<AtomicUsize>,
+}
+
+impl Connection {
+    fn new(stream: TcpStream, stopping: &watch::Receiver<bool>, open: Arc<AtomicUsize>) -> Self {
+        open.fetch_add(1, Ordering::Relaxed);
+        let mut waiting = stopping.clone();
+        Self {
+            stream: Some(stream),
+            stopping: stopping.clone(),
+            // Also once the PeerAPI is gone.
+            stopped: Some(Box::pin(async move {
+                let _ = waiting.wait_for(|stopping| *stopping).await;
+            })),
+            open,
+        }
+    }
+
+    /// The stream, or why it can no longer be used.
+    fn poll_stream(&mut self, cx: &mut Context<'_>) -> std::io::Result<Pin<&mut TcpStream>> {
+        if let Some(stopped) = &mut self.stopped
+            && stopped.as_mut().poll(cx).is_ready()
+        {
+            self.stopped = None;
+        }
+        if self.stopped.is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "files are no longer taken",
+            ));
+        }
+        Ok(Pin::new(
+            self.stream
+                .as_mut()
+                .expect("the stream is kept until the end"),
+        ))
+    }
+}
+
+impl AsyncRead for Connection {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut().poll_stream(cx) {
+            Ok(stream) => stream.poll_read(cx, buf),
+            Err(e) => Poll::Ready(Err(e)),
+        }
+    }
+}
+
+impl AsyncWrite for Connection {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut().poll_stream(cx) {
+            Ok(stream) => stream.poll_write(cx, buf),
+            Err(e) => Poll::Ready(Err(e)),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut().poll_stream(cx) {
+            Ok(stream) => stream.poll_flush(cx),
+            Err(e) => Poll::Ready(Err(e)),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut().poll_stream(cx) {
+            Ok(stream) => stream.poll_shutdown(cx),
+            Err(e) => Poll::Ready(Err(e)),
+        }
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.open.fetch_sub(1, Ordering::Relaxed);
+        if let Some(stream) = self.stream.take().filter(|_| *self.stopping.borrow()) {
+            // `abort` marks the stream before its future runs: dropped unrun, the stream asks the stack for a reset.
+            drop(stream.abort());
+        }
+    }
 }
 
 /// What a file's arrival calls.
@@ -78,9 +195,18 @@ impl PeerApi {
         std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         let inbox = Arc::new(Mutex::new(waiting(&folder)?));
         let on_arrival: Arc<Mutex<Option<OnArrival>>> = Arc::default();
+        let (counted, resets) = watch::channel(0);
+        let out = move |packet: Vec<u8>| {
+            if is_reset(&packet) {
+                counted.send_modify(|resets| *resets += 1);
+            }
+            out(packet);
+        };
         let stack = Stack::start(&ips, tcp_buffer(), out)
             .await
             .map_err(|e| format!("the PeerAPI's addresses: {e}"))?;
+        let (stopping, stop_watch) = watch::channel(false);
+        let open = Arc::new(AtomicUsize::new(0));
         let channel = &stack.channel;
         let mut tasks = Vec::new();
         let stop = |tasks: Vec<JoinHandle<()>>| tasks.iter().for_each(JoinHandle::abort);
@@ -95,6 +221,7 @@ impl PeerApi {
                 }
             };
             let connected = connected.clone();
+            let (stop_watch, open) = (stop_watch.clone(), open.clone());
             tasks.push(tokio::spawn(async move {
                 loop {
                     let accepted =
@@ -104,7 +231,7 @@ impl PeerApi {
                             .map_err(|e| e.to_string())
                             .map(|stream| {
                                 let peer = stream.remote_addr();
-                                (stream, peer)
+                                (Connection::new(stream, &stop_watch, open.clone()), peer)
                             });
                     let failed = accepted.is_err();
                     if connected.send(accepted).await.is_err() || failed {
@@ -159,7 +286,44 @@ impl PeerApi {
             tasks,
             wanted_at: Mutex::new(Instant::now()),
             on_arrival,
+            stopping,
+            open,
+            resets,
         })
+    }
+
+    /// Stops taking files: each open connection is ended with a reset, which this waits for the stack to send, for
+    /// [`RESETS_WAIT`] at most. The stack keeps running until the PeerAPI is dropped.
+    pub async fn stop(&self) {
+        let mut resets = self.resets.clone();
+        let (before, open) = (*resets.borrow(), self.open.load(Ordering::Relaxed));
+        self.stopping.send_replace(true);
+        for task in &self.tasks {
+            task.abort();
+        }
+        if open == 0 {
+            return;
+        }
+        let sent = tokio::time::timeout(
+            RESETS_WAIT,
+            resets.wait_for(|resets| *resets >= before + open),
+        )
+        .await
+        .is_ok_and(|sent| sent.is_ok());
+        if !sent {
+            let sent = *resets.borrow() - before;
+            tracing::warn!(
+                open,
+                sent,
+                "not all connections to the PeerAPI were reset in time"
+            );
+        }
+    }
+
+    /// As if the app last asked for files longer ago than [`WANTED_FOR`].
+    #[cfg(test)]
+    pub(crate) fn wanted_long_ago(&self) {
+        *lock(&self.wanted_at) = Instant::now() - WANTED_FOR - Duration::from_secs(1);
     }
 
     /// Calls `on_arrival` whenever a file has arrived.
@@ -388,11 +552,14 @@ mod tests {
             .await
             .unwrap(),
         );
-        // What the phone sends reaches the PeerAPI as the tunnel hands it packets: through `take`.
-        let taker = api.clone();
+        // What the phone sends reaches the PeerAPI as the tunnel hands it packets: through `take`. Once the PeerAPI is
+        // gone, nothing answers, as behind a firewall that drops what comes in.
+        let taker = Arc::downgrade(&api);
         tasks.push(tokio::spawn(async move {
             while let Some(packet) = from_phone.recv_async().await {
-                assert!(taker.take(&packet), "the phone sent only to the PeerAPI");
+                if let Some(api) = taker.upgrade() {
+                    assert!(api.take(&packet), "the phone sent only to the PeerAPI");
+                }
             }
         }));
         (api, channel, tasks)
@@ -578,6 +745,37 @@ mod tests {
         );
     }
 
+    /// When the PeerAPI stops while a file comes, the sender hears it within a second, even when nothing answers what it
+    /// sends after, as behind a firewall that drops what comes in: else it would wait for TCP's own timeout.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sender_hears_at_once_that_files_are_no_longer_taken() {
+        let folder = tempfile::tempdir().unwrap();
+        let (api, mut stream, tasks) = phone_and_peerapi(folder.path()).await;
+        let head =
+            "PUT /v0/put/big.bin HTTP/1.1\r\nHost: peer\r\nContent-Length: 1073741824\r\n\r\n";
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let chunk = vec![0x5a; 64 << 10];
+        for _ in 0..4 {
+            stream.write_all(&chunk).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let stopped = Instant::now();
+        api.stop().await;
+        // From now on, what the phone sends reaches nothing.
+        drop(api);
+        let heard = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Err(e) = stream.write_all(&chunk).await {
+                    return e;
+                }
+            }
+        })
+        .await
+        .expect("the sender heard nothing for 2 s");
+        eprintln!("the sender heard \"{heard}\" after {:?}", stopped.elapsed());
+        tasks.iter().for_each(JoinHandle::abort);
+    }
+
     #[tokio::test]
     async fn files_are_unwanted_once_the_app_stops_asking() {
         let folder = tempfile::tempdir().unwrap();
@@ -586,8 +784,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!api.is_unwanted());
-        let long_ago = Instant::now() - WANTED_FOR - Duration::from_secs(1);
-        *lock(&api.wanted_at) = long_ago;
+        api.wanted_long_ago();
         assert!(api.is_unwanted());
         api.wanted();
         assert!(!api.is_unwanted());

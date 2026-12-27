@@ -77,14 +77,26 @@ impl Drop for Stack {
 /// The source and destination of a TCP packet. IPv6 with extension headers is not read: the peers of
 /// the engine's connections send none.
 pub fn tcp_ends(packet: &[u8]) -> Option<(SocketAddr, SocketAddr)> {
+    let (from, to, header) = tcp_header(packet)?;
+    let ports = packet.get(header..header + 4)?;
+    Some((
+        SocketAddr::new(from, u16::from_be_bytes([ports[0], ports[1]])),
+        SocketAddr::new(to, u16::from_be_bytes([ports[2], ports[3]])),
+    ))
+}
+
+/// Whether a packet is a TCP reset, read as [`tcp_ends`].
+pub fn is_reset(packet: &[u8]) -> bool {
+    const RST: u8 = 0x04;
+    tcp_header(packet)
+        .and_then(|(_, _, header)| packet.get(header + 13))
+        .is_some_and(|flags| flags & RST != 0)
+}
+
+/// The source and destination addresses of a TCP packet, and where its TCP header begins.
+fn tcp_header(packet: &[u8]) -> Option<(IpAddr, IpAddr, usize)> {
     const TCP: u8 = 6;
-    let ends = |from: IpAddr, to: IpAddr, header: usize| {
-        let ports = packet.get(header..header + 4)?;
-        Some((
-            SocketAddr::new(from, u16::from_be_bytes([ports[0], ports[1]])),
-            SocketAddr::new(to, u16::from_be_bytes([ports[2], ports[3]])),
-        ))
-    };
+    let ends = |from: IpAddr, to: IpAddr, header: usize| Some((from, to, header));
     match packet.first()? >> 4 {
         4 => {
             let header = usize::from(packet.first()? & 0x0f) * 4;
