@@ -267,8 +267,24 @@ impl Net {
         self.send_netmaps_by(nth, None);
     }
 
+    /// As [`Net::send_netmaps`]; returns whether the engine says it has its UDP port ([`Net::mac_has_its_port`]).
+    #[must_use]
+    pub(super) fn try_send_netmaps(&self, nth: usize) -> bool {
+        self.try_send_netmaps_by(nth, None)
+    }
+
     /// As [`Net::send_netmaps`], with each node told that `delay` is the other's endpoint, if there is one.
     fn send_netmaps_by(&self, nth: usize, delay: Option<&Delay>) {
+        let port = self.mac_port;
+        assert!(
+            self.try_send_netmaps_by(nth, delay),
+            "the engine didn't say it has UDP port {port}, which the peer is told: another program may have taken it first"
+        );
+    }
+
+    /// As [`Net::send_netmaps_by`]; returns whether the engine says it has its UDP port ([`Net::mac_has_its_port`]).
+    #[must_use]
+    fn try_send_netmaps_by(&self, nth: usize, delay: Option<&Delay>) -> bool {
         self.control_runtime
             .block_on(self.control.wait_for(|requests| requests.streams == nth));
         let mut mac = describe_mac(&self.keys, self.control.disco_key(), self.mac_port);
@@ -285,24 +301,30 @@ impl Net {
             "UserProfiles": [{"ID": 1, "LoginName": "someone@example.com", "DisplayName": "Someone"}],
         }));
         self.peer.knows_described(mac, 0..=u16::MAX);
-        self.mac_has_its_port();
+        self.mac_has_its_port()
     }
 
-    /// Fails within 30 s if the engine got the UDP port that the netmap gives the peer for it neither for IPv4 nor for
-    /// IPv6: another program took it between [`free_port`] and the engine's start, and the engine took others (#37).
-    /// The peer would send to the wrong port for as long as a test waits. With one of the two, the peer finds the Mac
-    /// on the other loopback address.
-    pub(super) fn mac_has_its_port(&self) {
-        let port = self.mac_port;
-        let said = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.control_runtime
-                .block_on(self.control.wait_for_endpoint(port))
-        }));
-        assert!(
-            said.is_ok(),
-            "the engine didn't say it has UDP port {port}, which the peer is told: another program may have taken it first"
-        );
+    /// Whether the engine says, within 30 s, that it has the UDP port that the netmap gives the peer for it, for IPv4
+    /// or IPv6 ([`said_its_port`]). With one of the two, the peer finds the Mac on the other loopback address.
+    #[must_use]
+    pub(super) fn mac_has_its_port(&self) -> bool {
+        said_its_port(&self.control_runtime, &self.control, self.mac_port)
     }
+}
+
+/// Whether a node tells `control`, within 30 s, that it has UDP `port`. If not, another program likely took it between
+/// [`free_port`] and the node's start, and the node took another, which those that know it aren't told: they would
+/// send to the wrong port for as long as a test waits (#37).
+#[must_use]
+pub(super) fn said_its_port(
+    runtime: &tokio::runtime::Runtime,
+    control: &TestControl,
+    port: u16,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.block_on(control.wait_for_endpoint(port))
+    }))
+    .is_ok()
 }
 
 /// The node control describes this Mac as.
@@ -625,32 +647,94 @@ async fn hold_and_pass(
 }
 
 /// As [`tailnet`], with the peer and the engine reaching each other by the [`Delay`] that `delay` starts, if it does.
-fn tailnet_by(delay: impl FnOnce(&Net) -> Option<Delay>) -> (Tailnet, Option<Delay>) {
-    let net = Net::start();
-    let delay = delay(&net);
-    let (to_mac, from_tailnet) = mpsc::channel();
-    let engine = Engine::start_with(
-        Arc::new(Mac(Mutex::new(to_mac))),
-        None,
-        net.state_dir.path(),
-        net.config(),
-        // Not by signing out either.
-        Box::new(|what| panic!("{what} broke")),
-        Arc::default(),
-    )
-    .unwrap();
-    net.send_netmaps_by(1, delay.as_ref());
-    wait_for_status(&engine, "running", |s| {
-        s.state == State::Running && !s.peers.is_empty()
-    });
-    (
-        Tailnet {
+fn tailnet_by(delay: impl Fn(&Net) -> Option<Delay>) -> (Tailnet, Option<Delay>) {
+    let (tailnet, delay, _) = tailnet_trying(delay, 0);
+    (tailnet, delay)
+}
+
+/// How often a tailnet is started again because the engine's UDP port was taken (#37).
+pub(super) const PORT_TRIES: usize = 3;
+
+/// As [`tailnet_by`], with the engine's UDP port taken by another socket for the first `taken` tries; also returns
+/// how many tries it took. The port is chosen free and then let go, as the engine must bind it itself, so another
+/// program can take it meanwhile: then the engine takes another, which the peer isn't told, and all starts again with a
+/// new port, up to [`PORT_TRIES`] times. Nothing else is tried again (#37).
+fn tailnet_trying(
+    delay: impl Fn(&Net) -> Option<Delay>,
+    taken: usize,
+) -> (Tailnet, Option<Delay>, usize) {
+    for attempt in 1..=PORT_TRIES {
+        let net = Net::start();
+        let holders: Vec<std::net::UdpSocket> = if attempt <= taken {
+            hold_port(net.mac_port)
+        } else {
+            Vec::new()
+        };
+        let delay = delay(&net);
+        let (to_mac, from_tailnet) = mpsc::channel();
+        let engine = Engine::start_with(
+            Arc::new(Mac(Mutex::new(to_mac))),
+            None,
+            net.state_dir.path(),
+            net.config(),
+            // Not by signing out either.
+            Box::new(|what| panic!("{what} broke")),
+            Arc::default(),
+        )
+        .unwrap();
+        if !net.try_send_netmaps_by(1, delay.as_ref()) {
+            eprintln!(
+                "the engine didn't say it has UDP port {}, which the peer is told: another program may have taken it \
+                 first; try {attempt} of {PORT_TRIES}",
+                net.mac_port
+            );
+            engine.stop();
+            continue;
+        }
+        drop(holders);
+        wait_for_status(&engine, "running", |s| {
+            s.state == State::Running && !s.peers.is_empty()
+        });
+        let tailnet = Tailnet {
             engine,
             net,
             from_tailnet,
-        },
-        delay,
-    )
+        };
+        return (tailnet, delay, attempt);
+    }
+    panic!("the engine's UDP port was taken {PORT_TRIES} times in a row");
+}
+
+/// Takes UDP `port` on every address, as another program would: IPv4, and IPv6 too where the system lets it apart.
+fn hold_port(port: u16) -> Vec<std::net::UdpSocket> {
+    let v4 =
+        std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).expect("the chosen port is free");
+    let mut held = vec![v4];
+    // macOS lets an IPv6 socket share the port with an IPv4 one only if it is IPv6 alone; std's sockets aren't, so this
+    // one may be refused, and the IPv4 one then covers what a program on both would.
+    if let Ok(v6) = std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, port)) {
+        held.push(v6);
+    }
+    held
+}
+
+/// #37: another program takes the engine's UDP port between the test's choice and the engine's start. The engine takes
+/// another, and says so to control; the test sees that its port wasn't said, and starts again with a new one, after
+/// which packets flow both ways.
+#[test]
+fn a_taken_udp_port_is_tried_again_with_another() {
+    with_watchdog(|| {
+        let (tailnet, _, tries) = tailnet_trying(|_| None, 1);
+        assert_eq!(tries, 2);
+        packets_flow_both_ways(
+            &tailnet.engine,
+            &tailnet.net.runtime,
+            &tailnet.net.peer,
+            &tailnet.from_tailnet,
+            b"after",
+        );
+        tailnet.engine.stop();
+    });
 }
 
 /// Runs `test` on a thread of its own, and fails if it takes longer than [`WATCHDOG`].

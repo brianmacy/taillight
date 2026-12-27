@@ -9,7 +9,7 @@ use std::{
 use taillight_core::udp;
 
 use super::{
-    full_path_test::{MAC, Net, PATIENCE},
+    full_path_test::{MAC, Net, PATIENCE, PORT_TRIES},
     *,
 };
 
@@ -92,19 +92,31 @@ fn wait_for(
 
 #[test]
 fn another_engine_takes_over_from_one_that_keeps_panicking() {
-    let net = Net::start();
     let (mac, from_tailnet) = mac();
     let keeper = Keeper::default();
     // No exit node is there, so internet traffic is blocked, before and after.
     let settings = "exit_nodes: [gone]\n";
-    keeper
-        .start_with(
-            mac.clone(),
-            Some(settings),
-            net.state_dir.path(),
-            net.config(),
-        )
-        .unwrap();
+    // The first engine starts again with a new UDP port if another program took its own (#37). The next ones bind it
+    // again after the one before: one taken then fails with the reason.
+    let net = (1..=PORT_TRIES)
+        .find_map(|attempt| {
+            let net = Net::start();
+            keeper
+                .start_with(
+                    mac.clone(),
+                    Some(settings),
+                    net.state_dir.path(),
+                    net.config(),
+                )
+                .unwrap();
+            if net.try_send_netmaps(1) {
+                return Some(net);
+            }
+            eprintln!("the engine didn't say it has its UDP port: try {attempt} of {PORT_TRIES}");
+            keeper.stop();
+            None
+        })
+        .expect("the engine's UDP port was taken every time");
     let socket = net.runtime.block_on(net.peer.bind(PORT));
     let to_mac = SocketAddr::new(MAC.into(), PORT);
     let send = || {
@@ -125,7 +137,6 @@ fn another_engine_takes_over_from_one_that_keeps_panicking() {
     };
     let running = |s: &Status| s.state == State::Running && s.blocking && !s.peers.is_empty();
 
-    net.send_netmaps(1);
     wait_for(&keeper, "the first engine", || {}, running);
     arrives();
 

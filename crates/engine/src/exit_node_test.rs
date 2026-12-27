@@ -23,7 +23,10 @@ use tailscale::testing::{TestControl, free_port};
 use ts_keys::NodeState;
 
 use super::{
-    full_path_test::{MAC, PATIENCE, describe_mac, runtime, wait_for_status, with_watchdog},
+    full_path_test::{
+        MAC, PATIENCE, PORT_TRIES, describe_mac, runtime, said_its_port, wait_for_status,
+        with_watchdog,
+    },
     *,
 };
 
@@ -262,12 +265,33 @@ struct Setup {
     _state_dir: tempfile::TempDir,
 }
 
-/// Starts it all with `when_no_exit_node`, and waits until the engine is Running with both nodes as peers.
+/// Starts it all with `when_no_exit_node`, and waits until the engine is Running with both nodes as peers. The UDP
+/// ports are chosen free and let go, as each node must bind its own: if another program takes one meanwhile, all starts
+/// again with new ones, up to [`PORT_TRIES`] times (#37).
 fn setup(when_no_exit_node: &str) -> Setup {
+    for attempt in 1..=PORT_TRIES {
+        if let Some(setup) = setup_once(when_no_exit_node) {
+            return setup;
+        }
+        eprintln!(
+            "a node didn't say it has the UDP port it was given: try {attempt} of {PORT_TRIES}"
+        );
+    }
+    panic!("a node's UDP port was taken {PORT_TRIES} times in a row");
+}
+
+/// As [`setup`], once; none if a node didn't get the UDP port that the others are told.
+fn setup_once(when_no_exit_node: &str) -> Option<Setup> {
     let rt = runtime();
     let control_rt = runtime();
     let control = control_rt.block_on(TestControl::start());
     let nodes = [ExitNode::start(&rt, 2), ExitNode::start(&rt, 3)];
+    if !nodes
+        .iter()
+        .all(|node| said_its_port(&rt, &node.control, node.port))
+    {
+        return None;
+    }
 
     let state_dir = tempfile::tempdir().unwrap();
     let keys = NodeState::generate();
@@ -310,6 +334,10 @@ fn setup(when_no_exit_node: &str) -> Setup {
         "PacketFilter": [{"SrcIPs": ["*"], "DstPorts": [{"IP": "*", "Ports": every_port}]}],
         "UserProfiles": [{"ID": 1, "LoginName": "someone@example.com", "DisplayName": "Someone"}],
     }));
+    if !said_its_port(&control_rt, &control, mac_port) {
+        engine.stop();
+        return None;
+    }
     for node in &nodes {
         node.knows(&described);
     }
@@ -318,7 +346,7 @@ fn setup(when_no_exit_node: &str) -> Setup {
             s.state == State::Running && s.peers.len() == 2
         });
     });
-    Setup {
+    Some(Setup {
         engine,
         mac,
         from_tailnet,
@@ -326,7 +354,7 @@ fn setup(when_no_exit_node: &str) -> Setup {
         rt,
         _control_rt: control_rt,
         _state_dir: state_dir,
-    }
+    })
 }
 
 impl Setup {
