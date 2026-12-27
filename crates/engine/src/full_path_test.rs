@@ -264,13 +264,23 @@ impl Net {
 
     /// Sends each node its netmap once an engine has asked for one, the `nth` time that one does.
     pub(super) fn send_netmaps(&self, nth: usize) {
+        self.send_netmaps_by(nth, None);
+    }
+
+    /// As [`Net::send_netmaps`], with each node told that `delay` is the other's endpoint, if there is one.
+    fn send_netmaps_by(&self, nth: usize, delay: Option<&Delay>) {
         self.control_runtime
             .block_on(self.control.wait_for(|requests| requests.streams == nth));
-        let mac = describe_mac(&self.keys, self.control.disco_key(), self.mac_port);
+        let mut mac = describe_mac(&self.keys, self.control.disco_key(), self.mac_port);
+        let mut peer = self.peer.describe();
+        if let Some(delay) = delay {
+            mac["Endpoints"] = json!([format!("127.0.0.1:{}", delay.for_peer)]);
+            peer["Endpoints"] = json!([format!("127.0.0.1:{}", delay.for_mac)]);
+        }
         let every_port = json!({"First": 0, "Last": u16::MAX});
         self.control.send(&json!({
             "Node": mac,
-            "Peers": [self.peer.describe()],
+            "Peers": [peer],
             "PacketFilter": [{"SrcIPs": ["*"], "DstPorts": [{"IP": "*", "Ports": every_port}]}],
             "UserProfiles": [{"ID": 1, "LoginName": "someone@example.com", "DisplayName": "Someone"}],
         }));
@@ -504,7 +514,75 @@ pub(super) struct Tailnet {
 
 /// Starts the engine and its peer, and waits until the engine is Running with the peer in its status.
 pub(super) fn tailnet() -> Tailnet {
+    tailnet_by(|_| None).0
+}
+
+/// A UDP path between the peer and the engine on this machine that holds each datagram for half a round trip each
+/// way, as a distant peer would (#36). Each side is told that the path is the other's endpoint.
+struct Delay {
+    /// The port that the peer sends to for the engine.
+    for_peer: u16,
+    /// The port that the engine sends to for the peer.
+    for_mac: u16,
+}
+
+impl Delay {
+    fn start(net: &Net, round_trip: Duration) -> Delay {
+        let (peer, mac) = (net.peer.port, net.mac_port);
+        net.runtime.block_on(async {
+            let bind =
+                || async { Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap()) };
+            let (for_peer, for_mac) = (bind().await, bind().await);
+            let ports = (
+                for_peer.local_addr().unwrap().port(),
+                for_mac.local_addr().unwrap().port(),
+            );
+            let hold = round_trip / 2;
+            let at = |port| SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
+            tokio::spawn(hold_and_pass(
+                for_peer.clone(),
+                for_mac.clone(),
+                at(mac),
+                hold,
+            ));
+            tokio::spawn(hold_and_pass(for_mac, for_peer, at(peer), hold));
+            Delay {
+                for_peer: ports.0,
+                for_mac: ports.1,
+            }
+        })
+    }
+}
+
+/// Passes each datagram that comes to `from` on from `by` to `to`, `hold` after it came, in the order they came.
+async fn hold_and_pass(
+    from: Arc<tokio::net::UdpSocket>,
+    by: Arc<tokio::net::UdpSocket>,
+    to: SocketAddr,
+    hold: Duration,
+) {
+    let (held, mut due) = tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+    tokio::spawn(async move {
+        while let Some((at, datagram)) = due.recv().await {
+            tokio::time::sleep_until(at).await;
+            by.send_to(&datagram, to).await.ok();
+        }
+    });
+    let mut buffer = vec![0; 65536];
+    while let Ok((n, _)) = from.recv_from(&mut buffer).await {
+        if held
+            .send((tokio::time::Instant::now() + hold, buffer[..n].to_vec()))
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// As [`tailnet`], with the peer and the engine reaching each other by the [`Delay`] that `delay` starts, if it does.
+fn tailnet_by(delay: impl FnOnce(&Net) -> Option<Delay>) -> (Tailnet, Option<Delay>) {
     let net = Net::start();
+    let delay = delay(&net);
     let (to_mac, from_tailnet) = mpsc::channel();
     let engine = Engine::start_with(
         Arc::new(Mac(Mutex::new(to_mac))),
@@ -516,15 +594,18 @@ pub(super) fn tailnet() -> Tailnet {
         Arc::default(),
     )
     .unwrap();
-    net.send_netmaps(1);
+    net.send_netmaps_by(1, delay.as_ref());
     wait_for_status(&engine, "running", |s| {
         s.state == State::Running && !s.peers.is_empty()
     });
-    Tailnet {
-        engine,
-        net,
-        from_tailnet,
-    }
+    (
+        Tailnet {
+            engine,
+            net,
+            from_tailnet,
+        },
+        delay,
+    )
 }
 
 /// Runs `test` on a thread of its own, and fails if it takes longer than [`WATCHDOG`].
@@ -1143,13 +1224,48 @@ fn a_resolver_on_the_tailnet_is_asked_over_tcp_through_the_tunnel() {
 #[test]
 #[ignore = "a measurement: run alone, in the build being measured"]
 fn taildrop_throughput() {
-    const SIZE: usize = 256 << 20;
+    send_a_file(tailnet(), "");
+}
+
+/// As [`taildrop_throughput`], from a peer at a round trip of `TAILLIGHT_TEST_ROUND_TRIP_MS` (50 if not set), where
+/// the receive window limits it: 512 KiB for each round trip is 10.5 MB/s at 50 ms (#36).
+#[test]
+#[ignore = "a measurement: run alone, in the build being measured"]
+fn taildrop_throughput_over_a_round_trip() {
+    let round_trip = Duration::from_millis(
+        std::env::var("TAILLIGHT_TEST_ROUND_TRIP_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+            .unwrap_or(50),
+    );
+    let (tailnet, _delay) = tailnet_by(|net| Some(Delay::start(net, round_trip)));
+    // The delay is the only way between them.
+    let start = Instant::now();
+    packets_flow_both_ways(
+        &tailnet.engine,
+        &tailnet.net.runtime,
+        &tailnet.net.peer,
+        &tailnet.from_tailnet,
+        b"ping",
+    );
+    assert!(start.elapsed() >= round_trip, "{:?}", start.elapsed());
+    send_a_file(tailnet, &format!(" at a round trip of {round_trip:?}"));
+}
+
+/// Sends a file of `TAILLIGHT_TEST_TAILDROP_MIB` MiB (256 if not set) from the peer into the inbox, and says how long
+/// it took.
+fn send_a_file(tailnet: Tailnet, how: &str) {
     const CHUNK: usize = 64 << 10;
+    let mib: usize = std::env::var("TAILLIGHT_TEST_TAILDROP_MIB")
+        .ok()
+        .and_then(|mib| mib.parse().ok())
+        .unwrap_or(256);
+    let size = mib << 20;
     let Tailnet {
         engine,
         net,
         from_tailnet,
-    } = tailnet();
+    } = tailnet;
     packets_flow_both_ways(&engine, &net.runtime, &net.peer, &from_tailnet, b"before");
     assert_eq!(engine.answer(Request::Taildrop { on: true }), Response::Ok);
     let port = wait_for_status(&engine, "the PeerAPI", |s| s.peerapi_port.is_some())
@@ -1160,10 +1276,10 @@ fn taildrop_throughput() {
         let to = SocketAddr::new(MAC.into(), port);
         let mut stream = net.peer.tcp_connect(PEER_PORT + 1, to).await.unwrap();
         let head =
-            format!("PUT /v0/put/big.bin HTTP/1.1\r\nHost: peer\r\nContent-Length: {SIZE}\r\n\r\n");
+            format!("PUT /v0/put/big.bin HTTP/1.1\r\nHost: peer\r\nContent-Length: {size}\r\n\r\n");
         stream.write_all(head.as_bytes()).await.unwrap();
         let chunk = vec![0x5a; CHUNK];
-        for _ in 0..SIZE / CHUNK {
+        for _ in 0..size / CHUNK {
             stream.write_all(&chunk).await.unwrap();
         }
         let mut answer = vec![0; 1024];
@@ -1176,10 +1292,10 @@ fn taildrop_throughput() {
     let took = start.elapsed();
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     eprintln!(
-        "TAILDROP {} MiB in {:.2} s: {:.0} MB/s",
-        SIZE >> 20,
+        "TAILDROP {} MiB{how} in {:.2} s: {:.1} MB/s",
+        size >> 20,
         took.as_secs_f64(),
-        SIZE as f64 / took.as_secs_f64() / 1e6
+        size as f64 / took.as_secs_f64() / 1e6
     );
     engine.stop();
 }
