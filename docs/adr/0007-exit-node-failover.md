@@ -226,10 +226,11 @@ than after its pause. The fork tells the changes of all peers at once, so the en
 they were at the last change; other peers' wake nothing.
 
 This is expected to help where the tunnel knew before the probes did: after sleep or a network change, or while this Mac
-is idle and probed every 10 s. That is not measured yet: the live runs L1 and L3 decide whether it stays. A node that goes dark in the middle of traffic is still failed by two rounds, about 4 s, before the
-tunnel's 13 and 15 s. Measured in the end-to-end tests (exit_node_test.rs, 4 runs each, before and after): a node that stops
-forwarding 9.1 s (one 6.1 s) both ways; one that goes away 9.1 s before, 9.1 s and 7.6 s after (twice each). The time
-includes the test's own sending every half second.
+is idle and probed every 10 s. That is not measured yet: the live runs L1 and L3 decide whether it stays. A node that
+goes dark in the middle of traffic is still failed by two rounds, about 4 s, before the tunnel's 13 and 15 s. Measured
+in the end-to-end tests (exit_node_test.rs, 4 runs each, before and after): a node that stops forwarding 9.1 s (one
+6.1 s) both ways; one that goes away 9.1 s before, 9.1 s and 7.6 s after (twice each). The time includes the test's own
+sending every half second.
 
 ### Live, 2026-12-16
 

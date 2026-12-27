@@ -1704,7 +1704,9 @@ fn key_of(shared: &Shared, node: &str) -> Option<String> {
 }
 
 /// What the tunnel says of the peer `key` that matters for the exit node in use: all but the times of the last packets
-/// each way, which move on with each of them.
+/// each way, which move on with each of them, and since when what was sent is unanswered, which comes and goes with
+/// each round trip while there is traffic. When nothing answers for 15 s, the fork starts a handshake, so
+/// `handshake_pending` tells that change (ts_tunnel endpoint.rs, `NoAnswer`).
 fn health_that_matters(
     health: &[(String, tailscale::PeerHealth)],
     key: &str,
@@ -1713,6 +1715,7 @@ fn health_that_matters(
     Some(tailscale::PeerHealth {
         last_received: None,
         last_sent: None,
+        unanswered_since: None,
         ..health.clone()
     })
 }
@@ -2617,11 +2620,36 @@ mod tests {
             Some("exit"),
             &health(moved, pending(4))
         ));
-        // The node in use's handshake waits, and is repeated.
+        // With traffic, what the node in use was sent is unanswered for a moment, again and again, while the other
+        // peer's handshake is repeated: nothing that matters either.
+        let unanswered = |since| tailscale::PeerHealth {
+            unanswered_since: since,
+            ..Default::default()
+        };
+        for (n, since) in [
+            Some(now),
+            Some(now + Duration::from_millis(30)),
+            None,
+            Some(now + Duration::from_secs(1)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(!node_in_use_changed(
+                &mut last,
+                Some("exit"),
+                &health(unanswered(since), pending(5 + n as u32))
+            ));
+        }
+        // After 15 s without an answer the node in use's handshake waits, and is repeated.
+        let waiting = tailscale::PeerHealth {
+            unanswered_since: Some(now + Duration::from_secs(1)),
+            ..pending(1)
+        };
         assert!(node_in_use_changed(
             &mut last,
             Some("exit"),
-            &health(pending(1), pending(4))
+            &health(waiting, pending(9))
         ));
         assert!(node_in_use_changed(
             &mut last,
