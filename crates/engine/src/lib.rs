@@ -1685,12 +1685,7 @@ async fn watch_exit_node(shared: Arc<Shared>) {
 
 /// What the tunnel says of the peer with the stable id `node`, if the fork says anything of it (#34).
 async fn tunnel_of(shared: &Shared, node: &str) -> Option<failover::Tunnel> {
-    let key = lock(&shared.status)
-        .peers
-        .iter()
-        .find(|d| d.id == node)?
-        .key
-        .clone();
+    let key = key_of(shared, node)?;
     let health = shared.device.peer_health().await.ok()?;
     let (_, health) = health.into_iter().find(|(k, _)| k.to_string() == key)?;
     let at = |time: Option<std::time::Instant>| time.map(tokio::time::Instant::from_std);
@@ -1702,8 +1697,46 @@ async fn tunnel_of(shared: &Shared, node: &str) -> Option<failover::Tunnel> {
     })
 }
 
-/// Wakes the watch of the exit node in use whenever the fork says that the tunnel to a peer changed in a way that
-/// matters, such as a handshake that waits or gave up, or a long silence: its next round comes at once (#34).
+/// The node key of the peer with the stable id `node`, as text.
+fn key_of(shared: &Shared, node: &str) -> Option<String> {
+    let status = lock(&shared.status);
+    Some(status.peers.iter().find(|d| d.id == node)?.key.clone())
+}
+
+/// What the tunnel says of the peer `key` that matters for the exit node in use: all but the times of the last packets
+/// each way, which move on with each of them.
+fn health_that_matters(
+    health: &[(String, tailscale::PeerHealth)],
+    key: &str,
+) -> Option<tailscale::PeerHealth> {
+    let (_, health) = health.iter().find(|(k, _)| k == key)?;
+    Some(tailscale::PeerHealth {
+        last_received: None,
+        last_sent: None,
+        ..health.clone()
+    })
+}
+
+/// Whether the tunnel to the node in use, `key`, changed since `last`, which this then holds: so that the changes of
+/// other peers, such as offline ones whose handshakes are repeated every 5 s, wake nothing (#34).
+fn node_in_use_changed(
+    last: &mut Option<(String, Option<tailscale::PeerHealth>)>,
+    key: Option<&str>,
+    health: &[(String, tailscale::PeerHealth)],
+) -> bool {
+    let Some(key) = key else {
+        *last = None;
+        return false;
+    };
+    let now = (key.to_owned(), health_that_matters(health, key));
+    let changed = last.as_ref() != Some(&now);
+    *last = Some(now);
+    changed
+}
+
+/// Wakes the watch of the exit node in use when the fork says that the tunnel to it changed in a way that matters,
+/// such as a handshake that waits or gave up, or a long silence: its next round comes at once (#34). The fork tells
+/// changes for all peers at once, so the node in use's own are picked out.
 async fn follow_peer_health(shared: Arc<Shared>) {
     let mut changes = match shared.device.peer_health_changes().await {
         Ok(changes) => changes,
@@ -1714,8 +1747,21 @@ async fn follow_peer_health(shared: Arc<Shared>) {
             return;
         }
     };
+    let mut last = None;
     while changes.changed().await.is_ok() {
-        shared.wake_exit_watch.notify_one();
+        changes.borrow_and_update();
+        let Ok(health) = shared.device.peer_health().await else {
+            continue;
+        };
+        let health: Vec<(String, tailscale::PeerHealth)> = health
+            .into_iter()
+            .map(|(k, h)| (k.to_string(), h))
+            .collect();
+        let node = shared.in_place.borrow().clone();
+        let key = node.and_then(|node| key_of(&shared, &node));
+        if node_in_use_changed(&mut last, key.as_deref(), &health) {
+            shared.wake_exit_watch.notify_one();
+        }
     }
 }
 
@@ -2527,6 +2573,69 @@ mod tests {
         assert!(!woke.misses_count(now));
         assert!(!woke.misses_count(now + SETTLE - Duration::from_millis(1)));
         assert!(woke.misses_count(now + SETTLE));
+    }
+
+    /// Only the node in use's changes wake its watch: another peer's repeated handshakes don't, nor do the times of
+    /// the last packets (#34).
+    #[test]
+    fn only_the_node_in_use_wakes_its_watch() {
+        let now = std::time::Instant::now();
+        let pending = |initiations| tailscale::PeerHealth {
+            handshake_pending: Some(tailscale::PendingHandshake {
+                since: now,
+                initiations,
+            }),
+            ..Default::default()
+        };
+        let health = |exit: tailscale::PeerHealth, other: tailscale::PeerHealth| {
+            vec![("exit".to_owned(), exit), ("other".to_owned(), other)]
+        };
+        let mut last = None;
+        let ok = tailscale::PeerHealth::default();
+        // The first word on the node in use.
+        assert!(node_in_use_changed(
+            &mut last,
+            Some("exit"),
+            &health(ok.clone(), ok.clone())
+        ));
+        // Another peer's handshake starts and is repeated.
+        for n in 1..4 {
+            assert!(!node_in_use_changed(
+                &mut last,
+                Some("exit"),
+                &health(ok.clone(), pending(n))
+            ));
+        }
+        // Packets came and went: nothing that matters.
+        let moved = tailscale::PeerHealth {
+            last_received: Some(now),
+            last_sent: Some(now),
+            ..Default::default()
+        };
+        assert!(!node_in_use_changed(
+            &mut last,
+            Some("exit"),
+            &health(moved, pending(4))
+        ));
+        // The node in use's handshake waits, and is repeated.
+        assert!(node_in_use_changed(
+            &mut last,
+            Some("exit"),
+            &health(pending(1), pending(4))
+        ));
+        assert!(node_in_use_changed(
+            &mut last,
+            Some("exit"),
+            &health(pending(2), pending(4))
+        ));
+        // It drops out of the list: that is a change too.
+        assert!(node_in_use_changed(&mut last, Some("exit"), &[]));
+        // No node in use: nothing wakes.
+        assert!(!node_in_use_changed(
+            &mut last,
+            None,
+            &health(pending(3), ok)
+        ));
     }
 
     #[test]

@@ -221,10 +221,12 @@ round and:
 
 Otherwise the rounds decide as before: being heard from never keeps a node that doesn't answer its probes, as one that lost
 its way out still answers WireGuard. When the fork says the tunnel to a peer changed in a way that matters (a handshake
-started, repeated or given up, 15 s without an answer), the next round of probes runs at once rather than after its pause.
+started, repeated or given up, 15 s without an answer) for the node in use, the next round of probes runs at once rather
+than after its pause. The fork tells the changes of all peers at once, so the engine compares the node in use's with what
+they were at the last change; other peers' wake nothing.
 
-This helps where the tunnel knew before the probes did: after sleep or a network change, or while this Mac is idle and
-probed every 10 s. A node that goes dark in the middle of traffic is still failed by two rounds, about 4 s, before the
+This is expected to help where the tunnel knew before the probes did: after sleep or a network change, or while this Mac
+is idle and probed every 10 s. That is not measured yet: the live runs L1 and L3 decide whether it stays. A node that goes dark in the middle of traffic is still failed by two rounds, about 4 s, before the
 tunnel's 13 and 15 s. Measured in the end-to-end tests (exit_node_test.rs, 4 runs each, before and after): a node that stops
 forwarding 9.1 s (one 6.1 s) both ways; one that goes away 9.1 s before, 9.1 s and 7.6 s after (twice each). The time
 includes the test's own sending every half second.
