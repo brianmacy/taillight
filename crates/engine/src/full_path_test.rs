@@ -1431,7 +1431,7 @@ fn taildrop_throughput() {
 }
 
 /// As [`taildrop_throughput`], from a peer at a round trip of `TAILLIGHT_TEST_ROUND_TRIP_MS` (50 if not set), where
-/// the receive window limits it: 512 KiB for each round trip is 10.5 MB/s at 50 ms (#36).
+/// the windows limit it (#36).
 #[test]
 #[ignore = "a measurement: run alone, in the build being measured"]
 fn taildrop_throughput_over_a_round_trip() {
@@ -1584,9 +1584,9 @@ fn resident() -> u64 {
         * 1024
 }
 
-/// What Taildrop's connections cost in resident memory (#36), with the PeerAPI's buffer as set: `CONNECTIONS` that
-/// are only open, then each after a file of twice the buffer that the sender then stops in the middle of. One peer may
-/// hold only 8 at once; the cost of 32 is four times that. Run with `TAILLIGHT_TEST_TCP_BUFFER` at each size.
+/// What Taildrop's connections cost in resident memory (#36): `CONNECTIONS` that are only open, then each after a file
+/// of twice the most a buffer grows to (4 MiB), or of `TAILLIGHT_TEST_TCP_BUFFER` if set, that the sender then stops in
+/// the middle of. One peer may hold only 8 at once; the cost of 32 is four times that.
 #[test]
 #[ignore = "a measurement: run alone, in the build being measured"]
 fn taildrop_connection_memory() {
@@ -1594,7 +1594,7 @@ fn taildrop_connection_memory() {
     let buffer: usize = std::env::var("TAILLIGHT_TEST_TCP_BUFFER")
         .ok()
         .and_then(|size| size.parse().ok())
-        .unwrap_or(512 * 1024);
+        .unwrap_or(4 << 20);
     let Tailnet {
         engine,
         net,

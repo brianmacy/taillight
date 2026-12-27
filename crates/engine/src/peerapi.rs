@@ -27,9 +27,9 @@ use crate::stack::{FIN, RST, SYN_ACK, Stack, is_reset, tcp_ends, tcp_flags};
 
 /// How much of a file one [`PeerApi::chunk`] gives: its base64 must fit in a message.
 pub const CHUNK: usize = 256 * 1024;
-/// The stack's buffer per TCP connection: a window large enough for a file to come quickly.
-const TCP_BUFFER: usize = 512 * 1024;
-/// [`TCP_BUFFER`]; in tests, `TAILLIGHT_TEST_TCP_BUFFER` if set, to measure what another size costs.
+/// The size each TCP connection's buffers start at: the netstack's own, from which they grow with need, up to 4 MiB
+/// (a window that carries 670 Mbit/s at a round trip of 50 ms), and back when the inbox reads nothing (#36). In tests,
+/// `TAILLIGHT_TEST_TCP_BUFFER` if set, to measure what another start costs.
 fn tcp_buffer() -> usize {
     #[cfg(test)]
     if let Some(size) = std::env::var("TAILLIGHT_TEST_TCP_BUFFER")
@@ -38,7 +38,7 @@ fn tcp_buffer() -> usize {
     {
         return size;
     }
-    TCP_BUFFER
+    ts_netstack_smoltcp::netcore::Config::default().tcp_buffer_size
 }
 
 /// How many files may wait: the status names them all, and must fit in a message.
