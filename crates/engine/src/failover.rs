@@ -18,6 +18,12 @@ use crate::{
 
 /// Missed probes in a row after which the node in use has failed.
 pub const FAILED_AFTER: u32 = 2;
+/// How long data may go to the node in use with nothing back before that counts: WireGuard answers one-way traffic
+/// only with a keepalive after 10 s, so up to that is normal (brianmacy/taillight#34).
+pub const UNANSWERED_COUNTS: Duration = Duration::from_secs(13);
+/// How long a handshake with the node in use may wait for its answer before that counts: one is repeated about every
+/// 5 s, so this is one repeat unanswered.
+pub const HANDSHAKE_COUNTS: Duration = Duration::from_secs(5);
 /// How long a failed node is left alone the first time; it doubles each time it fails again.
 pub const FIRST_BACKOFF: Duration = Duration::from_secs(30);
 /// The longest a failed node is left alone.
@@ -185,6 +191,58 @@ impl Node {
     }
 }
 
+/// Scores of `auto`'s nodes this close to the best of them count as equal: [`TIE_SHARE`] percent of it, or
+/// [`TIE_GAIN`], whichever is more. Among equals the node in use keeps its place, then the nearer region goes first
+/// (brianmacy/taillight#34).
+pub const TIE_SHARE: u32 = 10;
+/// The least that counts as equal: see [`TIE_SHARE`].
+pub const TIE_GAIN: Duration = Duration::from_millis(5);
+
+/// The DERP regions as this Mac measured them: its round trip to each, by number, and which is its home.
+#[derive(Debug, Clone, Default)]
+pub struct Regions {
+    /// Each region's code, such as `nyc`, and this Mac's round trip to it.
+    pub latency: HashMap<u32, (String, Duration)>,
+    /// This Mac's home region.
+    pub home: Option<u32>,
+}
+
+/// What the tunnel says of the node in use, from the fork's peer health (brianmacy/taillight#34).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tunnel {
+    /// When the last packet came from it: data or a keepalive.
+    pub last_received: Option<Instant>,
+    /// Since when data has gone to it with nothing coming back.
+    pub unanswered_since: Option<Instant>,
+    /// Since when a handshake has waited for its answer.
+    pub handshake_pending_since: Option<Instant>,
+    /// When a handshake with it was last given up, if none has completed since.
+    pub handshake_failed: Option<Instant>,
+}
+
+impl Tunnel {
+    /// Why the node is gone, if the tunnel says so beyond doubt.
+    fn gone(&self, now: Instant) -> Option<&'static str> {
+        let lasted = |since: Option<Instant>, counts| {
+            since.is_some_and(|since| now.saturating_duration_since(since) >= counts)
+        };
+        if self.handshake_failed.is_some() {
+            Some("the handshake through it gave up")
+        } else if lasted(self.handshake_pending_since, HANDSHAKE_COUNTS) {
+            Some("no handshake answer through it")
+        } else if lasted(self.unanswered_since, UNANSWERED_COUNTS) {
+            Some("nothing back while sending")
+        } else {
+            None
+        }
+    }
+
+    /// Whether anything came from the node since `at`.
+    fn heard_since(&self, at: Instant) -> bool {
+        self.last_received.is_some_and(|last| last >= at)
+    }
+}
+
 /// The state of the choice between exit nodes.
 #[derive(Debug, Default)]
 pub struct Failover {
@@ -198,6 +256,8 @@ pub struct Failover {
     settling: bool,
     /// A node of `auto` that is clearly better than the one in use, and since when.
     better: Option<(String, Instant)>,
+    /// The DERP regions, for the tie-breaker.
+    regions: Regions,
 }
 
 /// A candidate: a peer that offers itself, and whether the user named it (rather than `auto`).
@@ -207,6 +267,23 @@ struct Candidate<'a> {
 }
 
 impl Failover {
+    /// Notes the DERP regions as this Mac measured them last.
+    pub fn note_regions(&mut self, regions: Regions) {
+        self.regions = regions;
+    }
+
+    /// How a peer's home region ranks from this Mac: its round trip there, whether it is this Mac's home too, and its
+    /// code. Peers without a known region come after those with one.
+    fn region_of(&self, peer: &Peer) -> (Option<Duration>, bool, Option<&str>) {
+        let region = peer.home_region;
+        let known = region.and_then(|r| self.regions.latency.get(&r));
+        (
+            known.map(|(_, latency)| *latency),
+            region.is_some() && region == self.regions.home,
+            known.map(|(code, _)| code.as_str()),
+        )
+    }
+
     /// The node in use, if any.
     pub fn current(&self) -> Option<&str> {
         self.current.as_ref().map(|(id, _)| id.as_str())
@@ -214,7 +291,22 @@ impl Failover {
 
     /// Notes a round of probes of the node in use. Returns whether that node has now failed, so the
     /// choice must be made again: after [`FAILED_AFTER`] rounds in a row without an answer.
+    #[cfg(test)]
     pub fn probed(&mut self, node: &str, answered: bool, now: Instant) -> bool {
+        self.probed_with(node, answered, None, now, now)
+    }
+
+    /// Notes a round of probes of the node in use that began at `began`, with what the tunnel says of the node, if known.
+    /// Returns whether that node has now failed, so the choice must be made again: after [`FAILED_AFTER`] rounds in a
+    /// row without an answer, or at once if the tunnel says it is gone and nothing came from it in the round.
+    pub fn probed_with(
+        &mut self,
+        node: &str,
+        answered: bool,
+        tunnel: Option<Tunnel>,
+        began: Instant,
+        now: Instant,
+    ) -> bool {
         let Some(since) = self.current_since(node) else {
             return false;
         };
@@ -228,6 +320,12 @@ impl Failover {
             return false;
         }
         state.missed += 1;
+        if let Some(why) = tunnel
+            .filter(|tunnel| !tunnel.heard_since(began))
+            .and_then(|tunnel| tunnel.gone(now))
+        {
+            return self.fail(node, why, now);
+        }
         state.missed >= FAILED_AFTER && self.fail(node, "no reply through it", now)
     }
 
@@ -466,7 +564,13 @@ impl Failover {
             failures
         } else if !candidates[i].named {
             match self.score(&candidates[i].peer.device.id, now) {
-                Some(score) => format!("auto, best: {}", ms(score.total)),
+                Some(score) => match self.tied_with(candidates, i, score.total, now) {
+                    Some((other, code)) => format!(
+                        "auto, {}, tied with {other}; nearer region {code}",
+                        ms(score.total)
+                    ),
+                    None => format!("auto, best: {}", ms(score.total)),
+                },
                 None => "auto, not measured yet".to_owned(),
             }
         } else if i == 0 {
@@ -474,6 +578,25 @@ impl Failover {
         } else {
             format!("choice {}", i + 1)
         }
+    }
+
+    /// The name of another node of `auto` whose score ties with `total`, and the code of candidate `i`'s home region,
+    /// if that is what put `i` first.
+    fn tied_with<'a>(
+        &'a self,
+        candidates: &'a [Candidate],
+        i: usize,
+        total: Duration,
+        now: Instant,
+    ) -> Option<(&'a str, &'a str)> {
+        let (latency, _, code) = self.region_of(candidates[i].peer);
+        let (latency, code) = (latency?, code?);
+        candidates.iter().enumerate().find_map(|(j, c)| {
+            let theirs = self.score(&c.peer.device.id, now)?.total;
+            let tied = j != i && !c.named && theirs.abs_diff(total) <= tie_band(total.min(theirs));
+            let farther = self.region_of(c.peer).0.is_none_or(|l| l > latency);
+            (tied && farther).then_some((c.peer.device.name.as_str(), code))
+        })
     }
 
     fn switch_reason(
@@ -553,15 +676,7 @@ impl Failover {
                     .filter(|p| p.device.offers_exit_node())
                     .filter(|p| !named.iter().any(|n| n.device.id == p.device.id))
                     .collect();
-                rest.sort_by_key(|p| {
-                    let score = self.score(&p.device.id, now).map(|s| s.total);
-                    (
-                        score.is_none(),
-                        score,
-                        p.device.cur_addr.is_empty(),
-                        p.device.name.to_lowercase(),
-                    )
-                });
+                self.order_auto(&mut rest, now);
                 out.extend(
                     rest.into_iter()
                         .map(|peer| Candidate { peer, named: false }),
@@ -575,6 +690,49 @@ impl Failover {
             }
         }
         out
+    }
+
+    /// Orders `auto`'s nodes: those with a score first, best first, where scores within the tie band of the best of a
+    /// group count as equal. Among equals, and among the unmeasured after those with a direct path, the node in use
+    /// keeps its place, then the nearer home region goes first, then one in this Mac's own home region, then by name.
+    fn order_auto(&self, rest: &mut Vec<&Peer>, now: Instant) {
+        let current = self.current();
+        let tie_break = |p: &Peer| {
+            let (latency, home, _) = self.region_of(p);
+            (
+                current != Some(p.device.id.as_str()),
+                latency.is_none(),
+                latency,
+                !home,
+                p.device.name.to_lowercase(),
+            )
+        };
+        let score = |p: &Peer| self.score(&p.device.id, now).map(|s| s.total);
+        rest.sort_by_key(|p| (score(p).is_none(), score(p), p.device.name.to_lowercase()));
+        let (measured, unmeasured): (Vec<&Peer>, Vec<&Peer>) =
+            rest.drain(..).partition(|p| score(p).is_some());
+        let mut groups: Vec<Vec<&Peer>> = Vec::new();
+        for peer in measured {
+            let total = score(peer).unwrap_or_default();
+            match groups.last_mut() {
+                Some(group)
+                    if total <= {
+                        let best = score(group[0]).unwrap_or_default();
+                        best + tie_band(best)
+                    } =>
+                {
+                    group.push(peer)
+                }
+                _ => groups.push(vec![peer]),
+            }
+        }
+        for mut group in groups {
+            group.sort_by_key(|p| tie_break(p));
+            rest.extend(group);
+        }
+        let mut unmeasured = unmeasured;
+        unmeasured.sort_by_key(|p| (p.device.cur_addr.is_empty(), tie_break(p)));
+        rest.extend(unmeasured);
     }
 
     /// The peers that offer themselves as exit nodes, for status: the candidates in order, then the
@@ -612,6 +770,11 @@ impl Failover {
 
 fn millis(d: Duration) -> u32 {
     u32::try_from(d.as_millis()).unwrap_or(u32::MAX)
+}
+
+/// How far above `best` a score still counts as equal to it: [`TIE_SHARE`] percent, or [`TIE_GAIN`] if more.
+fn tie_band(best: Duration) -> Duration {
+    (best * TIE_SHARE / 100).max(TIE_GAIN)
 }
 
 fn ms(d: Duration) -> String {
@@ -956,6 +1119,79 @@ mod tests {
         );
     }
 
+    /// As above, with the tunnel's word, as the fork gives it while this Mac sends all the time: while alpha is dark,
+    /// data goes unanswered from the start, and a new handshake waits from 15 s; while it is up, something comes from it
+    /// every second. One round in 7 goes unanswered while alpha is up, as with a slow resolver. alpha is never failed
+    /// while up, and never used while down for longer than two rounds.
+    #[test]
+    fn a_flapping_node_with_the_tunnels_word_fails_only_while_down() {
+        let mut f = Failover::default();
+        let peers = [exit("alpha", 2, true), exit("beta", 3, true)];
+        let s = settings(&["alpha", "beta"], WhenNoExitNode::Block);
+        let t0 = Instant::now();
+        let (mut down_in_use, mut longest_down_in_use) = (0, 0);
+        let (mut current, mut rounds, mut failed_while_up) = (None, 0_u32, Vec::new());
+        for second in 0..1800_u64 {
+            let now = t0 + Duration::from_secs(second);
+            let alpha_up = (second / 20) % 2 == 0;
+            let dark_since = t0 + Duration::from_secs(second / 20 * 20);
+            let tunnel = if alpha_up {
+                Tunnel {
+                    last_received: Some(now),
+                    ..Tunnel::default()
+                }
+            } else {
+                Tunnel {
+                    last_received: Some(dark_since - Duration::from_secs(1)),
+                    unanswered_since: Some(dark_since),
+                    handshake_pending_since: Some(dark_since + Duration::from_secs(15))
+                        .filter(|&at| at <= now),
+                    handshake_failed: None,
+                }
+            };
+            if second % 2 == 0 {
+                rounds += 1;
+                let began = now - Duration::from_millis(1500);
+                let failed = match current.as_deref() {
+                    Some("id-alpha") => {
+                        let answered = alpha_up && rounds % 7 != 0;
+                        f.probed_with("id-alpha", answered, Some(tunnel), began, now)
+                    }
+                    Some(other) => f.probed_with(other, true, None, began, now),
+                    None => false,
+                };
+                if failed && alpha_up {
+                    failed_while_up.push(second);
+                }
+            }
+            if second % 60 == 0 {
+                f.pinged(
+                    "id-alpha",
+                    alpha_up.then_some(Duration::from_millis(10)),
+                    now,
+                );
+                f.pinged("id-beta", Some(Duration::from_millis(20)), now);
+            }
+            let chosen = f.choose(&s, &peers, false, now).node;
+            assert!(chosen.is_some(), "no exit node at {second} s");
+            if chosen.as_deref() == Some("id-alpha") && !alpha_up {
+                down_in_use += 1;
+                longest_down_in_use = longest_down_in_use.max(down_in_use);
+            } else {
+                down_in_use = 0;
+            }
+            current = chosen;
+        }
+        assert!(
+            failed_while_up.is_empty(),
+            "failed while up at {failed_while_up:?}"
+        );
+        assert!(
+            longest_down_in_use <= 4,
+            "alpha was used while down for {longest_down_in_use} s"
+        );
+    }
+
     #[test]
     fn auto_prefers_direct_paths_and_does_not_flap() {
         let mut relayed = exit("alpha", 2, true);
@@ -1180,6 +1416,247 @@ mod tests {
             f.score("id-node", now).unwrap().total,
             base + NO_WAY_OUT_PENALTY
         );
+    }
+
+    /// nas in use, named first; mini named second.
+    fn nas_in_use() -> (Failover, Settings, [Peer; 2], Instant) {
+        let mut f = Failover::default();
+        let peers = [exit("nas", 2, true), exit("mini", 3, true)];
+        let s = settings(&["nas", "mini"], WhenNoExitNode::Block);
+        let t0 = Instant::now();
+        f.choose(&s, &peers, true, t0);
+        assert_eq!(f.current(), Some("id-nas"));
+        (f, s, peers, t0)
+    }
+
+    #[test]
+    fn the_tunnel_saying_the_node_is_gone_fails_it_at_the_first_unanswered_round() {
+        let t = Instant::now() + Duration::from_secs(60);
+        let cases = [
+            (
+                Tunnel {
+                    handshake_failed: Some(t),
+                    ..Tunnel::default()
+                },
+                t,
+                "the handshake through it gave up",
+            ),
+            (
+                Tunnel {
+                    handshake_pending_since: Some(t),
+                    ..Tunnel::default()
+                },
+                t + HANDSHAKE_COUNTS,
+                "no handshake answer through it",
+            ),
+            (
+                Tunnel {
+                    unanswered_since: Some(t),
+                    ..Tunnel::default()
+                },
+                t + UNANSWERED_COUNTS,
+                "nothing back while sending",
+            ),
+        ];
+        for (tunnel, now, why) in cases {
+            let (mut f, s, peers, _) = nas_in_use();
+            let began = now - Duration::from_secs(2);
+            assert!(
+                f.probed_with("id-nas", false, Some(tunnel), began, now),
+                "{why}"
+            );
+            let choice = f.choose(&s, &peers, true, now);
+            assert_eq!(choice.node.as_deref(), Some("id-mini"), "{why}");
+            assert_eq!(choice.label.unwrap(), format!("mini (nas failed: {why})"));
+        }
+    }
+
+    #[test]
+    fn a_tunnel_that_waits_less_than_it_counts_leaves_it_to_the_second_round() {
+        let t = Instant::now() + Duration::from_secs(60);
+        let soon = Duration::from_secs(1);
+        let cases = [
+            (
+                Tunnel {
+                    handshake_pending_since: Some(t),
+                    ..Tunnel::default()
+                },
+                t + HANDSHAKE_COUNTS - soon,
+            ),
+            // WireGuard's keepalive comes after 10 s of one-way traffic: 12 s says nothing yet.
+            (
+                Tunnel {
+                    unanswered_since: Some(t),
+                    ..Tunnel::default()
+                },
+                t + UNANSWERED_COUNTS - soon,
+            ),
+        ];
+        for (tunnel, now) in cases {
+            let (mut f, ..) = nas_in_use();
+            let began = now - Duration::from_secs(2);
+            assert!(!f.probed_with("id-nas", false, Some(tunnel), began, now));
+            assert!(f.probed_with("id-nas", false, Some(tunnel), began, now));
+        }
+    }
+
+    /// Something came from the node during the round: the tunnel's word doesn't fail it at once, even when it waits for
+    /// a handshake; the second round decides, as without it. Heard only before the round says nothing of it.
+    #[test]
+    fn a_node_heard_from_in_the_round_is_left_to_the_second_round() {
+        let now = Instant::now() + Duration::from_secs(60);
+        let began = now - Duration::from_secs(2);
+        for last in [
+            began + Duration::from_millis(500),
+            began - Duration::from_millis(1),
+        ] {
+            let (mut f, ..) = nas_in_use();
+            let tunnel = Tunnel {
+                last_received: Some(last),
+                handshake_pending_since: Some(now - HANDSHAKE_COUNTS * 2),
+                ..Tunnel::default()
+            };
+            let heard = last >= began;
+            assert_eq!(
+                f.probed_with("id-nas", false, Some(tunnel), began, now),
+                !heard
+            );
+            if heard {
+                assert!(f.probed_with("id-nas", false, Some(tunnel), began, now));
+            }
+        }
+    }
+
+    /// alpha and beta, direct, of `auto`, with homes in regions 1 and 2, which this Mac reaches in 40 and 10 ms.
+    fn two_regions() -> (Failover, Settings, [Peer; 2]) {
+        let mut alpha = direct(exit("alpha", 2, true));
+        alpha.home_region = Some(1);
+        let mut beta = direct(exit("beta", 3, true));
+        beta.home_region = Some(2);
+        let mut f = Failover::default();
+        f.note_regions(regions(&[(1, "far", 40), (2, "near", 10)], None));
+        (f, settings(&[AUTO], WhenNoExitNode::Block), [alpha, beta])
+    }
+
+    fn regions(list: &[(u32, &str, u64)], home: Option<u32>) -> Regions {
+        Regions {
+            latency: list
+                .iter()
+                .map(|&(id, code, ms)| (id, (code.to_owned(), Duration::from_millis(ms))))
+                .collect(),
+            home,
+        }
+    }
+
+    #[test]
+    fn among_equal_scores_the_nearer_region_is_chosen_and_said() {
+        let (mut f, s, peers) = two_regions();
+        // 50 and 54 ms: within 5 ms.
+        pings(&mut f, "id-alpha", &[50; SAMPLES]);
+        pings(&mut f, "id-beta", &[54; SAMPLES]);
+        let choice = f.choose(&s, &peers, true, Instant::now());
+        assert_eq!(choice.node.as_deref(), Some("id-beta"));
+        assert_eq!(
+            choice.label.as_deref(),
+            Some("beta (auto, 54 ms, tied with alpha; nearer region near)")
+        );
+        // Outside the band, the score decides: 50 against 56.
+        let (mut f, s, peers) = two_regions();
+        pings(&mut f, "id-alpha", &[50; SAMPLES]);
+        pings(&mut f, "id-beta", &[56; SAMPLES]);
+        let choice = f.choose(&s, &peers, true, Instant::now());
+        assert_eq!(choice.node.as_deref(), Some("id-alpha"));
+        assert_eq!(choice.label.as_deref(), Some("alpha (auto, best: 50 ms)"));
+    }
+
+    /// alpha is in use, in the farther region. beta's score swaps places with alpha's inside the band, for 30 min with
+    /// quiet traffic: alpha stays. A tie never counts as a gain.
+    #[test]
+    fn the_node_in_use_keeps_its_place_among_equals() {
+        let (mut f, s, peers) = two_regions();
+        // The regions aren't known yet when alpha is chosen.
+        f.note_regions(Regions::default());
+        pings(&mut f, "id-alpha", &[50; SAMPLES]);
+        pings(&mut f, "id-beta", &[53; SAMPLES]);
+        let t0 = Instant::now();
+        f.choose(&s, &peers, true, t0);
+        assert_eq!(f.current(), Some("id-alpha"));
+        f.note_regions(regions(&[(1, "far", 40), (2, "near", 10)], None));
+        let mut changes = Vec::new();
+        for round in 0..6 {
+            let (a, b) = if round % 2 == 0 { (53, 50) } else { (50, 53) };
+            pings(&mut f, "id-alpha", &[a; SAMPLES]);
+            pings(&mut f, "id-beta", &[b; SAMPLES]);
+            let from = t0 + Duration::from_secs(300 * round);
+            changes.extend(run(
+                &mut f,
+                &s,
+                &peers,
+                |_| true,
+                from,
+                Duration::from_secs(295),
+            ));
+        }
+        assert!(changes.is_empty(), "{changes:?}");
+    }
+
+    /// The node in use, in the nearer region, becomes clearly worse for long enough: auto moves as it always did.
+    #[test]
+    fn a_node_in_use_clearly_worse_is_left_whatever_its_region() {
+        let (mut f, s, peers) = two_regions();
+        f.note_regions(regions(&[(1, "near", 10), (2, "far", 40)], None));
+        pings(&mut f, "id-alpha", &[50; SAMPLES]);
+        pings(&mut f, "id-beta", &[52; SAMPLES]);
+        let t0 = Instant::now();
+        f.choose(&s, &peers, true, t0);
+        assert_eq!(f.current(), Some("id-alpha"));
+        pings(&mut f, "id-alpha", &[120; SAMPLES]);
+        let changes = run(&mut f, &s, &peers, |_| true, t0, Duration::from_secs(3600));
+        assert_eq!(changes, [(SWITCH_HOLD.as_secs(), "id-beta".to_owned())]);
+    }
+
+    /// Among equals a node without a known region (none in the netmap, or one missing from the report) comes after
+    /// those with one, and is still a candidate; with equal regions this Mac's home region goes first.
+    #[test]
+    fn a_node_without_a_region_comes_last_among_equals_and_home_breaks_a_tie() {
+        let (mut f, s, mut peers) = two_regions();
+        peers[1].home_region = Some(9);
+        pings(&mut f, "id-alpha", &[50; SAMPLES]);
+        pings(&mut f, "id-beta", &[50; SAMPLES]);
+        let now = Instant::now();
+        assert_eq!(
+            f.choose(&s, &peers, true, now).node.as_deref(),
+            Some("id-alpha")
+        );
+        assert_eq!(f.status(&s, &peers, now).len(), 2);
+        // The same latency to both regions: this Mac's home region goes first, whatever the names.
+        let (mut f, s, peers) = two_regions();
+        f.note_regions(regions(&[(1, "one", 20), (2, "two", 20)], Some(2)));
+        pings(&mut f, "id-alpha", &[50; SAMPLES]);
+        pings(&mut f, "id-beta", &[50; SAMPLES]);
+        assert_eq!(
+            f.choose(&s, &peers, true, now).node.as_deref(),
+            Some("id-beta")
+        );
+    }
+
+    /// The unmeasured: those with a direct path first, then the nearer region, then by name.
+    #[test]
+    fn the_unmeasured_go_direct_first_then_by_region_then_by_name() {
+        let (mut f, s, [alpha, beta]) = two_regions();
+        let mut relayed = exit("aardvark", 4, true);
+        relayed.home_region = Some(2);
+        let mut zulu = direct(exit("zulu", 5, true));
+        zulu.home_region = Some(2);
+        let peers = [alpha, beta, relayed, zulu];
+        let now = Instant::now();
+        f.choose(&s, &peers, true, now);
+        let order: Vec<String> = f
+            .status(&s, &peers, now)
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(order, ["beta", "zulu", "alpha", "aardvark"]);
     }
 
     #[test]

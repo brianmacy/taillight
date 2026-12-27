@@ -411,6 +411,22 @@ impl Setup {
     }
 }
 
+/// Waits until traffic goes through the first node, the one in use: up to [`RECOVERY`], so that one which failed while
+/// starting comes back. Says what was used meanwhile.
+fn through_the_first_node(setup: &Setup) {
+    let first_label = std::sync::Mutex::new(None);
+    let took = setup.until("through the first node", RECOVERY, |s, reached| {
+        let status = s.status();
+        first_label
+            .lock()
+            .unwrap()
+            .get_or_insert(status.exit_node.clone());
+        reached && s.carried(0) > 0 && status.exit_node_id.as_deref() == Some("n2")
+    });
+    let first = first_label.into_inner().unwrap().flatten();
+    println!("FIRST NODE in use after {took:?}; at first {first:?}");
+}
+
 /// Rows 1 and 3: the first node stops forwarding but stays in the netmap; traffic goes through the second within
 /// [`FAIL_OVER`], and back through the first after the hold ([`failover::FIRST_BACKOFF`]) and the next ping round.
 #[test]
@@ -420,15 +436,14 @@ fn an_exit_node_that_stops_forwarding_is_left_and_taken_back() {
 
 fn stops_forwarding_and_comes_back() {
     let setup = setup("block");
-    setup.until("through the first node", PATIENCE, |s, reached| {
-        reached && s.carried(0) > 0
-    });
+    through_the_first_node(&setup);
     let before = setup.carried(1);
 
     setup.nodes[0].forwarding.store(false, Ordering::Relaxed);
     let took = setup.until("through the second node", PATIENCE, |s, reached| {
         reached && s.carried(1) > before
     });
+    println!("FAILED OVER from a node that stops forwarding in {took:?}");
     assert!(took <= FAIL_OVER, "fail-over took {took:?}");
     let status = setup.status();
     assert_eq!(
@@ -480,15 +495,14 @@ fn an_exit_node_that_goes_away_is_left() {
 
 fn goes_away() {
     let mut setup = setup("block");
-    setup.until("through the first node", PATIENCE, |s, reached| {
-        reached && s.carried(0) > 0
-    });
+    through_the_first_node(&setup);
     let before = setup.carried(1);
     let Setup { nodes, rt, .. } = &mut setup;
     nodes[0].go_away(rt);
     let took = setup.until("through the second node", PATIENCE, |s, reached| {
         reached && s.carried(1) > before
     });
+    println!("FAILED OVER from a node that went away in {took:?}");
     assert!(took <= FAIL_OVER, "fail-over took {took:?}");
     setup.engine.stop();
 }

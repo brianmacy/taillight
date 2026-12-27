@@ -191,15 +191,43 @@ stays in use. It has no preference list and no direct fallback. Its blackhole wi
   starts again once the node has worked in use for 5 min, so a node that pings well but does not forward (broken NAT) is taken
   again after 13, 36, 79, 162 min rather than every 13 min (build 53). + 300 ms if it is not in use and its DNS service
   says it has no way out (below). Under 2 answers: no score ("not measured").
-- **Order:** named nodes keep their order; `auto` is the rest, best score first, then the unmeasured, direct first, then by name.
+- **Order:** named nodes keep their order; `auto` is the rest, best score first, then the unmeasured, direct first. Scores
+  within 10% or 5 ms (whichever is more) of the best of a group are equal; among equals, and among the unmeasured, the node in
+  use keeps its place, then the node whose home DERP region is nearer to this Mac goes first, then one in this Mac's own home
+  region, then by name (#34). A node whose region is unknown comes after those with one, and is still a candidate. A tie
+  never counts as a gain, so it never moves the node in use.
 - **First choice:** before any score exists, the first in that order ("auto, not measured yet"); as soon as the pings are in (a
   few seconds), it moves to the best if that is better at all and traffic is quiet.
 - **Switching while in use** (`auto_switch: when_idle`, the default; `never` turns it off): only to a node of `auto` whose score
   is at least 30% and 20 ms lower, has stayed so for 3 min, after the node in use has had 10 min, and while traffic is quiet:
   this Mac has sent no more than 20 packets a second for 30 s. A named node is never left for a better score.
 - **Status:** each candidate with its score, round trip, loss, DERP and a recent failure (`exit-node list`, `status --json`, the
-  menu), and why the node in use was chosen, such as "beta (auto, 45 ms against alpha's 60 ms)".
-- **Not yet:** the node's DERP region and its distance from the Mac.
+  menu), and why the node in use was chosen, such as "beta (auto, 45 ms against alpha's 60 ms)", or "beta (auto, 54 ms, tied
+  with alpha; nearer region nyc)" when the region broke a tie.
+- **Regions:** each node's home region comes from the netmap, and this Mac's round trip to each region from the fork's own
+  network report, read again at each refresh.
+
+### The tunnel's word (#34)
+
+The fork tells how the tunnel to each peer is doing (`Device::peer_health`): when the peer was last heard from, since when
+data has gone to it unanswered, since when a handshake waits, and whether the last one gave up. A round of probes through the
+node in use that goes unanswered fails it at once, without waiting for the second, if nothing came from the node during the
+round and:
+
+- a handshake has waited 5 s or more (one repeat unanswered): "no handshake answer through it";
+- the last handshake gave up: "the handshake through it gave up"; or
+- data has gone to it for 13 s or more with nothing back: "nothing back while sending". WireGuard answers one-way traffic only
+  with a keepalive after 10 s, so up to that is normal; 13 s leaves a margin.
+
+Otherwise the rounds decide as before: being heard from never keeps a node that doesn't answer its probes, as one that lost
+its way out still answers WireGuard. When the fork says the tunnel to a peer changed in a way that matters (a handshake
+started, repeated or given up, 15 s without an answer), the next round of probes runs at once rather than after its pause.
+
+This helps where the tunnel knew before the probes did: after sleep or a network change, or while this Mac is idle and
+probed every 10 s. A node that goes dark in the middle of traffic is still failed by two rounds, about 4 s, before the
+tunnel's 13 and 15 s. Measured in the end-to-end tests (exit_node_test.rs, 4 runs each, before and after): a node that stops
+forwarding 9.1 s (one 6.1 s) both ways; one that goes away 9.1 s before, 9.1 s and 7.6 s after (twice each). The time
+includes the test's own sending every half second.
 
 ### Live, 2026-12-16
 

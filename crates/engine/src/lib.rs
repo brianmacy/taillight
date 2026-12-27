@@ -1113,6 +1113,11 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
     shared.phase.send_replace(Phase::Running);
     keep(shared, "following the tailnet", keep_current);
     keep(shared, "watching the exit node", watch_exit_node);
+    keep(
+        shared,
+        "following the tunnel to each peer",
+        follow_peer_health,
+    );
     keep(shared, "watching for a captive portal", portal::watch);
     Ok(())
 }
@@ -1647,6 +1652,7 @@ async fn watch_exit_node(shared: Arc<Shared>) {
             PROBE_FIRST_WAIT
         };
         let before = shared.from_beyond.load(Ordering::Relaxed);
+        let began = tokio::time::Instant::now();
         let probed = probe_round(&shared, wait).await;
         let traffic = shared.from_beyond.load(Ordering::Relaxed) > before;
         let now = tokio::time::Instant::now();
@@ -1665,10 +1671,67 @@ async fn watch_exit_node(shared: Arc<Shared>) {
             continue;
         };
         missed = !answered;
-        if lock(&shared.failover).probed(&node, answered, now) {
+        let tunnel = if answered {
+            None
+        } else {
+            tunnel_of(&shared, &node).await
+        };
+        if lock(&shared.failover).probed_with(&node, answered, tunnel, began, now) {
             missed = false;
             shared.refresh.notify_one();
         }
+    }
+}
+
+/// What the tunnel says of the peer with the stable id `node`, if the fork says anything of it (#34).
+async fn tunnel_of(shared: &Shared, node: &str) -> Option<failover::Tunnel> {
+    let key = lock(&shared.status)
+        .peers
+        .iter()
+        .find(|d| d.id == node)?
+        .key
+        .clone();
+    let health = shared.device.peer_health().await.ok()?;
+    let (_, health) = health.into_iter().find(|(k, _)| k.to_string() == key)?;
+    let at = |time: Option<std::time::Instant>| time.map(tokio::time::Instant::from_std);
+    Some(failover::Tunnel {
+        last_received: at(health.last_received),
+        unanswered_since: at(health.unanswered_since),
+        handshake_pending_since: at(health.handshake_pending.map(|pending| pending.since)),
+        handshake_failed: at(health.handshake_failed),
+    })
+}
+
+/// Wakes the watch of the exit node in use whenever the fork says that the tunnel to a peer changed in a way that
+/// matters, such as a handshake that waits or gave up, or a long silence: its next round comes at once (#34).
+async fn follow_peer_health(shared: Arc<Shared>) {
+    let mut changes = match shared.device.peer_health_changes().await {
+        Ok(changes) => changes,
+        Err(e) => {
+            tracing::warn!(error = %e, "the tunnel's word on its peers can't be followed");
+            // Kept running: tries again later, not at once.
+            tokio::time::sleep(PING_EVERY).await;
+            return;
+        }
+    };
+    while changes.changed().await.is_ok() {
+        shared.wake_exit_watch.notify_one();
+    }
+}
+
+/// The DERP regions as this Mac measured them last, for the exit nodes' tie-breaker (#34).
+fn regions_of(report: &tailscale::NetworkReport) -> failover::Regions {
+    failover::Regions {
+        latency: report
+            .regions
+            .iter()
+            .map(|r| (r.id.0.get(), (r.code.clone(), r.latency)))
+            .collect(),
+        home: report
+            .regions
+            .iter()
+            .find(|r| r.is_home)
+            .map(|r| r.id.0.get()),
     }
 }
 
@@ -1993,8 +2056,18 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
     let now = tokio::time::Instant::now();
     shared.networks_seen(&local_networks, now);
     let quiet = now.duration_since(*lock(&shared.busy_at)) >= QUIET_AFTER;
+    // Read only: the fork measures them by itself.
+    let regions = shared
+        .device
+        .network_report()
+        .await
+        .ok()
+        .map(|r| regions_of(&r));
     let (choice, exit_candidates) = {
         let mut failover = lock(&shared.failover);
+        if let Some(regions) = regions {
+            failover.note_regions(regions);
+        }
         let choice = failover.choose(&settings, &peers, quiet, now);
         // The user's window to sign in to a captive portal: direct, until it ends (ADR 0013).
         let choice = if portal::window_allowed(&settings) && lock(&shared.portal).window_open(now) {
@@ -2294,6 +2367,7 @@ fn peer(node: &NodeInfo) -> Peer {
             unsigned_peer_api_only: node.unsigned_peer_api_only,
         },
         subnet_routes,
+        home_region: node.derp_region.map(|region| region.0.get()),
     }
 }
 

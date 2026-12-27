@@ -20,6 +20,8 @@ pub struct Peer {
     pub device: Device,
     /// Its subnet routes.
     pub subnet_routes: Vec<IpNet>,
+    /// Its home DERP region's number, as in the DERP map: where it is, roughly.
+    pub home_region: Option<u32>,
 }
 
 /// What the engine applies.
@@ -208,6 +210,7 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             subnet_routes: routes.iter().map(|r| r.parse().unwrap()).collect(),
+            home_region: None,
         }
     }
 
