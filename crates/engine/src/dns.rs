@@ -463,6 +463,24 @@ impl Dns {
         }
     }
 
+    /// Asks the DNS service of an exit node's PeerAPI at `node` whether the node reaches the internet, through the
+    /// tunnel on the DNS over HTTPS stack (brianmacy/taillight#34).
+    pub(crate) async fn ask_way_out(&self, node: SocketAddr) -> crate::way_out::Answer {
+        let Some(ours) = lock(&self.view).addresses else {
+            return crate::way_out::Answer::Nothing;
+        };
+        let mut flow = None;
+        let connect = async {
+            let (stream, taken) = self.doh.connect_through_tunnel(node, ours).await?;
+            flow = Some(taken);
+            Ok(stream)
+        };
+        let answer = crate::way_out::ask(connect, &node.to_string()).await;
+        // Keeps taking the node's last packets for a while.
+        drop(flow);
+        answer
+    }
+
     /// Asks a plain resolver over TCP: through the tunnel on the DNS over HTTPS stack if the routes carry it, else from
     /// an ordinary socket.
     async fn ask_over_tcp(
@@ -594,7 +612,7 @@ impl Dns {
 
 /// A query for the root's name servers, with this id: a header asking for recursion with one question,
 /// the root name, type NS, class IN.
-fn root_query(id: u16) -> Vec<u8> {
+pub(crate) fn root_query(id: u16) -> Vec<u8> {
     let mut query = id.to_be_bytes().to_vec();
     query.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
     query.extend_from_slice(&[0, 0, 2, 0, 1]);

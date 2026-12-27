@@ -11,7 +11,10 @@ use taillight_core::{
 };
 use tokio::time::Instant;
 
-use crate::plan::{Peer, find_exit_node, why_not_found};
+use crate::{
+    plan::{Peer, find_exit_node, why_not_found},
+    way_out::Answer,
+};
 
 /// Missed probes in a row after which the node in use has failed.
 pub const FAILED_AFTER: u32 = 2;
@@ -34,6 +37,10 @@ pub const DERP_PENALTY: Duration = Duration::from_millis(25);
 pub const LOSS_PENALTY: Duration = Duration::from_millis(200);
 /// Added to the score of a node that failed within [`RECENT_FAILURE`].
 pub const FAILURE_PENALTY: Duration = Duration::from_millis(300);
+/// Added to the score of a node that is not in use whose DNS service says it can't reach the internet
+/// (brianmacy/taillight#34): SERVFAIL as its first answer, or, after it answered, [`FAILED_AFTER`] checks in a row
+/// without the root's name servers.
+pub const NO_WAY_OUT_PENALTY: Duration = Duration::from_millis(300);
 /// How long a failure counts against a node's score; it doubles with each failure in a row, so a node
 /// that pings well but does not forward (such as broken NAT) is not taken again and again.
 pub const RECENT_FAILURE: Duration = Duration::from_secs(600);
@@ -95,6 +102,43 @@ struct Node {
     pings: VecDeque<Option<Duration>>,
     /// When a ping last got an answer.
     answered_at: Option<Instant>,
+    /// What its DNS service says of its way out, while it is not in use.
+    way_out: WayOut,
+}
+
+/// What a node's DNS service has said of its way out, since the node was last in use.
+#[derive(Debug, Default)]
+struct WayOut {
+    /// Its last answer, so that a change is logged.
+    last: Option<Answer>,
+    /// Whether it has answered with the root's name servers.
+    answered: bool,
+    /// Checks in a row without them, since it did.
+    missed: u32,
+    /// Whether it says it can't reach the internet.
+    none: bool,
+}
+
+impl WayOut {
+    /// Notes an answer; returns whether it differs from the last.
+    fn note(&mut self, answer: Answer) -> bool {
+        match answer {
+            Answer::Answered => {
+                self.answered = true;
+                self.missed = 0;
+                self.none = false;
+            }
+            // A node that never answered says nothing of its way out, unless its first answer is SERVFAIL. After an
+            // answer, one lost check (as every node has after a network change) doesn't count; two in a row do.
+            Answer::Failed | Answer::Nothing if self.answered => {
+                self.missed += 1;
+                self.none = self.missed >= FAILED_AFTER;
+            }
+            Answer::Failed => self.none = true,
+            Answer::Nothing => {}
+        }
+        self.last.replace(answer) != Some(answer)
+    }
 }
 
 impl Node {
@@ -122,6 +166,9 @@ impl Node {
         }
         if self.failed_recently(now) {
             total += FAILURE_PENALTY;
+        }
+        if self.way_out.none {
+            total += NO_WAY_OUT_PENALTY;
         }
         Some(Score {
             total,
@@ -195,6 +242,20 @@ impl Failover {
             pings.pop_front();
         }
         pings.push_back(round_trip);
+    }
+
+    /// Notes how a node's DNS service answered whether it reaches the internet, and returns whether that differs from
+    /// its last answer. Not for the node in use, even if it came into use while it was asked: the probes through it
+    /// say more.
+    pub fn way_out(&mut self, node: &str, answer: Answer) -> bool {
+        if self.current() == Some(node) {
+            return false;
+        }
+        self.nodes
+            .entry(node.to_owned())
+            .or_default()
+            .way_out
+            .note(answer)
     }
 
     /// Whether a node has not been pinged yet, so it should be soon.
@@ -294,6 +355,8 @@ impl Failover {
                 if self.current.as_ref().map(|(c, _)| c) != Some(&id) {
                     if let Some(state) = self.nodes.get_mut(&id) {
                         state.missed = 0;
+                        // What its DNS service said before is outweighed by the probes through it from now on.
+                        state.way_out = WayOut::default();
                     }
                     tracing::info!(node = %candidates[i].peer.device.name, %reason, "exit node");
                     self.settling = !candidates[i].named
@@ -992,6 +1055,131 @@ mod tests {
         // Only the last five count; one answer is not enough.
         pings(&mut f, "id-relayed", &[0, 0, 0, 0, 90]);
         assert_eq!(f.score("id-relayed", now), None);
+    }
+
+    /// A node's DNS service through its PeerAPI (#34): one that never answered at all doesn't lose for it; one that
+    /// answered before loses only after two checks in a row without the name servers; an answer takes it off again.
+    #[test]
+    fn a_way_out_that_was_never_known_costs_nothing() {
+        let now = Instant::now();
+        let mut f = Failover::default();
+        let peers = [direct(exit("node", 2, true))];
+        f.choose(
+            &settings(&["other"], WhenNoExitNode::Block),
+            &peers,
+            true,
+            now,
+        );
+        pings(&mut f, "id-node", &[20, 20]);
+        let base = f.score("id-node", now).unwrap().total;
+        // The fork's own nodes, older versions, a tailnet that doesn't let this Mac ask: always nothing.
+        for _ in 0..3 {
+            f.way_out("id-node", Answer::Nothing);
+            assert_eq!(f.score("id-node", now).unwrap().total, base);
+        }
+    }
+
+    #[test]
+    fn a_way_out_lost_after_an_answer_costs_the_penalty_the_second_time() {
+        let now = Instant::now();
+        let mut f = Failover::default();
+        let peers = [direct(exit("node", 2, true))];
+        f.choose(
+            &settings(&["other"], WhenNoExitNode::Block),
+            &peers,
+            true,
+            now,
+        );
+        pings(&mut f, "id-node", &[20, 20]);
+        let base = f.score("id-node", now).unwrap().total;
+        let total = |f: &Failover| f.score("id-node", now).unwrap().total;
+        for lost in [Answer::Nothing, Answer::Failed] {
+            f.way_out("id-node", Answer::Answered);
+            assert_eq!(total(&f), base);
+            // One lost check, as after a network change: nothing yet.
+            f.way_out("id-node", lost);
+            assert_eq!(total(&f), base, "{lost:?} once");
+            f.way_out("id-node", lost);
+            assert_eq!(total(&f), base + NO_WAY_OUT_PENALTY, "{lost:?} twice");
+            f.way_out("id-node", Answer::Answered);
+            assert_eq!(total(&f), base);
+        }
+        // One lost between answers never adds up.
+        for _ in 0..3 {
+            f.way_out("id-node", Answer::Nothing);
+            f.way_out("id-node", Answer::Answered);
+        }
+        assert_eq!(total(&f), base);
+    }
+
+    #[test]
+    fn only_a_changed_way_out_answer_is_news() {
+        let mut f = Failover::default();
+        assert!(f.way_out("id-node", Answer::Nothing));
+        assert!(!f.way_out("id-node", Answer::Nothing));
+        assert!(f.way_out("id-node", Answer::Answered));
+        assert!(!f.way_out("id-node", Answer::Answered));
+        assert!(f.way_out("id-node", Answer::Failed));
+    }
+
+    /// A node penalised for its way out, then taken anyway (the only one online), works well through itself: it
+    /// keeps its own score, so `auto` doesn't leave it for a worse node after the hold. An answer that arrives for it
+    /// once it is in use (asked before) is dropped.
+    #[test]
+    fn the_node_in_use_is_judged_by_its_probes_not_its_old_way_out() {
+        let s = settings(&[AUTO], WhenNoExitNode::Block);
+        let t0 = Instant::now();
+        let mut peers = [
+            direct(exit("alpha", 2, true)),
+            direct(exit("beta", 3, false)),
+        ];
+        let mut f = Failover::default();
+        pings(&mut f, "id-alpha", &[60; SAMPLES]);
+        let before = f.score("id-alpha", t0).unwrap().total;
+        f.way_out("id-alpha", Answer::Failed);
+        assert_eq!(
+            f.score("id-alpha", t0).unwrap().total,
+            before + NO_WAY_OUT_PENALTY
+        );
+        f.choose(&s, &peers, true, t0);
+        assert_eq!(f.current(), Some("id-alpha"));
+        assert_eq!(
+            f.score("id-alpha", t0).unwrap().total,
+            Duration::from_millis(60)
+        );
+        // Asked while it was not in use, answered now.
+        f.way_out("id-alpha", Answer::Failed);
+        f.way_out("id-alpha", Answer::Failed);
+        assert_eq!(
+            f.score("id-alpha", t0).unwrap().total,
+            Duration::from_millis(60)
+        );
+        // beta comes online, worse than alpha: alpha stays for an hour.
+        peers[1].device.online = true;
+        pings(&mut f, "id-beta", &[90; SAMPLES]);
+        let changes = run(&mut f, &s, &peers, |_| true, t0, Duration::from_secs(3600));
+        assert!(changes.is_empty(), "{changes:?}");
+    }
+
+    #[test]
+    fn a_first_servfail_costs_the_penalty_at_once() {
+        let now = Instant::now();
+        let mut f = Failover::default();
+        let peers = [direct(exit("node", 2, true))];
+        f.choose(
+            &settings(&["other"], WhenNoExitNode::Block),
+            &peers,
+            true,
+            now,
+        );
+        pings(&mut f, "id-node", &[20, 20]);
+        let base = f.score("id-node", now).unwrap().total;
+        // Even as its first answer.
+        f.way_out("id-node", Answer::Failed);
+        assert_eq!(
+            f.score("id-node", now).unwrap().total,
+            base + NO_WAY_OUT_PENALTY
+        );
     }
 
     #[test]

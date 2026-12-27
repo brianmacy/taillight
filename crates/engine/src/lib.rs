@@ -18,6 +18,7 @@ mod portal;
 mod stack;
 mod traffic;
 mod watched;
+mod way_out;
 
 use std::{
     hash::{Hash, Hasher},
@@ -217,6 +218,8 @@ struct Shared {
     failover: Mutex<failover::Failover>,
     /// Pings the candidate exit nodes.
     pinger: ping::Pinger,
+    /// The exit nodes whose DNS service is being asked about their way out now: one check at a time per node.
+    way_out_asking: Mutex<std::collections::HashSet<String>>,
     /// The last hour's traffic, a sample a second.
     history: Mutex<taillight_core::traffic::History>,
     /// When this Mac last sent more than [`BUSY_RATE`] packets a second.
@@ -467,6 +470,7 @@ impl Engine {
             traffic: traffic::Traffic::default(),
             failover: Mutex::new(failover::Failover::default()),
             pinger: ping::Pinger::default(),
+            way_out_asking: Mutex::default(),
             busy_at: Mutex::new(tokio::time::Instant::now()),
             subnet_routes: Mutex::default(),
             from_beyond: AtomicU64::new(0),
@@ -1791,6 +1795,7 @@ async fn ping_candidates(shared: Arc<Shared>) {
             .collect();
         (me.ipv4, nodes)
     };
+    ask_ways_out(&shared);
     let mut pings = tokio::task::JoinSet::new();
     for (id, name, ip, count) in nodes {
         let shared = shared.clone();
@@ -1816,6 +1821,51 @@ async fn ping_candidates(shared: Arc<Shared>) {
         }
     }
     shared.refresh.notify_one();
+}
+
+/// Asks the DNS service of each online exit node but the one in use, through its PeerAPI, whether it reaches the
+/// internet (#34), each in a task of its own: never on the data path, at most one at a time per node, each within
+/// [`way_out::WAIT`]. Called with the pings, so only while they run (#25). The node in use is probed through itself.
+fn ask_ways_out(shared: &Arc<Shared>) {
+    let nodes: Vec<(String, String, SocketAddr)> = {
+        let status = lock(&shared.status);
+        let current = lock(&shared.failover).current().map(str::to_owned);
+        status
+            .peers
+            .iter()
+            .filter(|d| d.offers_exit_node() && d.online && current.as_ref() != Some(&d.id))
+            .filter_map(|d| {
+                Some((
+                    d.id.clone(),
+                    d.name.clone(),
+                    SocketAddr::new(d.ipv4.into(), d.peerapi_port?),
+                ))
+            })
+            .collect()
+    };
+    for (id, name, at) in nodes {
+        if !lock(&shared.way_out_asking).insert(id.clone()) {
+            continue;
+        }
+        let asking = Asking(shared.clone(), id);
+        tokio::spawn(async move {
+            let Asking(shared, id) = &asking;
+            let answer = shared.dns.ask_way_out(at).await;
+            if lock(&shared.failover).way_out(id, answer) {
+                // Not the addresses: ADR 0004.
+                tracing::info!(node = %name, ?answer, "an exit node's DNS service answers otherwise about its way out");
+            }
+        });
+    }
+}
+
+/// A check of a node's way out under way: it is no longer once this is dropped, even by a panic.
+struct Asking(Arc<Shared>, String);
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        lock(&self.0.way_out_asking).remove(&self.1);
+    }
 }
 
 /// Pings a peer once for the app, and says how it is reached after that.

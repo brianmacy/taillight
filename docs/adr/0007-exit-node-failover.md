@@ -163,12 +163,34 @@ stays in use. It has no preference list and no direct fallback. Its blackhole wi
   wanted, and before that only with `auto`. Every online exit node is pinged (ICMP echo to its tailnet address, through the
   tunnel) once a minute, and at once when one has never been. A node without a score gets 3 pings 300 ms apart, so it has one within about a second (build 55;
   before, one ping a minute left it "not measured" for up to a minute). Each round is logged ("pinged an exit node"). The last 5 pings count. The DNS probe *through* a node can only go
-  through the node in use, because the fork sends all default-route traffic to the one chosen exit node; measuring the others'
-  way out needs the fork's `exit-node-dns` (DNS over the node's peer API, as Go), after which the score can use it.
+  through the node in use, because the fork sends all default-route traffic to the one chosen exit node.
+- **The others' way out** (brianmacy/taillight#34): with each round of pings, every other online exit node with a PeerAPI is
+  asked for the root's name servers over DNS over HTTPS at its PeerAPI (`POST /dns-query`, which Go's PeerAPI answers for
+  an exit node). Never a name that the user looked up. It goes over the tunnel's own TCP/IP stack, in a task of its own per
+  node, one at a time per node, within 5 s, so never on the data path, and only while the pings run (#25).
+  - The root's name servers come back: the node reaches the internet.
+  - SERVFAIL as its first answer: it can't; its score gets +300 ms at once.
+  - Anything else says nothing, and costs nothing, or such nodes would always lose: no PeerAPI; no DNS service on it,
+    as on the fork's own nodes and older versions (404); a tailnet whose rules don't let this Mac ask (Go says 403);
+    Go's own resolver out of reach (HTTP 500, or its own 5 s limit, which equals ours); nothing within 5 s; REFUSED
+    (Go's answer when its rules don't let it serve the name, as on an app connector); NOTIMP, or NOERROR without
+    records (what some home routers' resolvers give for NS queries).
+  - After the node answered once, two checks in a row without the name servers (nothing, or SERVFAIL) give the
+    +300 ms, until it answers again. One is not enough: a single lost check would reorder the nodes, and after a
+    network change every node has one.
+  - It counts only for nodes that are not in use. A node coming into use loses what was said before, and an answer
+    that arrives for it once it is in use is dropped: the probes through it say more.
+  - A node's answer is logged when it changes, not at every round.
+  - **The limit of the check:** checked against Go 1.106.8, a Go node's broken way out mostly shows as 500 or a time-out
+    (nothing), rarely as SERVFAIL. So it shows mainly as "answered before, nothing now": a Go node that was broken from
+    the start stays unknown.
+  - It shows that the node resolves names, not that it forwards packets: a node without NAT still answers. So it only
+    counts against a score and never stands in for the probe through the node in use.
 - **Score** (ms, lower is better): the middle round trip of the answered pings, + 25 ms through DERP, + a share of 200 ms for the
   share lost, + 300 ms if it failed in the last 10 min; that window doubles with each failure in a row (up to a day) and
   starts again once the node has worked in use for 5 min, so a node that pings well but does not forward (broken NAT) is taken
-  again after 13, 36, 79, 162 min rather than every 13 min (build 53). Under 2 answers: no score ("not measured").
+  again after 13, 36, 79, 162 min rather than every 13 min (build 53). + 300 ms if it is not in use and its DNS service
+  says it has no way out (below). Under 2 answers: no score ("not measured").
 - **Order:** named nodes keep their order; `auto` is the rest, best score first, then the unmeasured, direct first, then by name.
 - **First choice:** before any score exists, the first in that order ("auto, not measured yet"); as soon as the pings are in (a
   few seconds), it moves to the best if that is better at all and traffic is quiet.
