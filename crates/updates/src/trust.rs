@@ -247,7 +247,20 @@ pub(crate) mod tests {
             source,
             file,
         ];
-        output("/usr/sbin/diskutil", &arguments).unwrap();
+        // Under load, with other disk images being made at the same time, macOS sometimes fails with error 156: once
+        // more then, and only then (#41).
+        let create = || output("/usr/sbin/diskutil", &arguments);
+        let created = create().or_else(|first| {
+            if !first.contains("error code 156") {
+                return Err(first);
+            }
+            eprintln!("making the disk image failed, once more (#41): {first}");
+            if Path::new(file).exists() {
+                fs::remove_file(file).unwrap();
+            }
+            create()
+        });
+        created.unwrap();
         let arguments = ["--force", "--sign", "-", "--identifier", "test.image", file];
         output("/usr/bin/codesign", &arguments).unwrap();
     }

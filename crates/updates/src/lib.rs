@@ -471,11 +471,13 @@ mod tests {
         assert_eq!(trial.look().0, State::Ready(ready));
         // GitHub does not answer.
         fs::write(trial.folder.path().join("latest.json"), "no").unwrap();
-        assert!(matches!(trial.look().0, State::CheckFailed(_)));
+        let state = trial.look().0;
+        assert!(matches!(state, State::CheckFailed(_)), "{state:?}");
         assert_eq!(updater.waiting(), Some(ready));
         // A newer one is refused.
         trial.publish("0.1.2-130", "test.other");
-        assert!(matches!(trial.look().0, State::Failed(_)));
+        let state = trial.look().0;
+        assert!(matches!(state, State::Failed(_)), "{state:?}");
         assert_eq!(updater.waiting(), Some(ready));
         // A good one takes its place.
         fs::remove_dir_all(trial.folder.path().join("v0.1.2")).unwrap();
