@@ -44,6 +44,15 @@ pub(crate) struct Portal {
     checked_at: Option<Instant>,
     /// How the last check the user asked for went.
     pub(crate) asked: Option<PortalCheck>,
+    /// Raised at each change of the Mac's networks: a check that began before says nothing of this one.
+    network: u64,
+}
+
+/// What a check began on: what it finds counts only while that holds (#40).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Began {
+    network: u64,
+    window_until: Option<Instant>,
 }
 
 impl Portal {
@@ -79,6 +88,92 @@ impl Portal {
         }
         self.window_until = Some(now + portal::WINDOW);
         Ok(true)
+    }
+
+    /// The Mac's networks changed: what was known of the last one's portal no longer counts, nor does its window's
+    /// cool-down, which is for asking again and again on one network (#40). Returns whether a window was open.
+    pub(crate) fn network_changed(&mut self) -> bool {
+        self.network += 1;
+        self.found = None;
+        self.unconfirmed_at = None;
+        self.asked = None;
+        self.end_window("the Mac's networks changed")
+    }
+
+    /// What a check that begins now begins on.
+    pub(crate) fn began(&self) -> Began {
+        Began {
+            network: self.network,
+            window_until: self.window_until,
+        }
+    }
+
+    /// Whether what a check that `began` found still counts: on the same network, in the same window or outside one.
+    fn still(&self, began: Began) -> bool {
+        let still = self.began() == began;
+        if !still {
+            tracing::info!(
+                "a captive portal check outlived its network or window: what it found is dropped"
+            );
+        }
+        still
+    }
+
+    /// Notes what a check that `began` during an open window found, and returns why the window ends, if it does: a
+    /// portal seen then is recorded, so that a window after this one is never refused for want of one (#40). A check
+    /// that outlived its network or window changes nothing.
+    pub(crate) fn checked_in_window(
+        &mut self,
+        began: Began,
+        outcome: Outcome,
+    ) -> Option<&'static str> {
+        if !self.still(began) {
+            return None;
+        }
+        match outcome {
+            Outcome::Checked(Verdict::Open) => {
+                self.found = None;
+                Some("the network lets this Mac out now")
+            }
+            Outcome::Checked(Verdict::Portal) => {
+                self.found = Some(CaptivePortal::Found);
+                None
+            }
+            Outcome::NotByItself | Outcome::NothingToSay => None,
+        }
+    }
+
+    /// Notes what the check the user asked for, which `began` then, came to, and returns whether it counts: while the
+    /// network is the same, whatever the window did meanwhile, as a user at a portal asks for a check and then signs in.
+    /// Of another network it says nothing: a change of networks cleared the user's answer.
+    pub(crate) fn answered(&mut self, began: Began, outcome: Outcome) -> bool {
+        if self.network != began.network {
+            tracing::info!(
+                "the captive portal check the user asked for outlived its network: dropped"
+            );
+            return false;
+        }
+        (self.asked, self.found) = match outcome {
+            Outcome::Checked(Verdict::Portal) => {
+                (Some(PortalCheck::Portal), Some(CaptivePortal::Found))
+            }
+            Outcome::Checked(Verdict::Open) => (Some(PortalCheck::Open), None),
+            Outcome::NotByItself | Outcome::NothingToSay => {
+                (Some(PortalCheck::NoAnswer), self.found)
+            }
+        };
+        true
+    }
+
+    /// Records what a check that `began` found, and returns what was known before, unless the check outlived its
+    /// network or window.
+    pub(crate) fn found_by(
+        &mut self,
+        began: Began,
+        found: Option<CaptivePortal>,
+    ) -> Option<Option<CaptivePortal>> {
+        self.still(began)
+            .then(|| std::mem::replace(&mut self.found, found))
     }
 
     /// Ends the window, if one is open; returns whether one was.
@@ -134,6 +229,13 @@ pub(crate) fn window_allowed(settings: &Settings) -> bool {
 /// Ends the window and puts `block` back, if one is open.
 pub(crate) fn end_window(shared: &Shared, why: &str) {
     if lock(&shared.portal).end_window(why) {
+        shared.refresh.notify_one();
+    }
+}
+
+/// The Mac's networks changed: see [`Portal::network_changed`]; `block` comes back if a window was open.
+pub(crate) fn network_changed(shared: &Shared) {
+    if lock(&shared.portal).network_changed() {
         shared.refresh.notify_one();
     }
 }
@@ -320,9 +422,13 @@ pub(crate) async fn watch(shared: Arc<Shared>) {
             // Bounded by the window's end: `block` comes back on time, whatever the network does.
             if !lock(&shared.portal).window_open(now) {
                 end_window(&shared, "its time was up");
-            } else if check(&shared, false, until).await == Outcome::Checked(Verdict::Open) {
-                lock(&shared.portal).found = None;
-                end_window(&shared, "the network lets this Mac out now");
+            } else {
+                let began = lock(&shared.portal).began();
+                let outcome = check(&shared, false, until).await;
+                let ends = lock(&shared.portal).checked_in_window(began, outcome);
+                if let Some(why) = ends {
+                    end_window(&shared, why);
+                }
             }
             continue;
         }
@@ -341,7 +447,11 @@ pub(crate) async fn watch(shared: Arc<Shared>) {
         if !due {
             continue;
         }
-        lock(&shared.portal).checked_at = Some(now);
+        let began = {
+            let mut portal = lock(&shared.portal);
+            portal.checked_at = Some(now);
+            portal.began()
+        };
         let deadline = now + 2 * portal::CHECK_TIMEOUT;
         let found = match check(&shared, true, deadline).await {
             Outcome::Checked(Verdict::Portal) => Some(CaptivePortal::Found),
@@ -349,8 +459,8 @@ pub(crate) async fn watch(shared: Arc<Shared>) {
             Outcome::NotByItself => Some(CaptivePortal::Maybe),
             Outcome::NothingToSay => continue,
         };
-        let before = std::mem::replace(&mut lock(&shared.portal).found, found);
-        if before != found {
+        let before = lock(&shared.portal).found_by(began, found);
+        if before.is_some_and(|before| before != found) {
             tracing::warn!(?found, "captive portal");
             shared.touched.notify_one();
         }
@@ -366,27 +476,27 @@ pub(crate) fn start_check(
     if !lock(&shared.settings).captive_portal_check {
         return Err("checking for a network's portal is turned off for this Mac".into());
     }
-    lock(&shared.portal).asked = Some(PortalCheck::Checking);
+    let began = {
+        let mut portal = lock(&shared.portal);
+        portal.asked = Some(PortalCheck::Checking);
+        portal.began()
+    };
     let shared = shared.clone();
     runtime.spawn(async move {
         let deadline = Instant::now() + 2 * portal::CHECK_TIMEOUT;
-        let (asked, found) = match check(&shared, false, deadline).await {
-            Outcome::Checked(Verdict::Portal) => (PortalCheck::Portal, Some(CaptivePortal::Found)),
-            Outcome::Checked(Verdict::Open) => (PortalCheck::Open, None),
-            Outcome::NotByItself | Outcome::NothingToSay => {
-                lock(&shared.portal).asked = Some(PortalCheck::NoAnswer);
-                tracing::warn!(
-                    "the network didn't answer the captive portal check the user asked for"
-                );
-                shared.touched.notify_one();
-                return;
-            }
-        };
-        tracing::warn!(?found, "captive portal, as the user asked");
-        {
+        let outcome = check(&shared, false, deadline).await;
+        let (counts, found) = {
             let mut portal = lock(&shared.portal);
-            portal.asked = Some(asked);
-            portal.found = found;
+            (portal.answered(began, outcome), portal.found)
+        };
+        if !counts {
+            return;
+        }
+        match outcome {
+            Outcome::Checked(_) => tracing::warn!(?found, "captive portal, as the user asked"),
+            Outcome::NotByItself | Outcome::NothingToSay => tracing::warn!(
+                "the network didn't answer the captive portal check the user asked for"
+            ),
         }
         shared.touched.notify_one();
     });
@@ -433,6 +543,144 @@ mod tests {
             Ok(true),
             "the cool-down is over"
         );
+    }
+
+    /// #40: a window opened with no portal found on one network doesn't hold back the next network's: once the
+    /// networks change, the window opens at once. On the same network it stays refused.
+    #[test]
+    fn a_change_of_network_lets_the_next_window_open() {
+        let start = Instant::now();
+        let mut portal = Portal::default();
+        assert_eq!(portal.open(start), Ok(true));
+        let soon = start + Duration::from_secs(60);
+        assert!(portal.network_changed(), "the window was open");
+        assert!(!portal.window_open(soon));
+        assert_eq!(portal.open(soon), Ok(true), "the next network's window");
+        // On that network, asking again after the window is still refused.
+        let after = soon + portal::WINDOW + Duration::from_secs(1);
+        assert!(portal.open(after).is_err());
+        // A portal known on the network before doesn't count on the next one.
+        portal.found = Some(CaptivePortal::Found);
+        portal.network_changed();
+        assert_eq!(portal.found, None);
+    }
+
+    /// #40: a check that outlived its network changes nothing on the next one: an old portal isn't recorded there, and
+    /// an old "open" doesn't end the window just opened there, nor the user's answer.
+    #[test]
+    fn a_check_that_outlived_its_network_is_dropped() {
+        let start = Instant::now();
+        let mut portal = Portal::default();
+        assert_eq!(portal.open(start), Ok(true));
+        let in_window = portal.began();
+        portal.network_changed();
+        assert_eq!(
+            portal.checked_in_window(in_window, Outcome::Checked(Verdict::Portal)),
+            None
+        );
+        assert_eq!(portal.found, None, "the old network's portal was recorded");
+
+        assert_eq!(portal.open(start), Ok(true), "the next network's window");
+        assert_eq!(
+            portal.checked_in_window(in_window, Outcome::Checked(Verdict::Open)),
+            None
+        );
+        assert!(
+            portal.window_open(start),
+            "an old answer ended the new window"
+        );
+
+        // Outside a window.
+        portal.end_window("signed in");
+        let outside = portal.began();
+        portal.network_changed();
+        assert_eq!(portal.found_by(outside, Some(CaptivePortal::Found)), None);
+        assert_eq!(portal.found, None);
+        // A check of this network counts.
+        let now = portal.began();
+        assert_eq!(portal.found_by(now, Some(CaptivePortal::Found)), Some(None));
+        assert_eq!(portal.found, Some(CaptivePortal::Found));
+    }
+
+    /// #40: the check the user asked for counts while the network is the same, whatever the window did meanwhile, as a
+    /// user at a portal asks for a check and then signs in; of another network it says nothing.
+    #[test]
+    fn the_users_check_counts_on_its_network_whatever_the_window_did() {
+        let start = Instant::now();
+        let mut portal = Portal::default();
+        let asked = |portal: &mut Portal| {
+            portal.asked = Some(PortalCheck::Checking);
+            portal.began()
+        };
+
+        // A window opens while it runs.
+        let began = asked(&mut portal);
+        assert_eq!(portal.open(start), Ok(true));
+        assert!(portal.answered(began, Outcome::Checked(Verdict::Portal)));
+        assert_eq!(portal.asked, Some(PortalCheck::Portal));
+        assert_eq!(portal.found, Some(CaptivePortal::Found));
+
+        // The window ends while it runs.
+        let began = asked(&mut portal);
+        portal.end_window("signed in");
+        assert!(portal.answered(began, Outcome::Checked(Verdict::Open)));
+        assert_eq!(portal.asked, Some(PortalCheck::Open));
+        assert_eq!(portal.found, None);
+
+        // No answer, with a window opened meanwhile: what was found stays.
+        let began = asked(&mut portal);
+        portal.found = Some(CaptivePortal::Found);
+        assert_eq!(portal.open(start), Ok(true));
+        assert!(portal.answered(began, Outcome::NothingToSay));
+        assert_eq!(portal.asked, Some(PortalCheck::NoAnswer));
+        assert_eq!(portal.found, Some(CaptivePortal::Found));
+
+        // Another network meanwhile: it says nothing there.
+        let began = asked(&mut portal);
+        portal.network_changed();
+        assert_eq!(
+            portal.asked, None,
+            "the user's check was of the network before"
+        );
+        assert!(!portal.answered(began, Outcome::Checked(Verdict::Portal)));
+        assert_eq!(portal.asked, None);
+        assert_eq!(portal.found, None);
+    }
+
+    /// #40: the check during an open window records a portal it sees, so the next window isn't refused; one that finds
+    /// the way open ends the window; one that can't tell changes nothing.
+    #[test]
+    fn a_portal_seen_during_a_window_is_recorded() {
+        let start = Instant::now();
+        let mut portal = Portal::default();
+        assert_eq!(portal.open(start), Ok(true));
+        let began = portal.began();
+        assert_eq!(portal.checked_in_window(began, Outcome::NothingToSay), None);
+        assert_eq!(portal.checked_in_window(began, Outcome::NotByItself), None);
+        assert_eq!(portal.found, None);
+        assert_eq!(
+            portal.checked_in_window(began, Outcome::Checked(Verdict::Portal)),
+            None
+        );
+        assert_eq!(portal.found, Some(CaptivePortal::Found));
+        portal.end_window("its time was up");
+        let after = start + portal::WINDOW + Duration::from_secs(1);
+        assert_eq!(
+            portal.open(after),
+            Ok(true),
+            "a portal was seen: not refused"
+        );
+        // A check begun in the window before says nothing of this one.
+        assert_eq!(
+            portal.checked_in_window(began, Outcome::Checked(Verdict::Open)),
+            None
+        );
+        assert!(
+            portal
+                .checked_in_window(portal.began(), Outcome::Checked(Verdict::Open))
+                .is_some()
+        );
+        assert_eq!(portal.found, None);
     }
 
     #[tokio::test(start_paused = true)]

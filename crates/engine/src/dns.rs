@@ -52,6 +52,8 @@ const FAILING_FOR: Duration = Duration::from_secs(60);
 /// The most forwarded queries at once; more are answered SERVFAIL at once.
 const MAX_IN_FLIGHT: usize = 256;
 /// The most of them that may wait on one route's resolvers: one that never answers leaves room for the others (#38).
+/// Apps whose queries go the same route as a flood still wait behind it, and that is accepted (#40): the queries all
+/// come from this Mac's own processes, from its own address, so nothing tells the flood from the others on its route.
 const MAX_PER_ROUTE: usize = MAX_IN_FLIGHT / 2;
 /// The source ports of queries sent through the tunnel: below macOS's ephemeral ports, so they
 /// never meet a flow of its own.

@@ -31,7 +31,10 @@ const TURN: Duration = Duration::from_secs(10);
 /// most `LIFETIME` + [`TURN`].
 const LIFETIME: Duration = Duration::from_secs(30);
 const MAX_QUERIES: usize = 100;
-/// The most connections answered at once; more wait to be accepted.
+/// The most connections answered at once; more wait to be accepted. A process that keeps reconnecting can still hold
+/// them all, and that is accepted (#40): every client is a process on this Mac, as MagicDNS takes only what macOS hands
+/// the tunnel, all from the Mac's own address, so nothing tells one app from another to share them out. A process that
+/// wants to hurt this Mac's DNS has easier ways, and [`LIFETIME`] still moves the slots on.
 const MAX_CONNECTIONS: usize = 32;
 
 /// Whether a packet from macOS is TCP to MagicDNS.

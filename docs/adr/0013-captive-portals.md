@@ -114,7 +114,13 @@ The last sentence goes once the live test below shows that macOS ends them.
   its end where it is.
 - **Without a portal found:** a window still opens, as the check can miss a portal, but only once every 30 minutes
   (`UNCONFIRMED_EVERY`), so that asking again and again can't keep `block` off. A portal that the last check found
-  gets a window whenever it is asked for (#38).
+  gets a window whenever it is asked for (#38). A portal that the check sees while a window is open counts as found.
+  Both are for one network: when the Mac's networks change, what was found and the 30 minutes start again, so a
+  window on the next network's portal isn't refused because of the last one (#40). Changing networks is not something
+  that asking can do, so it doesn't let asking keep `block` off. A check by itself that was still running when the
+  networks changed, or when its window opened or ended, counts for nothing. The check the user asks for counts while
+  the network is the same, whatever the window did meanwhile, as a user at a portal asks for one and then signs in; a
+  change of networks clears its answer, and its result from before is dropped.
 - **How it shows while open:**
   - **Icon and menu:** the icon shows *Direct*, and the menu says "Signing in to this network: 4:12 left" with
     *End Sign-In*.

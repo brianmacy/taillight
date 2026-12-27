@@ -303,8 +303,8 @@ impl Shared {
         if lock(&self.rest).networks_seen(networks, now) {
             // Connections made from the network that went away are dead.
             self.dns.doh.forget();
-            // A window was for that network's portal.
-            portal::end_window(self, "the Mac's networks changed");
+            // A window, and what was known of a portal, were for that network (#40).
+            portal::network_changed(self);
         }
     }
 
