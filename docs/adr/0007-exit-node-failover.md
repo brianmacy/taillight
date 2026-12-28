@@ -137,8 +137,10 @@ stays in use. It has no preference list and no direct fallback. Its blackhole wi
   "mini (nas failed: no reply through it)" and "none healthy, blocking: gone not found".
 - Health: the probe *through* the node is a DNS query for the root's name servers to the `exit_node_resolvers`, sent into the
   tunnel from our tailnet address, to all resolvers at once. A node just chosen is probed at once (2.5 s for its first answer);
-  then every 2 s while this Mac sends anything and every 10 s when it sends nothing; an unanswered round is followed by another
-  after 1 s. Two rounds in a row without an answer fail the node: a broken node is noticed within 6 s of being chosen, and a node
+  then every 2 s while this Mac sends anything and every 10 s when it sends nothing, judged over at least 2 s (a round that a
+  wake starts right after another keeps the last verdict, #37); an unanswered round is followed by another
+  after 1 s. Two rounds in a row without an answer fail the node: a broken node is noticed within 6 s of being chosen (15 s
+  while its first handshake waits: see "A node just taken" below), and a node
   that breaks in use within 7 s while anything is sent (build 54; build 53 took 18 s in the live test, as it waited a full
   period first, called a curl every 5 s idle, and asked the resolvers one after the other). A resolver on the bypass list is not asked; with none left the
   node is not judged. An empty `exit_node_resolvers` takes Taillight's defaults while an exit node is wanted (2026-12-23):
@@ -219,6 +221,14 @@ round and:
 - the last handshake gave up: "the handshake through it gave up"; or
 - data has gone to it for 13 s or more with nothing back: "nothing back while sending". WireGuard answers one-way traffic only
   with a keepalive after 10 s, so up to that is normal; 13 s leaves a margin.
+
+**A node just taken** (brianmacy/taillight#37): until a round through it has been answered, or anything has come from it,
+since it came into use, a round while its first handshake waits less than 15 s, and hasn't given up, counts for nothing,
+by the rounds or by the tunnel's word. (A handshake can still show as waiting after another has gone through, so being
+heard from ends it.) WireGuard tries a handshake every 5 s, and the first two can be lost while the path is still being found,
+as at a start. Without this, the first node was failed 5 to 7 s after the start, while its handshake waited, and taken
+again only after its hold and the next ping round, about a minute; with both nodes failed so, `block` cut this Mac off
+for that time. A node that is dead when taken is left after about 15 s rather than 5.
 
 Otherwise the rounds decide as before: being heard from never keeps a node that doesn't answer its probes, as one that lost
 its way out still answers WireGuard. When the fork says the tunnel to a peer changed in a way that matters (a handshake

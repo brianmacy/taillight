@@ -40,6 +40,9 @@ const RESOLVER: &str = "192.0.2.53";
 const RECOVERY: Duration = Duration::from_secs(90);
 /// ADR 0007's pass mark for a fail-over: traffic through the next node within 10 s of the failure.
 const FAIL_OVER: Duration = Duration::from_secs(10);
+/// The longest the first node may take to be in use with traffic through it after the start: its first handshake may
+/// take three of WireGuard's tries ([`failover::FIRST_HANDSHAKE`]), and a little more for the traffic.
+const FIRST_IN_USE: Duration = Duration::from_secs(20);
 
 /// macOS, as far as the engine sees it: packets for the Mac arrive on a channel, and the settings it took are kept.
 struct Mac {
@@ -102,6 +105,8 @@ struct ExitNode {
     forwarding: Arc<AtomicBool>,
     /// The packets for the internet that it has answered.
     carried: Arc<AtomicU64>,
+    /// When it first answered one since [`ExitNode::watch`].
+    first_carried: Arc<Mutex<Option<Instant>>>,
 }
 
 impl ExitNode {
@@ -127,11 +132,13 @@ impl ExitNode {
         let tunnel = rt.block_on(device.packet_tunnel()).unwrap();
         let forwarding = Arc::new(AtomicBool::new(true));
         let carried = Arc::new(AtomicU64::new(0));
+        let first_carried = Arc::new(Mutex::new(None));
         rt.spawn(answer(
             tunnel,
             Ipv4Addr::new(100, 64, 0, id),
             forwarding.clone(),
             carried.clone(),
+            first_carried.clone(),
         ));
         Self {
             id,
@@ -141,7 +148,19 @@ impl ExitNode {
             device: Some(device),
             forwarding,
             carried,
+            first_carried,
         }
+    }
+
+    /// From now on, notes when it first answers a packet for the internet: when the engine first sends through it.
+    fn watch(&self) {
+        *self.first_carried.lock().unwrap() = None;
+    }
+
+    /// How long after `from` it first answered a packet for the internet since [`ExitNode::watch`], if it did.
+    fn carried_after(&self, from: Instant) -> Option<Duration> {
+        let first = (*self.first_carried.lock().unwrap())?;
+        Some(first.saturating_duration_since(from))
     }
 
     fn address(&self) -> Ipv4Addr {
@@ -202,6 +221,7 @@ async fn answer(
     ours: Ipv4Addr,
     forwarding: Arc<AtomicBool>,
     carried: Arc<AtomicU64>,
+    first_carried: Arc<Mutex<Option<Instant>>>,
 ) {
     let PacketTunnel {
         sender,
@@ -218,6 +238,10 @@ async fn answer(
                 && let Some(reply) = udp::build(datagram.dst, datagram.src, datagram.payload)
             {
                 carried.fetch_add(1, Ordering::Relaxed);
+                first_carried
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(Instant::now);
                 replies.push(reply);
             }
         }
@@ -411,11 +435,11 @@ impl Setup {
     }
 }
 
-/// Waits until traffic goes through the first node, the one in use: up to [`RECOVERY`], so that one which failed while
-/// starting comes back. Says what was used meanwhile.
+/// Waits until traffic goes through the first node, the one in use: within [`FIRST_IN_USE`], as a node that failed while
+/// starting would come back only after its hold and the next ping round. Says what was used meanwhile.
 fn through_the_first_node(setup: &Setup) {
     let first_label = std::sync::Mutex::new(None);
-    let took = setup.until("through the first node", RECOVERY, |s, reached| {
+    let took = setup.until("through the first node", FIRST_IN_USE, |s, reached| {
         let status = s.status();
         first_label
             .lock()
@@ -425,6 +449,14 @@ fn through_the_first_node(setup: &Setup) {
     });
     let first = first_label.into_inner().unwrap().flatten();
     println!("FIRST NODE in use after {took:?}; at first {first:?}");
+}
+
+/// How long after `cut` the engine first sent traffic through the second node: what the engine did, without the test's
+/// own steps (its wait of up to 1 s for each echo and its pause of 0.5 s between them).
+fn second_carried(setup: &Setup, cut: Instant) -> Duration {
+    setup.nodes[1]
+        .carried_after(cut)
+        .expect("the second node carried traffic")
 }
 
 /// Rows 1 and 3: the first node stops forwarding but stays in the netmap; traffic goes through the second within
@@ -439,11 +471,16 @@ fn stops_forwarding_and_comes_back() {
     through_the_first_node(&setup);
     let before = setup.carried(1);
 
+    setup.nodes[1].watch();
+    let cut = Instant::now();
     setup.nodes[0].forwarding.store(false, Ordering::Relaxed);
-    let took = setup.until("through the second node", PATIENCE, |s, reached| {
+    let seen = setup.until("through the second node", PATIENCE, |s, reached| {
         reached && s.carried(1) > before
     });
-    println!("FAILED OVER from a node that stops forwarding in {took:?}");
+    let took = second_carried(&setup, cut);
+    println!(
+        "FAILED OVER from a node that stops forwarding in {took:?}; the test's app saw it after {seen:?}"
+    );
     assert!(took <= FAIL_OVER, "fail-over took {took:?}");
     let status = setup.status();
     assert_eq!(
@@ -497,12 +534,17 @@ fn goes_away() {
     let mut setup = setup("block");
     through_the_first_node(&setup);
     let before = setup.carried(1);
+    setup.nodes[1].watch();
     let Setup { nodes, rt, .. } = &mut setup;
     nodes[0].go_away(rt);
-    let took = setup.until("through the second node", PATIENCE, |s, reached| {
+    let cut = Instant::now();
+    let seen = setup.until("through the second node", PATIENCE, |s, reached| {
         reached && s.carried(1) > before
     });
-    println!("FAILED OVER from a node that went away in {took:?}");
+    let took = second_carried(&setup, cut);
+    println!(
+        "FAILED OVER from a node that went away in {took:?}; the test's app saw it after {seen:?}"
+    );
     assert!(took <= FAIL_OVER, "fail-over took {took:?}");
     setup.engine.stop();
 }

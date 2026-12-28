@@ -24,6 +24,10 @@ pub const UNANSWERED_COUNTS: Duration = Duration::from_secs(13);
 /// How long a handshake with the node in use may wait for its answer before that counts: one is repeated about every
 /// 5 s, so this is one repeat unanswered.
 pub const HANDSHAKE_COUNTS: Duration = Duration::from_secs(5);
+/// How long the first handshake with a node just taken may wait, until it has answered in use, before its rounds or
+/// the tunnel's word count: three of WireGuard's tries, 5 s apart, as the first two can be lost while the path is still
+/// being found, such as at a start (brianmacy/taillight#37).
+pub const FIRST_HANDSHAKE: Duration = Duration::from_secs(15);
 /// How long a failed node is left alone the first time; it doubles each time it fails again.
 pub const FIRST_BACKOFF: Duration = Duration::from_secs(30);
 /// The longest a failed node is left alone.
@@ -96,6 +100,8 @@ struct Node {
     direct: bool,
     /// Probes missed in a row while it was in use.
     missed: u32,
+    /// Whether a round of probes through it was answered since it last came into use.
+    answered_in_use: bool,
     /// Until when it is left alone after failing.
     failed_until: Option<Instant>,
     /// When it failed last.
@@ -242,6 +248,15 @@ impl Tunnel {
         }
     }
 
+    /// Whether the tunnel still waits for an answer to a handshake that has had less than [`FIRST_HANDSHAKE`], and
+    /// hasn't given up.
+    fn first_handshake_waits(&self, now: Instant) -> bool {
+        self.handshake_failed.is_none()
+            && self
+                .handshake_pending_since
+                .is_some_and(|since| now.saturating_duration_since(since) < FIRST_HANDSHAKE)
+    }
+
     /// Whether anything came from the node since `at`.
     fn heard_since(&self, at: Instant) -> bool {
         self.last_received.is_some_and(|last| last >= at)
@@ -303,7 +318,9 @@ impl Failover {
 
     /// Notes a round of probes of the node in use that began at `began`, with what the tunnel says of the node, if known.
     /// Returns whether that node has now failed, so the choice must be made again: after [`FAILED_AFTER`] rounds in a
-    /// row without an answer, or at once if the tunnel says it is gone and nothing came from it in the round.
+    /// row without an answer, or at once if the tunnel says it is gone and nothing came from it in the round. Until the
+    /// node has answered or been heard from since it came into use, rounds while its first handshake waits (see
+    /// [`FIRST_HANDSHAKE`]) don't count.
     pub fn probed_with(
         &mut self,
         node: &str,
@@ -318,10 +335,21 @@ impl Failover {
         let state = self.nodes.entry(node.to_owned()).or_default();
         if answered {
             state.missed = 0;
+            state.answered_in_use = true;
             if now.duration_since(since) >= FORGIVEN_AFTER {
                 state.backoff = None;
                 state.failures = 0;
             }
+            return false;
+        }
+        // A node just taken whose first handshake still waits, and from which nothing has come since: its rounds can't
+        // be answered yet. A handshake can still show as waiting once another has gone through, so anything heard ends
+        // this.
+        if !state.answered_in_use
+            && tunnel.is_some_and(|tunnel| {
+                tunnel.first_handshake_waits(now) && !tunnel.heard_since(since)
+            })
+        {
             return false;
         }
         state.missed += 1;
@@ -471,6 +499,7 @@ impl Failover {
                 if self.current.as_ref().map(|(c, _)| c) != Some(&id) {
                     if let Some(state) = self.nodes.get_mut(&id) {
                         state.missed = 0;
+                        state.answered_in_use = false;
                         // What its DNS service said before is outweighed by the probes through it from now on.
                         state.way_out = WayOut::default();
                     }
@@ -1472,6 +1501,11 @@ mod tests {
         );
     }
 
+    /// The node in use answered a round of probes, at `at`.
+    fn worked(f: &mut Failover, at: Instant) {
+        assert!(!f.probed_with("id-nas", true, None, at, at));
+    }
+
     /// nas in use, named first; mini named second.
     fn nas_in_use() -> (Failover, Settings, [Peer; 2], Instant) {
         let mut f = Failover::default();
@@ -1481,6 +1515,81 @@ mod tests {
         f.choose(&s, &peers, true, t0);
         assert_eq!(f.current(), Some("id-nas"));
         (f, s, peers, t0)
+    }
+
+    /// A node just taken whose first handshake isn't answered yet, as at a start while the path is still found: it is
+    /// not failed, by the tunnel's word or by rounds, until that handshake has waited [`FIRST_HANDSHAKE`], or the
+    /// handshake gave up.
+    #[test]
+    fn a_first_handshake_gets_its_time_before_a_node_just_taken_fails() {
+        let (mut f, s, peers, t0) = nas_in_use();
+        let waits = Tunnel {
+            handshake_pending_since: Some(t0),
+            ..Tunnel::default()
+        };
+        let mut now = t0 + Duration::from_millis(2500);
+        while now < t0 + FIRST_HANDSHAKE {
+            let began = now - Duration::from_millis(1500);
+            assert!(
+                !f.probed_with("id-nas", false, Some(waits), began, now),
+                "failed {:?} in",
+                now - t0
+            );
+            now += Duration::from_secs(1);
+        }
+        // Past it, the tunnel's word fails it at the next round.
+        let now = t0 + FIRST_HANDSHAKE;
+        assert!(f.probed_with(
+            "id-nas",
+            false,
+            Some(waits),
+            now - Duration::from_secs(2),
+            now
+        ));
+        assert_eq!(
+            f.choose(&s, &peers, true, now).node.as_deref(),
+            Some("id-mini")
+        );
+
+        // A handshake that gave up fails it at once.
+        let (mut f, _, _, t0) = nas_in_use();
+        let gave_up = Tunnel {
+            handshake_failed: Some(t0),
+            ..waits
+        };
+        let now = t0 + Duration::from_secs(3);
+        assert!(f.probed_with("id-nas", false, Some(gave_up), t0, now));
+
+        // Heard from since it was taken, though a handshake still shows as waiting: the rounds count again.
+        let (mut f, _, _, t0) = nas_in_use();
+        let heard = Tunnel {
+            last_received: Some(t0 + Duration::from_secs(1)),
+            ..waits
+        };
+        let now = t0 + Duration::from_secs(6);
+        assert!(f.probed_with(
+            "id-nas",
+            false,
+            Some(heard),
+            now - Duration::from_secs(2),
+            now
+        ));
+
+        // Once it has answered in use, a waiting handshake counts after HANDSHAKE_COUNTS again.
+        let (mut f, _, _, t0) = nas_in_use();
+        assert!(!f.probed_with("id-nas", true, Some(Tunnel::default()), t0, t0));
+        let now = t0 + Duration::from_secs(30);
+        let later = Tunnel {
+            handshake_pending_since: Some(now - HANDSHAKE_COUNTS),
+            ..Tunnel::default()
+        };
+        assert!(f.probed_with(
+            "id-nas",
+            false,
+            Some(later),
+            now - Duration::from_secs(2),
+            now
+        ));
     }
 
     #[test]
@@ -1513,7 +1622,8 @@ mod tests {
             ),
         ];
         for (tunnel, now, why) in cases {
-            let (mut f, s, peers, _) = nas_in_use();
+            let (mut f, s, peers, t0) = nas_in_use();
+            worked(&mut f, t0);
             let began = now - Duration::from_secs(2);
             assert!(
                 f.probed_with("id-nas", false, Some(tunnel), began, now),
@@ -1547,7 +1657,8 @@ mod tests {
             ),
         ];
         for (tunnel, now) in cases {
-            let (mut f, ..) = nas_in_use();
+            let (mut f, _, _, t0) = nas_in_use();
+            worked(&mut f, t0);
             let began = now - Duration::from_secs(2);
             assert!(!f.probed_with("id-nas", false, Some(tunnel), began, now));
             assert!(f.probed_with("id-nas", false, Some(tunnel), began, now));
@@ -1564,7 +1675,8 @@ mod tests {
             began + Duration::from_millis(500),
             began - Duration::from_millis(1),
         ] {
-            let (mut f, ..) = nas_in_use();
+            let (mut f, _, _, t0) = nas_in_use();
+            worked(&mut f, t0);
             let tunnel = Tunnel {
                 last_received: Some(last),
                 handshake_pending_since: Some(now - HANDSHAKE_COUNTS * 2),

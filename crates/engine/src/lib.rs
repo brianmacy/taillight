@@ -1628,6 +1628,8 @@ async fn watch_exit_node(shared: Arc<Shared>) {
     // The node probed last, and whether its last round went unanswered.
     let mut last: Option<String> = None;
     let mut missed = false;
+    // Whether this Mac sent anything in the last window that could tell.
+    let mut busy = false;
     loop {
         let now = tokio::time::Instant::now();
         let total = shared.traffic.from_mac.total();
@@ -1636,7 +1638,10 @@ async fn watch_exit_node(shared: Arc<Shared>) {
         if sent / seconds > BUSY_RATE {
             *lock(&shared.busy_at) = now;
         }
-        seen = (total, now);
+        if let Some(sending) = sending(sent, now.duration_since(seen.1)) {
+            busy = sending;
+            seen = (total, now);
+        }
         // Only while one is wanted, or the app's menu asked so that it can say how each one is before one is
         // chosen: each ping opens a WireGuard session that tells the node's owner where this Mac is (#25).
         let wanted = lock(&shared.settings).wants_exit_node();
@@ -1646,7 +1651,7 @@ async fn watch_exit_node(shared: Arc<Shared>) {
             tokio::spawn(ping_candidates(shared.clone()));
         }
         let pause = if wanted || measuring(wanted, *lock(&shared.measure_until), now) {
-            probe_pause(missed, sent)
+            probe_pause(missed, busy)
         } else {
             NOTHING_TO_WATCH
         };
@@ -1873,12 +1878,26 @@ fn round_answered(probed: Option<bool>, traffic: bool) -> Option<bool> {
     if traffic { Some(true) } else { probed }
 }
 
+/// Whether this Mac sent anything in a window of `window` in which it sent `sent` packets, or `None` if it sent nothing
+/// in a window too short to tell, shorter than [`PROBE_BUSY`], such as after a round that a wake started at once: the
+/// window then goes on. Without this, a busy Mac was taken for idle there, and its node in use probed only after
+/// [`PROBE_IDLE`] (brianmacy/taillight#37).
+fn sending(sent: u64, window: Duration) -> Option<bool> {
+    if sent > 0 {
+        Some(true)
+    } else if window >= PROBE_BUSY {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// How long to wait before the next round of probes: soon after one went unanswered, every
-/// [`PROBE_BUSY`] while this Mac sent anything since the last round, else every [`PROBE_IDLE`].
-fn probe_pause(missed: bool, sent: u64) -> Duration {
+/// [`PROBE_BUSY`] while this Mac sends (see [`sending`]), else every [`PROBE_IDLE`].
+fn probe_pause(missed: bool, busy: bool) -> Duration {
     if missed {
         PROBE_RETRY
-    } else if sent > 0 {
+    } else if busy {
         PROBE_BUSY
     } else {
         PROBE_IDLE
@@ -2678,13 +2697,24 @@ mod tests {
         assert_eq!(failover::FAILED_AFTER, 2);
         // Chosen while broken: probed at once, then again soon.
         // A new choice ends the wait at the refresh that made it.
-        let chosen = PROBE_FIRST_WAIT + probe_pause(true, 0) + PROBE_WAIT;
+        let chosen = PROBE_FIRST_WAIT + probe_pause(true, false) + PROBE_WAIT;
         assert!(chosen <= Duration::from_secs(6), "{chosen:?}");
         // Breaks while in use and this Mac sends even a little: a curl every 5 s is enough.
-        let in_use = probe_pause(false, 1) + PROBE_WAIT + probe_pause(true, 1) + PROBE_WAIT;
+        let in_use = probe_pause(false, true) + PROBE_WAIT + probe_pause(true, true) + PROBE_WAIT;
         assert!(in_use <= Duration::from_secs(7), "{in_use:?}");
         // Idle, nobody notices a wait.
-        assert_eq!(probe_pause(false, 0), PROBE_IDLE);
+        assert_eq!(probe_pause(false, false), PROBE_IDLE);
+    }
+
+    /// A round that a wake starts right after another leaves a window of a few milliseconds, with nothing sent in it:
+    /// that says nothing, and a busy Mac stays busy until a window as long as [`PROBE_BUSY`] passes without traffic.
+    #[test]
+    fn a_short_quiet_window_says_nothing_of_whether_the_mac_sends() {
+        assert_eq!(sending(3, Duration::from_millis(2)), Some(true));
+        assert_eq!(sending(0, Duration::from_millis(2)), None);
+        assert_eq!(sending(0, PROBE_BUSY - Duration::from_millis(1)), None);
+        assert_eq!(sending(0, PROBE_BUSY), Some(false));
+        assert_eq!(sending(1, PROBE_IDLE), Some(true));
     }
 
     /// An empty `exit_node_resolvers` still leaves the probe something to ask, so a node that stops forwarding is
