@@ -347,7 +347,7 @@ pub fn format_status(status: &Status) -> String {
     }
     for message in &status.control_messages {
         let _ = writeln!(out, "control says: {}", message.line());
-        if !message.action_url.is_empty() {
+        if message.action_url.starts_with("https://") {
             let _ = writeln!(out, "  {}", message.action_url);
         }
     }

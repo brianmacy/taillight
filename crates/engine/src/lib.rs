@@ -1799,7 +1799,8 @@ async fn follow_control_messages(shared: Arc<Shared>) {
     }
 }
 
-/// Control's messages as the app shows them, in the order of their IDs.
+/// Control's messages as the app shows them, in the order of their IDs. Their text goes to the menu and the terminal
+/// as it is, so it is cleaned here: see [`shown`] and [`link`].
 fn control_messages(
     messages: &std::collections::BTreeMap<String, tailscale::DisplayMessage>,
 ) -> Vec<ipc::ControlMessage> {
@@ -1807,16 +1808,46 @@ fn control_messages(
         .values()
         .map(|m| {
             let action = m.primary_action.as_ref();
+            let url = action.and_then(|a| link(&a.url)).unwrap_or_default();
             ipc::ControlMessage {
-                title: m.title.clone(),
-                text: m.text.clone(),
-                severity: m.severity.clone(),
+                title: shown(&m.title, 200),
+                text: shown(&m.text, 1000),
+                severity: shown(&m.severity, 20),
                 impacts_connectivity: m.impacts_connectivity,
-                action_url: action.map(|a| a.url.clone()).unwrap_or_default(),
-                action_label: action.map(|a| a.label.clone()).unwrap_or_default(),
+                action_label: if url.is_empty() {
+                    String::new()
+                } else {
+                    action.map(|a| shown(&a.label, 60)).unwrap_or_default()
+                },
+                action_url: url,
             }
         })
         .collect()
+}
+
+/// Control's text as it may be shown: each control character, such as a line break or the start of a terminal's
+/// escape sequence, becomes a space, and past `most` characters it is cut, with "…" in their place.
+fn shown(text: &str, most: usize) -> String {
+    let clean: String = text
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if clean.chars().count() <= most {
+        return clean;
+    }
+    let mut cut: String = clean.chars().take(most - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// Control's link, whole, or none: one that has a space or a control character in it, or is longer than 2048
+/// characters, is dropped rather than cut.
+fn link(url: &str) -> Option<String> {
+    let fine = url.len() <= 2048
+        && !url.is_empty()
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace());
+    fine.then(|| url.to_string())
 }
 
 /// The DERP regions as this Mac measured them last, for the exit nodes' tie-breaker (#34).
@@ -2515,6 +2546,60 @@ mod keeper_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What control says reaches the menu and the terminal without line breaks or escape sequences, its text cut to a
+    /// length that can be shown, and its link whole or not at all.
+    #[test]
+    fn controls_text_is_cleaned_before_it_is_shown() {
+        let message = |url: &str| tailscale::DisplayMessage {
+            title: "Sign in\x1b]0;x\x07 again".into(),
+            text: format!("line one\nline two {}", "x".repeat(2000)),
+            severity: "high".into(),
+            impacts_connectivity: true,
+            primary_action: Some(tailscale::DisplayMessageAction {
+                url: url.into(),
+                label: "Re\rauthenticate".into(),
+            }),
+        };
+        let long = format!("https://login.example.com/{}", "a".repeat(3000));
+        let all = std::collections::BTreeMap::from([
+            ("a".to_string(), message("https://login.example.com/a/1")),
+            (
+                "b".to_string(),
+                message("https://login.example.com/\x1b[2J"),
+            ),
+            ("c".to_string(), message(&long)),
+        ]);
+        let shown = control_messages(&all);
+        let first = &shown[0];
+        assert_eq!(first.title, "Sign in ]0;x  again");
+        assert!(first.text.starts_with("line one line two xxx"), "{first:?}");
+        assert_eq!(first.text.chars().count(), 1000);
+        assert!(first.text.ends_with('…'));
+        assert_eq!(first.action_url, "https://login.example.com/a/1");
+        assert_eq!(first.action_label, "Re authenticate");
+        for message in &shown {
+            let all = [
+                &message.title,
+                &message.text,
+                &message.severity,
+                &message.action_url,
+                &message.action_label,
+            ];
+            assert!(
+                all.iter().all(|s| !s.chars().any(char::is_control)),
+                "{message:?}"
+            );
+            assert!(!message.line().contains('\n'));
+        }
+        for dropped in &shown[1..] {
+            assert_eq!(
+                (dropped.action_url.as_str(), dropped.action_label.as_str()),
+                ("", ""),
+                "{dropped:?}"
+            );
+        }
+    }
 
     /// A batch asks once per run of the same address, and again for another.
     #[test]

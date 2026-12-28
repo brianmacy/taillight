@@ -355,8 +355,8 @@ fn packets_flow_and_the_state_stays_running_with_taildrop_on() {
     with_watchdog(full_path_with_taildrop);
 }
 
-/// What control is told of the app: its version after its name, and as the node's version, keys in a plain file, as this Os keeps them, and
-/// updates installed by the app only once it says so.
+/// What control is told of the app: its version after its name, and as the node's version, keys in a plain file, as
+/// this Os keeps them, and updates installed by the app only once it says so.
 #[test]
 fn control_is_told_the_version_where_the_keys_are_and_whether_updates_install() {
     let Tailnet { engine, net, .. } = tailnet();
