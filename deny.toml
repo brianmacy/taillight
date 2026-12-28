@@ -21,7 +21,7 @@ private = { ignore = true }
 exceptions = [
     { crate = "dyn-eq", allow = ["MPL-2.0"] },
     { crate = "managed", allow = ["0BSD"] },
-    { crate = "smoltcp", allow = ["0BSD"] },
+    { crate = "ts_smoltcp", allow = ["0BSD"] },
     { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
 ]
 
