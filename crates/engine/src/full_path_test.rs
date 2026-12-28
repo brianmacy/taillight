@@ -1555,7 +1555,8 @@ fn send_a_file(tailnet: Tailnet, delay: Option<&Delay>, how: &str) {
     // As the app does while it runs: without, the PeerAPI stops when the app has not asked for 30 s, and a file still
     // coming is cut (fork issue #62 was this).
     let done = std::sync::atomic::AtomicBool::new(false);
-    let answer = std::thread::scope(|scope| {
+    // The time is taken when the answer comes, before the scope waits up to a second for the thread that asks.
+    let (answer, took) = std::thread::scope(|scope| {
         scope.spawn(|| {
             while !done.load(Ordering::Relaxed) {
                 assert_eq!(engine.answer(Request::Taildrop { on: true }), Response::Ok);
@@ -1608,7 +1609,7 @@ fn send_a_file(tailnet: Tailnet, delay: Option<&Delay>, how: &str) {
                 }
             };
             tokio::select! {
-                answer = transfer => answer,
+                answer = transfer => (answer, start.elapsed()),
                 since = watchdog => {
                     let path = delay.map_or_else(
                         || "direct".to_owned(),
@@ -1624,7 +1625,6 @@ fn send_a_file(tailnet: Tailnet, delay: Option<&Delay>, how: &str) {
             }
         })
     });
-    let took = start.elapsed();
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     eprintln!(
         "TAILDROP {} MiB{how} in {:.2} s: {:.1} MB/s",
