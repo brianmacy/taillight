@@ -165,6 +165,9 @@ impl MenuHandler for SampleApp {
     }
 
     fn act(&self, action: MenuAction, changed: &dyn Fn()) {
+        if action == MenuAction::Quit {
+            taillight_mac_sys::program::quit();
+        }
         self.off
             .store(action == MenuAction::Disconnect, Ordering::Relaxed);
         changed();

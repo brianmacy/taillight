@@ -146,6 +146,21 @@ pub enum MenuAction {
     PortalWindow(bool),
     /// Open this page of control's in the browser, for what it says is wrong with this Mac.
     OpenLink(String),
+    /// The user's own quit, *Quit Taillight* or ⌘Q: the app stops what it runs, the tunnel included, and quits
+    /// (brianmacy/taillight#42). Every other way the app ends goes through AppKit's `terminate:` instead.
+    Quit,
+}
+
+/// *Quit Taillight*, at the bottom of the menu.
+pub fn quit_entry() -> MenuEntry {
+    MenuEntry::Item(MenuItem {
+        title: "Quit Taillight".into(),
+        detail: String::new(),
+        action: MenuAction::Quit,
+        key: "q",
+        checked: false,
+        enabled: true,
+    })
 }
 
 /// The app's side of the menu and the windows. All are called on threads other than the main thread.
@@ -215,6 +230,12 @@ define_class!(
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _item: &NSMenuItem) {
             self.perform(MenuAction::Settings);
+        }
+
+        // SAFETY: an action method, as NSMenuItem calls it.
+        #[unsafe(method(quit:))]
+        fn quit(&self, _item: &NSMenuItem) {
+            self.perform(MenuAction::Quit);
         }
     }
 
@@ -478,8 +499,9 @@ fn with_ui(f: impl FnOnce(&Ui)) {
     });
 }
 
-/// Where *Settings…* in the app menu sends `openSettings:`: what opens Settings from the menu.
-pub(crate) fn settings_target() -> Option<Retained<AnyObject>> {
+/// Where *Settings…* and *Quit Taillight* in the app menu send `openSettings:` and `quit:`: the menu's own target, so
+/// that they do what the menu's items do.
+pub(crate) fn menu_target() -> Option<Retained<AnyObject>> {
     UI.with(|ui| {
         let target = ui.borrow().as_ref()?.target.clone();
         Some(Retained::into_super(Retained::into_super(target)))
@@ -556,16 +578,7 @@ fn fill(main: MainThreadMarker, ui: &Ui, entries: &[MenuEntry]) {
     ui.menu.addItem(&NSMenuItem::separatorItem(main));
     add_entries(main, &ui.menu, entries, &ui.target, &mut actions);
     ui.menu.addItem(&NSMenuItem::separatorItem(main));
-    // SAFETY: NSApplication implements terminate: for a menu item.
-    let quit = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            NSMenuItem::alloc(main),
-            ns_string!("Quit Taillight"),
-            Some(sel!(terminate:)),
-            ns_string!("q"),
-        )
-    };
-    ui.menu.addItem(&quit);
+    add_entries(main, &ui.menu, &[quit_entry()], &ui.target, &mut actions);
     // An open menu keeps the height of the items taken out until it is asked for its size.
     ui.menu.size();
 }
@@ -817,6 +830,8 @@ fn add_entries(
 
 #[cfg(test)]
 mod tests {
+    use objc2::ClassType;
+
     use super::*;
 
     #[test]
@@ -830,5 +845,20 @@ mod tests {
         assert_eq!(actions.action(HEADER_TAG), None);
         actions.start_over();
         assert_eq!(actions.action(old), None);
+    }
+
+    /// *Quit Taillight* is the user's own quit, which stops the tunnel too (#42): in the menu and, through `quit:`, in
+    /// the windows' app menu. AppKit's `terminate:`, which logging out, restarting, shutting down and updates take, is no
+    /// longer what either sends.
+    #[test]
+    fn quit_taillight_is_the_users_own_quit() {
+        let MenuEntry::Item(quit) = quit_entry() else {
+            panic!("not an item");
+        };
+        assert_eq!(quit.title, "Quit Taillight");
+        assert_eq!(quit.action, MenuAction::Quit);
+        assert_eq!(quit.key, "q");
+        assert!(quit.enabled);
+        assert!(Target::class().instance_method(sel!(quit:)).is_some());
     }
 }

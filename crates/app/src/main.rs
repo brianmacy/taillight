@@ -10,6 +10,7 @@ mod edit;
 mod looks;
 mod menu;
 mod preferences;
+mod quit;
 mod receive;
 mod run;
 mod updates;
@@ -29,6 +30,8 @@ fn main() -> ExitCode {
                 menu::Until::NextAction,
             );
         }
+        // If the user's quit is what disconnected it, connect again (#42), meanwhile the menu shows.
+        std::thread::spawn(quit::connect_if_quit_disconnected);
         receive::start();
         run::follow_company();
         updates::follow();

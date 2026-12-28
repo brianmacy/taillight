@@ -64,8 +64,13 @@ pub fn run(command: Command) -> i32 {
 fn execute(command: Command) -> Result<(), String> {
     match command {
         Command::Install => install(),
-        Command::Up => up(),
+        Command::Up => {
+            // The user's own word since the last quit has the last word (#42).
+            crate::quit::forget();
+            up()
+        }
         Command::Down => {
+            crate::quit::forget();
             down(&installed()?)?;
             println!("Disconnected");
             Ok(())

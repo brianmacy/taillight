@@ -2,7 +2,10 @@
 
 use std::{
     net::{Ipv4Addr, Ipv6Addr},
-    sync::{LazyLock, Mutex, MutexGuard, PoisonError},
+    sync::{
+        LazyLock, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -19,7 +22,7 @@ use taillight_mac_sys::{
     vpn::{Manager, VpnStatus},
 };
 
-use crate::{cli, run, updates};
+use crate::{cli, quit, run, updates};
 
 /// Why something failed, in full; the menu says it in a sentence for people.
 static LOG: LazyLock<Logger> = LazyLock::new(|| Logger::new("com.brianmacy.taillight", "menu"));
@@ -52,6 +55,8 @@ pub struct AppMenu {
     portal: Mutex<bool>,
     /// Whether the last state had a window open to sign in to it, to end the window when the app quits.
     portal_window: Mutex<bool>,
+    /// Whether the user quit, which stopped the tunnel (#42): set once, as quitting starts.
+    user_quit: AtomicBool,
 }
 
 /// The switch being turned. Only the last turn counts: the user may turn it back before the first is done.
@@ -123,6 +128,18 @@ impl Until {
 }
 
 impl AppMenu {
+    /// The user's own quit (#42): stops the tunnel, as `taillight down` does, within [`quit::QUIT_LIMIT`], then ends
+    /// the app, also if that failed, which is logged. A second quit meanwhile does nothing.
+    fn quit(&self) {
+        if self.user_quit.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if let Err(why) = quit::stop_tunnel() {
+            log_failure("quitting could not disconnect the tunnel", &why);
+        }
+        taillight_mac_sys::program::quit();
+    }
+
     /// Signs in as *Sign In…* in the menu does, which then says how it went; the answer says the same,
     /// for the Settings window.
     pub(crate) fn sign_in(&self) -> Result<Option<String>, String> {
@@ -143,6 +160,8 @@ impl AppMenu {
     /// Turns the connection on or off; until it is, the menu says so. The answer is a sentence to show;
     /// there is none if the switch was turned again meanwhile.
     fn turn(&self, on: bool, changed: &dyn Fn()) -> Option<Result<Option<String>, String>> {
+        // The user's own word since the last quit has the last word.
+        quit::forget();
         let turn = lock(&self.turning).start(on);
         changed();
         let result = if on {
@@ -307,8 +326,9 @@ impl MenuHandler for AppMenu {
     fn quitting(&self) {
         // While it doesn't run, it installs no update: control is told so, not left with a yes.
         run::tell_no_updates();
-        // Block always wins: a window to sign in to a portal doesn't outlive the app (ADR 0013).
-        if !*lock(&self.portal_window) {
+        // Block always wins: a window to sign in to a portal doesn't outlive the app (ADR 0013). The user's quit
+        // stopped the tunnel, and the window with it.
+        if !*lock(&self.portal_window) || self.user_quit.load(Ordering::Relaxed) {
             return;
         }
         if let Err(why) = run::installed().and_then(|m| run::end_portal_window(&m)) {
@@ -320,6 +340,10 @@ impl MenuHandler for AppMenu {
     }
 
     fn act(&self, action: MenuAction, changed: &dyn Fn()) {
+        if action == MenuAction::Quit {
+            self.quit();
+            return;
+        }
         let until = Until::of(&action);
         let before = match &action {
             MenuAction::Install => {
@@ -358,7 +382,8 @@ impl MenuHandler for AppMenu {
             | MenuAction::Updates
             | MenuAction::Copy(_)
             | MenuAction::ChooseFiles(_)
-            | MenuAction::ConfirmPortalWindow => Ok(None),
+            | MenuAction::ConfirmPortalWindow
+            | MenuAction::Quit => Ok(None),
             MenuAction::OpenLink(url) => run::open_link(&url).map(|()| None),
             MenuAction::CheckForPortal => run::installed()
                 .and_then(|m| run::check_for_portal(&m))
@@ -429,7 +454,8 @@ fn failure(action: &MenuAction) -> String {
         | MenuAction::Updates
         | MenuAction::Copy(_)
         | MenuAction::ChooseFiles(_)
-        | MenuAction::ConfirmPortalWindow => "That did not work. Try again.".into(),
+        | MenuAction::ConfirmPortalWindow
+        | MenuAction::Quit => "That did not work. Try again.".into(),
     }
 }
 

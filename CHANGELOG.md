@@ -1,0 +1,31 @@
+# Changelog
+
+What changed for users, newest first. Earlier versions are described in their release commits.
+
+## Unreleased
+
+- *Quit Taillight* stops Taillight, the tunnel included, and the Mac has its normal connection again, also with an
+  exit node in use or the internet blocked. Opening Taillight again connects, if quitting is what disconnected it;
+  with *Open at Login* on, that is at the next login. Logging out, restarting, shutting down, updates and crashes
+  leave the tunnel alone (#42).
+- Right after Taillight starts, the first exit node is no longer given up while its connection is still being made,
+  which could leave this Mac on another node, or with the internet blocked, for about a minute (#37).
+- An exit node that stops working is left sooner while this Mac is busy (#37).
+- Other exit nodes are asked less often whether they reach the internet, and a node that can't be asked never counts
+  as broken (#34).
+
+## 0.1.8
+
+- Faster file transfers with Taildrop, above all with devices far away (#36).
+- An exit node that is gone may be left sooner: Taillight moves to the next one as soon as the tunnel itself says the
+  node has gone quiet. With auto, exit nodes that are about as fast are ordered by how near they are (#34).
+- Connections through a peer relay work, and `taillight status` and `taillight ping` say when one is used.
+- What Tailscale's server says is wrong with this Mac, such as that it must sign in again, is shown under the menu's
+  header and in `taillight status`, with its link if it has one.
+- The admin console no longer marks this version as missing a security update: the version Taillight gives is now its
+  own, not taken for an old release of Tailscale's app.
+- Devices with only IPv4 or only IPv6 addresses work; Taildrop and exit node measurements still need IPv4.
+- Stopping Taildrop on this Mac makes a file that is still coming fail at its sender at once, rather than hang.
+- On a new network, its captive portal's sign-in gets its window at once (#40).
+- A tunnel that has just started is told at once whether this copy installs updates by itself.
+- The fork's 0.8.0+brianmacy.37, and fixes to the tests (#37, #41).

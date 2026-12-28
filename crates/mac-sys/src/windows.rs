@@ -135,7 +135,8 @@ fn main_menu(main: MainThreadMarker) -> Retained<NSMenu> {
                 ("Hide Others", sel!(hideOtherApplications:), "h"),
                 ("Show All", sel!(unhideAllApplications:), ""),
                 (LINE, sel!(terminate:), ""),
-                ("Quit Taillight", sel!(terminate:), "q"),
+                // The user's own quit, as in the menu: not `terminate:`, which every other way of ending takes (#42).
+                ("Quit Taillight", sel!(quit:), "q"),
             ],
         ),
         (
@@ -174,9 +175,9 @@ fn main_menu(main: MainThreadMarker) -> Retained<NSMenu> {
                     &NSString::from_str(key),
                 )
             };
-            if *action == sel!(openSettings:) {
-                // SAFETY: the menu bar's target has `openSettings:`, and lives as long as the app.
-                unsafe { item.setTarget(crate::menu_bar::settings_target().as_deref()) };
+            if *action == sel!(openSettings:) || *action == sel!(quit:) {
+                // SAFETY: the menu bar's target has `openSettings:` and `quit:`, and lives as long as the app.
+                unsafe { item.setTarget(crate::menu_bar::menu_target().as_deref()) };
             }
             if *action == sel!(hideOtherApplications:) {
                 item.setKeyEquivalentModifierMask(
