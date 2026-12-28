@@ -1,23 +1,27 @@
 //! *Quit Taillight* stops Taillight, the tunnel included, and opening the app again connects (brianmacy/taillight#42).
 //!
-//! Only the user's own quit, *Quit Taillight* in the menu or ⌘Q ([`MenuAction::Quit`]), comes here. Every other way
-//! the app ends goes through AppKit's own `terminate:` and leaves the tunnel and "connect always" alone: logging out,
-//! restarting and shutting down (macOS asks the app to quit), the app ending for its own update and `taillight` quitting
-//! it for an update or a new extension. A crash or a forced quit runs nothing at all.
+//! Only the user's own quit comes here ([`MenuAction::Quit`]): *Quit Taillight* in the menu or ⌘Q, and, while a window
+//! puts the app in the Dock, *Quit* in the Dock or Q in the app switcher. Every other way the app ends leaves the tunnel
+//! and "connect always" alone: logging out, restarting and shutting down, the app ending for its own update and
+//! `taillight` quitting it for an update or a new extension. A crash or a forced quit runs nothing at all.
 //!
 //! [`MenuAction::Quit`]: taillight_mac_sys::menu_bar::MenuAction::Quit
 
 use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
 use taillight_mac_sys::vpn::{Manager, VpnStatus};
 
-use crate::run;
+use crate::{menu::lock, run};
+
+/// Held while the next start looks at the note and keeps the tunnel connected, and while the user's word forgets the
+/// note: so that a switch turned off at the same time comes after, and wins.
+static NOTE: Mutex<()> = Mutex::new(());
 
 /// The file that says the user's quit disconnected the tunnel, under the user's home: while it is there, the next start
 /// of the app connects.
@@ -58,29 +62,58 @@ fn take(file: &Path) -> Result<bool, String> {
     }
 }
 
-/// Forgets that a quit disconnected the tunnel: the user turned it on or off since, which has the last word.
+/// Forgets the note in `file`, after the user's own word, which has the last word.
+fn forget_at(file: &Path) -> Result<(), String> {
+    let _held = lock(&NOTE);
+    take(file).map(|_| ())
+}
+
+/// Forgets that a quit disconnected the tunnel: the user turned it on or off since, or signed out, which has the last
+/// word.
 pub(crate) fn forget() {
-    if let Err(why) = marker().and_then(|file| take(&file).map(|_| ())) {
+    if let Err(why) = marker().and_then(|file| forget_at(&file)) {
         crate::menu::log_failure("what the last quit did could not be forgotten", &why);
     }
 }
 
-/// Disconnects for the user's quit, as `taillight down` does, "connect always" included, and waits until macOS says it
-/// is disconnected, within `limit`. Remembers it first, so that the next start connects even if this fails. Nothing if
-/// the tunnel was off.
-fn stop(manager: &Manager, file: &Path, limit: Duration) -> Result<(), String> {
-    let start = Instant::now();
-    if !was_on(manager.stays_connected(), manager.status()) {
+/// Whether the last quit disconnected the tunnel and the next start has not connected it yet.
+pub(crate) fn noted() -> Result<bool, String> {
+    let file = marker()?;
+    file.try_exists().map_err(|e| e.to_string())
+}
+
+/// The user's quit, given whether the tunnel `was_on` and how to disconnect it: notes it, so that the next start
+/// connects, and disconnects, also if the note can't be written, which is then said in the error.
+fn stop_with(
+    file: &Path,
+    was_on: bool,
+    disconnect: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if !was_on {
         return Ok(());
     }
-    remember(file)?;
-    run::down(manager)?;
-    let left = limit.saturating_sub(start.elapsed());
-    if run::wait_until(left, || manager.status() == VpnStatus::Disconnected) {
-        Ok(())
-    } else {
-        Err(format!("still {:?}", manager.status()))
+    let noted = remember(file).map_err(|why| format!("the next start won't connect: {why}"));
+    match (disconnect(), noted) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(why), Ok(())) | (Ok(()), Err(why)) => Err(why),
+        (Err(down), Err(note)) => Err(format!("{down}; {note}")),
     }
+}
+
+/// Disconnects for the user's quit, as `taillight down` does, "connect always" included, and waits until macOS says it
+/// is disconnected, within `limit`. Nothing if the tunnel was off.
+fn stop(manager: &Manager, file: &Path, limit: Duration) -> Result<(), String> {
+    let start = Instant::now();
+    let on = was_on(manager.stays_connected(), manager.status());
+    stop_with(file, on, || {
+        run::down(manager)?;
+        let left = limit.saturating_sub(start.elapsed());
+        if run::wait_until(left, || manager.status() == VpnStatus::Disconnected) {
+            Ok(())
+        } else {
+            Err(format!("still {:?}", manager.status()))
+        }
+    })
 }
 
 /// The user's quit: stops the tunnel, within [`QUIT_LIMIT`] in all, and says why it couldn't. The app ends after this
@@ -101,21 +134,51 @@ pub(crate) fn stop_tunnel() -> Result<(), String> {
         .unwrap_or_else(|_| Err(format!("macOS did not answer in {QUIT_LIMIT:?}")))
 }
 
+/// At the start, if the note in `file` says the user's quit disconnected the tunnel: turns "connect always" on with
+/// `keep_connected` first, so that macOS connects whenever it can, also if there is no network now, and then
+/// connects with `connect`, which says whether it is connected; it is told to give up once the note is gone. The note
+/// stays until it is connected, so that a start that couldn't connect, or a quit meanwhile, leaves it for the next
+/// start. The user's word meanwhile forgets the note, and wins: nothing is done after it.
+fn connect_again(
+    file: &Path,
+    keep_connected: impl FnOnce() -> Result<(), String>,
+    connect: impl FnOnce(&dyn Fn() -> bool) -> Result<bool, String>,
+) -> Result<(), String> {
+    {
+        let _held = lock(&NOTE);
+        if !file.try_exists().map_err(|e| e.to_string())? {
+            return Ok(());
+        }
+        keep_connected()?;
+    }
+    let still_wanted = || file.try_exists().unwrap_or(false);
+    let connected = connect(&still_wanted)?;
+    if !still_wanted() {
+        // The user's word since: theirs is done.
+        return Ok(());
+    }
+    if !connected {
+        return Err(format!("not connected after {:?}", run::CONNECT_WAIT));
+    }
+    let _held = lock(&NOTE);
+    take(file).map(|_| ())
+}
+
 /// At the start of the app: connects, and keeps it connected, if the user's quit is what disconnected it.
 pub(crate) fn connect_if_quit_disconnected() {
-    let wanted = match marker().and_then(|file| take(&file)) {
-        Ok(wanted) => wanted,
-        Err(why) => {
-            crate::menu::log_failure("what the last quit did could not be read", &why);
-            return;
-        }
-    };
-    if !wanted {
-        return;
-    }
-    let connected = run::connect(|| true).and_then(|manager| match manager {
-        Some(manager) => manager.set_stays_connected(true),
-        None => Err(format!("not connected after {:?}", run::CONNECT_WAIT)),
+    let connected = marker().and_then(|file| {
+        connect_again(
+            &file,
+            || {
+                let manager = run::installed()?;
+                if manager.stays_connected() {
+                    Ok(())
+                } else {
+                    manager.set_stays_connected(true)
+                }
+            },
+            |still_wanted| Ok(run::connect(still_wanted)?.is_some()),
+        )
     });
     if let Err(why) = connected {
         crate::menu::log_failure("connecting again after quitting", &why);
@@ -161,6 +224,108 @@ mod tests {
         remember(&file).unwrap();
         assert!(take(&file).unwrap());
         assert!(!take(&file).unwrap());
+    }
+
+    /// The note can't be written, as on a full disk or a folder the app may not write: it disconnects all the same, and
+    /// says so.
+    #[test]
+    fn a_note_that_cant_be_written_still_disconnects() {
+        let home = tempfile::tempdir().unwrap();
+        // A file where the note's folder would be.
+        std::fs::write(home.path().join("Library"), b"").unwrap();
+        let file = home.path().join(QUIT_DISCONNECTED);
+        let mut disconnected = false;
+        let stopped = stop_with(&file, true, || {
+            disconnected = true;
+            Ok(())
+        });
+        assert!(disconnected);
+        assert!(
+            stopped
+                .unwrap_err()
+                .contains("the next start won't connect")
+        );
+        // A failed disconnect is said too, with the note in place for the next start.
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join(QUIT_DISCONNECTED);
+        assert_eq!(
+            stop_with(&file, true, || Err("no answer".into())),
+            Err("no answer".into())
+        );
+        assert!(file.exists());
+    }
+
+    /// Quit while it was off: no note, and nothing disconnects.
+    #[test]
+    fn quitting_while_off_changes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join(QUIT_DISCONNECTED);
+        stop_with(&file, false, || panic!("disconnected")).unwrap();
+        assert!(!file.exists());
+    }
+
+    /// The next start: "connect always" first, then connecting; the note goes once it is connected.
+    #[test]
+    fn the_next_start_keeps_it_connected_before_connecting() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join(QUIT_DISCONNECTED);
+        remember(&file).unwrap();
+        let kept = std::cell::Cell::new(false);
+        connect_again(
+            &file,
+            || {
+                kept.set(true);
+                Ok(())
+            },
+            |still_wanted| {
+                assert!(kept.get() && still_wanted());
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(!file.exists());
+        // Without a note, nothing.
+        connect_again(&file, || panic!("kept"), |_| panic!("connected")).unwrap();
+    }
+
+    /// Opened without a network, or quit again before it connected: the note stays for the next start, and "connect
+    /// always" is on, so macOS connects when it can.
+    #[test]
+    fn a_start_that_doesnt_connect_keeps_the_note() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join(QUIT_DISCONNECTED);
+        remember(&file).unwrap();
+        assert!(connect_again(&file, || Ok(()), |_| Ok(false)).is_err());
+        assert!(file.exists());
+        assert!(connect_again(&file, || Ok(()), |_| Err("no network".into())).is_err());
+        assert!(file.exists());
+        // "Connect always" couldn't be turned on: the note stays too.
+        assert!(connect_again(&file, || Err("no answer".into()), |_| panic!("connected")).is_err());
+        assert!(file.exists());
+    }
+
+    /// The user turns the switch off while it connects: connecting is told to give up, and nothing comes after.
+    #[test]
+    fn the_users_switch_meanwhile_wins() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join(QUIT_DISCONNECTED);
+        remember(&file).unwrap();
+        connect_again(
+            &file,
+            || Ok(()),
+            |still_wanted| {
+                // The switch: forgets the note, then disconnects, after "connect always" was turned on.
+                forget_at(&file).unwrap();
+                assert!(!still_wanted());
+                Ok(false)
+            },
+        )
+        .unwrap();
+        assert!(!file.exists());
+        // Forgotten before the start looks: nothing is turned on.
+        remember(&file).unwrap();
+        forget_at(&file).unwrap();
+        connect_again(&file, || panic!("kept"), |_| panic!("connected")).unwrap();
     }
 
     /// A file that can't be removed is an error to log, not a yes.

@@ -4,7 +4,7 @@ What changed for users, newest first. Earlier versions are described in their re
 
 ## Unreleased
 
-- *Quit Taillight* stops Taillight, the tunnel included, and the Mac has its normal connection again, also with an
+- *Quit Taillight*, ⌘Q, and *Quit* in the Dock or the app switcher stop Taillight, the tunnel included, and the Mac has its normal connection again, also with an
   exit node in use or the internet blocked. Opening Taillight again connects, if quitting is what disconnected it;
   with *Open at Login* on, that is at the next login. Logging out, restarting, shutting down, updates and crashes
   leave the tunnel alone (#42).

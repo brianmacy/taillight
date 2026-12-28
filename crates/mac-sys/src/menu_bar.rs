@@ -368,6 +368,10 @@ pub fn run(handler: impl MenuHandler) -> ! {
     let handler: Arc<dyn MenuHandler> = Arc::new(handler);
     let (changed, changes) = start(main, handler.clone(), NSPasteboard::generalPasteboard());
     on_quit(handler.clone());
+    // Quit in the Dock or the app switcher, while a window has put the app there, takes the menu's path (#42).
+    let _delegate = crate::quit_event::delegate(main, || {
+        with_ui(|ui| ui.target.perform(MenuAction::Quit));
+    });
     let (vpn_changed, vpn_changes) = channel();
     on_vpn_status({
         let (changed, vpn_changed) = (changed.clone(), vpn_changed);

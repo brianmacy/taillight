@@ -112,7 +112,9 @@ fn execute(command: Command) -> Result<(), String> {
         },
         Command::Login => login(),
         Command::Logout => {
-            sign_out(&installed()?)?;
+            if let Err(why) = sign_out(&installed()?) {
+                return Err(not_signed_out(why, crate::quit::noted()?));
+            }
             println!("Signed out; `taillight up` and `taillight login` to sign in again");
             Ok(())
         }
@@ -712,13 +714,29 @@ fn restart(manager: &Manager) -> Result<(), String> {
     Ok(())
 }
 
+/// Why `taillight logout` failed; `after_quit` if the user's quit disconnected the tunnel, which is then down and
+/// connects when the app opens again (#42).
+fn not_signed_out(why: String, after_quit: bool) -> String {
+    if after_quit {
+        format!(
+            "{why}. Quitting Taillight disconnected it, and it connects when Taillight opens again"
+        )
+    } else {
+        why
+    }
+}
+
 /// Signs out: control expires this Mac's key, then the tunnel disconnects and stays so, as `down`.
 pub(crate) fn sign_out(manager: &Manager) -> Result<(), String> {
     if manager.status() != VpnStatus::Connected {
         return Err("signing out needs control: connect first, with `taillight up`".into());
     }
     match ask(manager, &Request::Logout)? {
-        Response::Ok => down(manager),
+        Response::Ok => {
+            // Signed out: no start connects again for an earlier quit (#42).
+            crate::quit::forget();
+            down(manager)
+        }
         Response::Error { message } => Err(message),
         other => Err(format!("unexpected answer: {other:?}")),
     }
@@ -944,5 +962,17 @@ mod tests {
         .join();
         assert!(panicked.is_err());
         assert!(!TELLING_A_NEW_TUNNEL.load(Ordering::SeqCst));
+    }
+
+    /// `taillight logout` after the user's quit can't reach the tunnel, and says why it is down.
+    #[test]
+    fn logout_after_a_quit_says_why_the_tunnel_is_down() {
+        let why = || "signing out needs control: connect first, with `taillight up`".to_string();
+        assert_eq!(not_signed_out(why(), false), why());
+        let after_quit = not_signed_out(why(), true);
+        assert!(after_quit.starts_with(&why()));
+        assert!(after_quit.ends_with(
+            "Quitting Taillight disconnected it, and it connects when Taillight opens again"
+        ));
     }
 }
