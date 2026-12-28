@@ -2024,8 +2024,9 @@ async fn ping_candidates(shared: Arc<Shared>) {
 }
 
 /// Asks the DNS service of each online exit node but the one in use, through its PeerAPI, whether it reaches the
-/// internet (#34), each in a task of its own: never on the data path, at most one at a time per node, each within
-/// [`way_out::WAIT`]. Called with the pings, so only while they run (#25). The node in use is probed through itself.
+/// internet (#34), each in a task of its own: never on the data path, at most one at a time per node and once every
+/// [`failover::ASK_WAY_OUT_EVERY`], each within [`way_out::WAIT`]. Called with the pings, so only while they run (#25).
+/// The node in use is probed through itself.
 fn ask_ways_out(shared: &Arc<Shared>) {
     let nodes: Vec<(String, String, SocketAddr)> = {
         let status = lock(&shared.status);
@@ -2043,7 +2044,11 @@ fn ask_ways_out(shared: &Arc<Shared>) {
             })
             .collect()
     };
+    let now = tokio::time::Instant::now();
     for (id, name, at) in nodes {
+        if !lock(&shared.failover).way_out_due(&id, now) {
+            continue;
+        }
         if !lock(&shared.way_out_asking).insert(id.clone()) {
             continue;
         }

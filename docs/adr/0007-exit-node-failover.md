@@ -164,26 +164,27 @@ stays in use. It has no preference list and no direct fallback. Its blackhole wi
   tunnel) once a minute, and at once when one has never been. A node without a score gets 3 pings 300 ms apart, so it has one within about a second (build 55;
   before, one ping a minute left it "not measured" for up to a minute). Each round is logged ("pinged an exit node"). The last 5 pings count. The DNS probe *through* a node can only go
   through the node in use, because the fork sends all default-route traffic to the one chosen exit node.
-- **The others' way out** (brianmacy/taillight#34): with each round of pings, every other online exit node with a PeerAPI is
-  asked for the root's name servers over DNS over HTTPS at its PeerAPI (`POST /dns-query`, which Go's PeerAPI answers for
-  an exit node). Never a name that the user looked up. It goes over the tunnel's own TCP/IP stack, in a task of its own per
-  node, one at a time per node, within 5 s, so never on the data path, and only while the pings run (#25).
+- **The others' way out** (brianmacy/taillight#34): each other online exit node with a PeerAPI is asked, at most every
+  5 min and only while the pings run (#25), for the root's name servers over DNS over HTTPS at its PeerAPI
+  (`POST /dns-query`, which Go's PeerAPI answers for an exit node). Never a name that the user looked up. It goes over the
+  tunnel's own TCP/IP stack, in a task of its own per node, one at a time per node, within 8 s (past Go's own 5 s, so
+  Go's answer to that is heard), so never on the data path. The answers are told apart as Go gives them:
   - The root's name servers come back: the node reaches the internet.
-  - SERVFAIL as its first answer: it can't; its score gets +300 ms at once.
-  - Anything else says nothing, and costs nothing, or such nodes would always lose: no PeerAPI; no DNS service on it,
-    as on the fork's own nodes and older versions (404); a tailnet whose rules don't let this Mac ask (Go says 403);
-    Go's own resolver out of reach (HTTP 500, or its own 5 s limit, which equals ours); nothing within 5 s; REFUSED
-    (Go's answer when its rules don't let it serve the name, as on an app connector); NOTIMP, or NOERROR without
-    records (what some home routers' resolvers give for NS queries).
-  - After the node answered once, two checks in a row without the name servers (nothing, or SERVFAIL) give the
-    +300 ms, until it answers again. One is not enough: a single lost check would reorder the nodes, and after a
-    network change every node has one.
+  - A forwarding failure: HTTP 500 (Go's resolvers failed, or its own 5 s limit was up), or SERVFAIL from a resolver
+    behind it. As its first answer, its score gets +300 ms at once.
+  - Anything else says nothing, and costs nothing, ever: a check that can't be made must never make a node look bad.
+    No PeerAPI; no DNS service on it, as on the fork's own nodes and older versions (404); no permission (403: the
+    tailnet's rules don't let this Mac ask); a name the node's rules don't allow (REFUSED, as on an app connector); Go's
+    500 on a system it can't ask the resolvers of ("unsupported exit node OS"); nothing within 8 s; NOTIMP, or NOERROR
+    without records (what some home routers' resolvers give for NS queries).
+  - After the node answered once, two failures in a row give the +300 ms, until it answers again; checks that say
+    nothing between them don't break the row. One is not enough: a single failure would reorder the nodes, and after a
+    network change every node may have one.
   - It counts only for nodes that are not in use. A node coming into use loses what was said before, and an answer
     that arrives for it once it is in use is dropped: the probes through it say more.
   - A node's answer is logged when it changes, not at every round.
-  - **The limit of the check:** checked against Go 1.106.8, a Go node's broken way out mostly shows as 500 or a time-out
-    (nothing), rarely as SERVFAIL. So it shows mainly as "answered before, nothing now": a Go node that was broken from
-    the start stays unknown.
+  - **The limit of the check:** a node whose resolvers work but that forwards no packets still answers, and a node
+    that can't be asked stays unknown.
   - It shows that the node resolves names, not that it forwards packets: a node without NAT still answers. So it only
     counts against a score and never stands in for the probe through the node in use.
 - **Score** (ms, lower is better): the middle round trip of the answered pings, + 25 ms through DERP, + a share of 200 ms for the

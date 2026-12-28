@@ -19,25 +19,31 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::dns::{MAX_MESSAGE, root_query};
 
-/// How long one check may take in all, from connecting to the answer.
-pub const WAIT: Duration = Duration::from_secs(5);
+/// How long Go's PeerAPI gives its resolvers before it answers 500.
+const GO_LIMIT: Duration = Duration::from_secs(5);
+/// How long one check may take in all, from connecting to the answer: past [`GO_LIMIT`], so that Go's own 500 is heard.
+pub const WAIT: Duration = GO_LIMIT.saturating_add(Duration::from_secs(3));
 
 /// What both sides say a DNS message over HTTPS is.
 const MEDIA_TYPE: &str = "application/dns-message";
 /// The DNS response code for a server failure.
 const SERVFAIL: u8 = 2;
+/// What Go's PeerAPI says with its 500 on a system where it can't ask the resolvers: no failure of the node's.
+const UNSUPPORTED: &[u8] = b"unsupported exit node OS";
 
 /// How a node's DNS service answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
     /// With the root's name servers: it reaches the internet.
     Answered,
-    /// With SERVFAIL: its DNS service runs, but its resolvers don't answer.
+    /// A forwarding failure: its DNS service runs, but its resolvers don't answer. Go's PeerAPI says HTTP 500 when they
+    /// fail or its own 5 s limit is up; SERVFAIL comes from a resolver behind it.
     Failed,
-    /// Nothing that says anything of its way out: no PeerAPI, no DNS service on it (the fork's own today, older
-    /// versions), the tailnet's rules don't let this Mac ask (403), its resolver can't be reached (Go says 500), nothing
-    /// came back in time, or a DNS answer other than these two: REFUSED (Go's node when its rules don't let it serve the
-    /// name, as an app connector), NOTIMP or NOERROR without records (some home routers' resolvers, for NS queries).
+    /// Nothing that says anything of its way out, so it never counts against the node: no PeerAPI, no DNS service on it
+    /// (the fork's own today, older versions), no permission (403: the tailnet's rules don't let this Mac ask), Go's 500
+    /// on a system it can't ask the resolvers of, nothing came back in time (the check could not be made), or another
+    /// DNS answer: REFUSED (a name the node's rules don't allow, as on an app connector), NOTIMP or NOERROR without
+    /// records (some home routers' resolvers, for NS queries).
     Nothing,
 }
 
@@ -99,6 +105,10 @@ where
 
 /// What an HTTP answer says of the node's way out.
 fn judge(status: StatusCode, body: &[u8]) -> Answer {
+    // Go's resolvers failed, or its own limit was up.
+    if status == StatusCode::INTERNAL_SERVER_ERROR && !body.starts_with(UNSUPPORTED) {
+        return Answer::Failed;
+    }
     // A refusal by the PeerAPI (403 for the tailnet's rules, 404 without a DNS service) says nothing.
     if status != StatusCode::OK {
         return Answer::Nothing;
@@ -191,15 +201,35 @@ mod tests {
         }
     }
 
+    /// Go's PeerAPI says 500 when its resolvers fail, or when its own 5 s limit is up.
+    #[tokio::test]
+    async fn a_forwarding_failure_means_no_way_out() {
+        for body in ["DNS forwarding error", "context deadline exceeded"] {
+            let at = peerapi(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                body.into(),
+                Duration::ZERO,
+            )
+            .await;
+            assert_eq!(asked(at, WAIT).await, Answer::Failed, "{body}");
+        }
+    }
+
     #[tokio::test]
     async fn a_refusal_no_service_or_no_answer_says_nothing() {
-        for status in [
-            StatusCode::FORBIDDEN,
-            StatusCode::NOT_FOUND,
-            StatusCode::INTERNAL_SERVER_ERROR,
+        for (status, body) in [
+            (StatusCode::FORBIDDEN, "DNS access denied"),
+            (StatusCode::FORBIDDEN, "invalid peerapi request"),
+            (StatusCode::NOT_FOUND, "404 page not found"),
+            // A node whose system Go can't ask: no way to know.
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unsupported exit node OS",
+            ),
+            (StatusCode::BAD_GATEWAY, "bad gateway"),
         ] {
-            let at = peerapi(status, b"DNS access denied".to_vec(), Duration::ZERO).await;
-            assert_eq!(asked(at, WAIT).await, Answer::Nothing, "{status}");
+            let at = peerapi(status, body.into(), Duration::ZERO).await;
+            assert_eq!(asked(at, WAIT).await, Answer::Nothing, "{status} {body}");
         }
         // Something that is no DNS answer.
         let at = peerapi(StatusCode::OK, b"hello".to_vec(), Duration::ZERO).await;

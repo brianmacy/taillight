@@ -44,9 +44,11 @@ pub const LOSS_PENALTY: Duration = Duration::from_millis(200);
 /// Added to the score of a node that failed within [`RECENT_FAILURE`].
 pub const FAILURE_PENALTY: Duration = Duration::from_millis(300);
 /// Added to the score of a node that is not in use whose DNS service says it can't reach the internet
-/// (brianmacy/taillight#34): SERVFAIL as its first answer, or, after it answered, [`FAILED_AFTER`] checks in a row
-/// without the root's name servers.
+/// (brianmacy/taillight#34): a failure (SERVFAIL, or Go's HTTP 500) as its first answer, or, after it answered,
+/// [`FAILED_AFTER`] failures in a row. Checks that say nothing don't count, either way.
 pub const NO_WAY_OUT_PENALTY: Duration = Duration::from_millis(300);
+/// How often each exit node that is not in use is asked about its way out, at most (brianmacy/taillight#34).
+pub const ASK_WAY_OUT_EVERY: Duration = Duration::from_secs(300);
 /// How long a failure counts against a node's score; it doubles with each failure in a row, so a node
 /// that pings well but does not forward (such as broken NAT) is not taken again and again.
 pub const RECENT_FAILURE: Duration = Duration::from_secs(600);
@@ -119,10 +121,12 @@ struct WayOut {
     last: Option<Answer>,
     /// Whether it has answered with the root's name servers.
     answered: bool,
-    /// Checks in a row without them, since it did.
+    /// Failures in a row, since it did.
     missed: u32,
     /// Whether it says it can't reach the internet.
     none: bool,
+    /// When it was last asked.
+    asked_at: Option<Instant>,
 }
 
 impl WayOut {
@@ -134,13 +138,14 @@ impl WayOut {
                 self.missed = 0;
                 self.none = false;
             }
-            // A node that never answered says nothing of its way out, unless its first answer is SERVFAIL. After an
-            // answer, one lost check (as every node has after a network change) doesn't count; two in a row do.
-            Answer::Failed | Answer::Nothing if self.answered => {
+            // After an answer, one failure (as every node may have after a network change) doesn't count; two in a
+            // row do. Before any, the first does.
+            Answer::Failed if self.answered => {
                 self.missed += 1;
                 self.none = self.missed >= FAILED_AFTER;
             }
             Answer::Failed => self.none = true,
+            // A check that can't be made never makes a node look bad, nor breaks a row of failures.
             Answer::Nothing => {}
         }
         self.last.replace(answer) != Some(answer)
@@ -354,6 +359,19 @@ impl Failover {
             .or_default()
             .way_out
             .note(answer)
+    }
+
+    /// Whether a node is due to be asked about its way out, at most every [`ASK_WAY_OUT_EVERY`]; if it is, it counts as
+    /// asked now.
+    pub fn way_out_due(&mut self, node: &str, now: Instant) -> bool {
+        let way_out = &mut self.nodes.entry(node.to_owned()).or_default().way_out;
+        let due = way_out
+            .asked_at
+            .is_none_or(|at| now.duration_since(at) >= ASK_WAY_OUT_EVERY);
+        if due {
+            way_out.asked_at = Some(now);
+        }
+        due
     }
 
     /// Whether a node has not been pinged yet, so it should be soon.
@@ -1329,23 +1347,59 @@ mod tests {
         pings(&mut f, "id-node", &[20, 20]);
         let base = f.score("id-node", now).unwrap().total;
         let total = |f: &Failover| f.score("id-node", now).unwrap().total;
-        for lost in [Answer::Nothing, Answer::Failed] {
-            f.way_out("id-node", Answer::Answered);
-            assert_eq!(total(&f), base);
-            // One lost check, as after a network change: nothing yet.
-            f.way_out("id-node", lost);
-            assert_eq!(total(&f), base, "{lost:?} once");
-            f.way_out("id-node", lost);
-            assert_eq!(total(&f), base + NO_WAY_OUT_PENALTY, "{lost:?} twice");
-            f.way_out("id-node", Answer::Answered);
-            assert_eq!(total(&f), base);
-        }
-        // One lost between answers never adds up.
+        f.way_out("id-node", Answer::Answered);
+        assert_eq!(total(&f), base);
+        // One failure, as after a network change: nothing yet.
+        f.way_out("id-node", Answer::Failed);
+        assert_eq!(total(&f), base, "once");
+        // A check that says nothing doesn't break the row.
+        f.way_out("id-node", Answer::Nothing);
+        f.way_out("id-node", Answer::Failed);
+        assert_eq!(total(&f), base + NO_WAY_OUT_PENALTY, "twice");
+        f.way_out("id-node", Answer::Answered);
+        assert_eq!(total(&f), base);
+        // One failure between answers never adds up.
         for _ in 0..3 {
-            f.way_out("id-node", Answer::Nothing);
+            f.way_out("id-node", Answer::Failed);
             f.way_out("id-node", Answer::Answered);
         }
         assert_eq!(total(&f), base);
+    }
+
+    /// A check that can't be made (no answer in time, 403, REFUSED) never counts against a node, even one that
+    /// answered before.
+    #[test]
+    fn a_check_that_says_nothing_never_costs() {
+        let now = Instant::now();
+        let mut f = Failover::default();
+        let peers = [direct(exit("node", 2, true))];
+        f.choose(
+            &settings(&["other"], WhenNoExitNode::Block),
+            &peers,
+            true,
+            now,
+        );
+        pings(&mut f, "id-node", &[20, 20]);
+        let base = f.score("id-node", now).unwrap().total;
+        f.way_out("id-node", Answer::Answered);
+        for _ in 0..5 {
+            f.way_out("id-node", Answer::Nothing);
+            assert_eq!(f.score("id-node", now).unwrap().total, base);
+        }
+    }
+
+    /// Each node is asked at most every [`ASK_WAY_OUT_EVERY`], not at every round of pings.
+    #[test]
+    fn a_way_out_is_asked_rarely() {
+        // How often the pings run.
+        const PING_ROUND: Duration = Duration::from_secs(60);
+        let now = Instant::now();
+        let mut f = Failover::default();
+        assert!(f.way_out_due("id-node", now));
+        assert!(!f.way_out_due("id-node", now + PING_ROUND));
+        assert!(f.way_out_due("id-other", now + PING_ROUND));
+        assert!(!f.way_out_due("id-node", now + ASK_WAY_OUT_EVERY - PING_ROUND));
+        assert!(f.way_out_due("id-node", now + ASK_WAY_OUT_EVERY));
     }
 
     #[test]
