@@ -666,8 +666,10 @@ gives its own connections ports from 49152, whose packets the stack would take.
   the tunnel delete its copy. One that can't be saved does not hold up the others; it is tried again each minute, and
   Notification Center says so once.
 - The app's request holds for 30 s, so the tunnel stops taking files soon after the app quits or crashes. When it stops,
-  as then or when Taildrop is switched off, each open connection is reset, so a file still coming fails at its sender
-  within a second, even where nothing else on the Mac answers, as behind a firewall that blocks all incoming connections.
+  as then or when Taildrop is switched off, each open connection is reset, also one still waiting to be taken, so a file
+  still coming fails at its sender within a second, even where nothing else on the Mac answers, as behind a firewall that
+  blocks all incoming connections. The connections are counted from the stack's own packets, and the stack is kept until
+  their resets are out.
   When the whole tunnel stops, its connections are not reset: the device closes too, so the resets might not get out,
   and waiting for them would hold up every stop. To a sender that is the same as this Mac going to sleep.
 - At most 32 connections at once from devices that may send and 4 from others. One that sends nothing for 15 s before its

@@ -1226,10 +1226,16 @@ fn a_sender_hears_at_once_when_files_are_no_longer_taken() {
                 let to = SocketAddr::new(MAC.into(), port);
                 let mut stream = net.peer.tcp_connect(PEER_PORT + 1, to).await.unwrap();
                 let head = "PUT /v0/put/big.bin HTTP/1.1\r\nHost: peer\r\nContent-Length: 1073741824\r\n\r\n";
-                stream.write_all(head.as_bytes()).await.unwrap();
-                for _ in 0..16 {
-                    stream.write_all(&chunk).await.unwrap();
-                }
+                // The fork's TCP up to 0.8.0+brianmacy.36 can stand still for good after the window was full (fork
+                // #62): then it fails here, not by the watchdog.
+                tokio::time::timeout(PATIENCE, async {
+                    stream.write_all(head.as_bytes()).await.unwrap();
+                    for _ in 0..16 {
+                        stream.write_all(&chunk).await.unwrap();
+                    }
+                })
+                .await
+                .expect("the file stood still before the PeerAPI stopped (fork #62)");
                 stream
             });
             std::thread::sleep(Duration::from_millis(300));

@@ -85,12 +85,21 @@ pub fn tcp_ends(packet: &[u8]) -> Option<(SocketAddr, SocketAddr)> {
     ))
 }
 
+/// TCP's flag for the end of a connection.
+pub const FIN: u8 = 0x01;
+/// TCP's flag for a reset.
+pub const RST: u8 = 0x04;
+/// TCP's flags of the answer to a connection's first packet.
+pub const SYN_ACK: u8 = 0x12;
+
+/// The flags of a TCP packet, read as [`tcp_ends`].
+pub fn tcp_flags(packet: &[u8]) -> Option<u8> {
+    tcp_header(packet).and_then(|(_, _, header)| packet.get(header + 13).copied())
+}
+
 /// Whether a packet is a TCP reset, read as [`tcp_ends`].
 pub fn is_reset(packet: &[u8]) -> bool {
-    const RST: u8 = 0x04;
-    tcp_header(packet)
-        .and_then(|(_, _, header)| packet.get(header + 13))
-        .is_some_and(|flags| flags & RST != 0)
+    tcp_flags(packet).is_some_and(|flags| flags & RST != 0)
 }
 
 /// The source and destination addresses of a TCP packet, and where its TCP header begins.

@@ -9,10 +9,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex, PoisonError},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -26,7 +23,7 @@ use tokio::{
 };
 use ts_netstack_smoltcp::netsock::{CreateSocket, TcpStream};
 
-use crate::stack::{Stack, is_reset, tcp_ends};
+use crate::stack::{FIN, RST, SYN_ACK, Stack, is_reset, tcp_ends, tcp_flags};
 
 /// How much of a file one [`PeerApi::chunk`] gives: its base64 must fit in a message.
 pub const CHUNK: usize = 256 * 1024;
@@ -55,6 +52,9 @@ const SMALL_BYTES: u64 = 256 << 20;
 const KEEP_FREE_OF_SMALL: u64 = 2 << 30;
 /// How long [`PeerApi::stop`] waits for the stack to send the resets of the connections it ends.
 const RESETS_WAIT: Duration = Duration::from_secs(1);
+/// The most connections whose end [`PeerApi::stop`] waits for: more than the PeerAPI takes at once from all senders,
+/// and a bound on what a peer can make it keep by connecting without end.
+const MOST_TRACKED: usize = 256;
 /// How long files are taken after the app last asked for them: it asks every few seconds.
 const WANTED_FOR: Duration = Duration::from_secs(30);
 
@@ -72,10 +72,26 @@ pub struct PeerApi {
     on_arrival: Arc<Mutex<Option<OnArrival>>>,
     /// Set when it stops: its connections end ([`Connection`]).
     stopping: watch::Sender<bool>,
-    /// How many connections are open.
-    open: Arc<AtomicUsize>,
-    /// How many resets the stack has sent.
-    resets: watch::Receiver<usize>,
+    /// The senders of the connections that the stack has answered and not ended ([`track`]).
+    live: Arc<watch::Sender<Live>>,
+}
+
+/// The senders' ends of connections to the PeerAPI, as its stack's packets tell them: one that the stack has taken
+/// counts until its reset or its end. Counted from the packets, it also has those that wait to be taken, or are still
+/// being opened, which [`PeerApi::stop`] can't reach but the stack resets when it closes its listeners.
+type Live = std::collections::HashSet<SocketAddr>;
+
+/// Notes in `live` what a packet that the stack sends to `to` with `flags` says of the connection.
+fn track(live: &watch::Sender<Live>, to: SocketAddr, flags: u8) {
+    live.send_if_modified(|live| {
+        if flags & (RST | FIN) != 0 {
+            live.remove(&to)
+        } else if flags & SYN_ACK == SYN_ACK && live.len() < MOST_TRACKED {
+            live.insert(to)
+        } else {
+            false
+        }
+    });
 }
 
 /// A connection to the PeerAPI. When the PeerAPI stops, it fails at once and is ended with a reset, so that a sender
@@ -88,13 +104,10 @@ struct Connection {
     stopping: watch::Receiver<bool>,
     /// Ready once the PeerAPI stops; none once it was.
     stopped: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
-    /// Counts it while it is.
-    open: Arc<AtomicUsize>,
 }
 
 impl Connection {
-    fn new(stream: TcpStream, stopping: &watch::Receiver<bool>, open: Arc<AtomicUsize>) -> Self {
-        open.fetch_add(1, Ordering::Relaxed);
+    fn new(stream: TcpStream, stopping: &watch::Receiver<bool>) -> Self {
         let mut waiting = stopping.clone();
         Self {
             stream: Some(stream),
@@ -103,7 +116,6 @@ impl Connection {
             stopped: Some(Box::pin(async move {
                 let _ = waiting.wait_for(|stopping| *stopping).await;
             })),
-            open,
         }
     }
 
@@ -170,7 +182,6 @@ impl AsyncWrite for Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.open.fetch_sub(1, Ordering::Relaxed);
         if let Some(stream) = self.stream.take().filter(|_| *self.stopping.borrow()) {
             // `abort` marks the stream before its future runs: dropped unrun, the stream asks the stack for a reset.
             drop(stream.abort());
@@ -195,18 +206,20 @@ impl PeerApi {
         std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         let inbox = Arc::new(Mutex::new(waiting(&folder)?));
         let on_arrival: Arc<Mutex<Option<OnArrival>>> = Arc::default();
-        let (counted, resets) = watch::channel(0);
-        let out = move |packet: Vec<u8>| {
-            if is_reset(&packet) {
-                counted.send_modify(|resets| *resets += 1);
+        let live = Arc::new(watch::Sender::new(Live::new()));
+        let out = {
+            let live = live.clone();
+            move |packet: Vec<u8>| {
+                if let (Some((_, to)), Some(flags)) = (tcp_ends(&packet), tcp_flags(&packet)) {
+                    track(&live, to, flags);
+                }
+                out(packet);
             }
-            out(packet);
         };
         let stack = Stack::start(&ips, tcp_buffer(), out)
             .await
             .map_err(|e| format!("the PeerAPI's addresses: {e}"))?;
         let (stopping, stop_watch) = watch::channel(false);
-        let open = Arc::new(AtomicUsize::new(0));
         let channel = &stack.channel;
         let mut tasks = Vec::new();
         let stop = |tasks: Vec<JoinHandle<()>>| tasks.iter().for_each(JoinHandle::abort);
@@ -221,7 +234,7 @@ impl PeerApi {
                 }
             };
             let connected = connected.clone();
-            let (stop_watch, open) = (stop_watch.clone(), open.clone());
+            let stop_watch = stop_watch.clone();
             tasks.push(tokio::spawn(async move {
                 loop {
                     let accepted =
@@ -231,7 +244,7 @@ impl PeerApi {
                             .map_err(|e| e.to_string())
                             .map(|stream| {
                                 let peer = stream.remote_addr();
-                                (Connection::new(stream, &stop_watch, open.clone()), peer)
+                                (Connection::new(stream, &stop_watch), peer)
                             });
                     let failed = accepted.is_err();
                     if connected.send(accepted).await.is_err() || failed {
@@ -287,34 +300,28 @@ impl PeerApi {
             wanted_at: Mutex::new(Instant::now()),
             on_arrival,
             stopping,
-            open,
-            resets,
+            live,
         })
     }
 
-    /// Stops taking files: each open connection is ended with a reset, which this waits for the stack to send, for
-    /// [`RESETS_WAIT`] at most. The stack keeps running until the PeerAPI is dropped.
+    /// Stops taking files: each connection is ended with a reset, also one that waits to be taken or is still being
+    /// opened, and this waits for the stack to send them ([`Live`]), for [`RESETS_WAIT`] at most. The stack keeps
+    /// running until the PeerAPI is dropped.
     pub async fn stop(&self) {
-        let mut resets = self.resets.clone();
-        let (before, open) = (*resets.borrow(), self.open.load(Ordering::Relaxed));
         self.stopping.send_replace(true);
         for task in &self.tasks {
             task.abort();
         }
-        if open == 0 {
-            return;
-        }
-        let sent = tokio::time::timeout(
-            RESETS_WAIT,
-            resets.wait_for(|resets| *resets >= before + open),
-        )
-        .await
-        .is_ok_and(|sent| sent.is_ok());
-        if !sent {
-            let sent = *resets.borrow() - before;
+        // Also those that the listeners hadn't taken yet: dropped as their tasks end, the listeners have the stack
+        // reset them. It must be there to send them, so this waits for it.
+        let mut live = self.live.subscribe();
+        let ended = tokio::time::timeout(RESETS_WAIT, live.wait_for(Live::is_empty))
+            .await
+            .is_ok_and(|ended| ended.is_ok());
+        if !ended {
+            let left = live.borrow().len();
             tracing::warn!(
-                open,
-                sent,
+                left,
                 "not all connections to the PeerAPI were reset in time"
             );
         }
@@ -351,6 +358,10 @@ impl PeerApi {
         let ours = tcp_ends(packet)
             .is_some_and(|(_, to)| to.port() == self.port && self.ips.contains(&to.ip()));
         if ours {
+            // A sender that resets its connection ends it without a packet from the stack that says so.
+            if let Some((from, _)) = tcp_ends(packet).filter(|_| is_reset(packet)) {
+                self.live.send_if_modified(|live| live.remove(&from));
+            }
             self.stack.give(packet);
         }
         ours
@@ -774,6 +785,53 @@ mod tests {
         .expect("the sender heard nothing for 2 s");
         eprintln!("the sender heard \"{heard}\" after {:?}", stopped.elapsed());
         tasks.iter().for_each(JoinHandle::abort);
+    }
+
+    /// As [`a_sender_hears_at_once_that_files_are_no_longer_taken`], when the PeerAPI stops at once after the
+    /// connection is open, before its listener may have taken it: the stack resets it then, and is still there to.
+    /// Under load, the listener's task often hadn't run by then (#37's runs).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sender_hears_at_once_also_before_its_connection_is_taken() {
+        for round in 0..20 {
+            let folder = tempfile::tempdir().unwrap();
+            let (api, mut stream, tasks) = phone_and_peerapi(folder.path()).await;
+            api.stop().await;
+            drop(api);
+            let chunk = vec![0x5a; 64 << 10];
+            let heard = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Err(e) = stream.write_all(&chunk).await {
+                        return e;
+                    }
+                }
+            })
+            .await;
+            assert!(
+                heard.is_ok(),
+                "round {round}: the sender heard nothing for 2 s"
+            );
+            tasks.iter().for_each(JoinHandle::abort);
+        }
+    }
+
+    /// What the stack sends tells which connections are live: from its answer to the first packet until its reset or
+    /// its end, and no more than [`MOST_TRACKED`].
+    #[test]
+    fn the_live_connections_are_told_by_the_packets() {
+        let live = watch::Sender::new(Live::new());
+        let at = |port| SocketAddr::from((PHONE, port));
+        track(&live, at(1), SYN_ACK);
+        track(&live, at(2), SYN_ACK);
+        // Data and its acknowledgement change nothing.
+        track(&live, at(1), 0x18);
+        assert_eq!(live.borrow().len(), 2);
+        track(&live, at(1), RST);
+        track(&live, at(2), FIN | 0x10);
+        assert!(live.borrow().is_empty());
+        for port in 0..=u16::try_from(MOST_TRACKED).unwrap() {
+            track(&live, at(port), SYN_ACK);
+        }
+        assert_eq!(live.borrow().len(), MOST_TRACKED);
     }
 
     #[tokio::test]
