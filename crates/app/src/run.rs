@@ -79,7 +79,9 @@ fn execute(command: Command) -> Result<(), String> {
                 None => status.this_device.as_ref(),
             };
             let device = device.ok_or("this Mac has no addresses yet")?;
-            println!("{}\n{}", device.ipv4, device.ipv6);
+            for address in device.addresses() {
+                println!("{address}");
+            }
             Ok(())
         }
         Command::Whois { who, json } => {
@@ -175,7 +177,7 @@ fn execute(command: Command) -> Result<(), String> {
                 println!("No device can take files now");
             }
             for device in targets {
-                println!("{}\t{}", device.name, device.ipv4);
+                println!("{}\t{}", device.name, device.address_text());
             }
             Ok(())
         }
@@ -334,7 +336,10 @@ pub(crate) fn send_files(
     let device = taildrop::find_target(status, target)?
         .ok_or_else(|| format!("{target} can't take files now: see `taillight file targets`"))?;
     let port = device.peerapi_port.ok_or("no PeerAPI")?;
-    let address = std::net::SocketAddr::from((device.ipv4, port));
+    let address = device
+        .address()
+        .ok_or_else(|| format!("{target} has no tailnet address"))?;
+    let address = std::net::SocketAddr::new(address, port);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -404,7 +409,9 @@ fn ping(who: &str) -> Result<(), String> {
     let status = ask_status(&manager)?;
     let device = cli::find(&status, who)?;
     let request = Request::Ping {
-        address: device.ipv4,
+        address: device
+            .known_ipv4()
+            .ok_or_else(|| format!("{who} has no IPv4 tailnet address to ping"))?,
     };
     let mut answered = false;
     for turn in 0..PINGS {
@@ -416,11 +423,14 @@ fn ping(who: &str) -> Result<(), String> {
                 round_trip_us,
                 cur_addr,
                 relay,
+                peer_relay,
             } => {
-                println!(
-                    "{}",
-                    cli::format_ping(device, round_trip_us, &cur_addr, &relay)
-                );
+                let way = cli::Way {
+                    cur_addr: &cur_addr,
+                    relay: &relay,
+                    peer_relay: &peer_relay,
+                };
+                println!("{}", cli::format_ping(device, round_trip_us, way));
                 answered |= round_trip_us.is_some();
                 if round_trip_us.is_some() && !cur_addr.is_empty() {
                     return Ok(());
@@ -545,6 +555,21 @@ pub(crate) fn open_portal_window(manager: &Manager) -> Result<(), String> {
     end_portal_window(manager)
         .map_err(|e| format!("{opened}; and the window could not be ended: {e}"))?;
     Err(opened)
+}
+
+/// Opens a page of control's in the browser: only an https one.
+pub(crate) fn open_link(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err(format!("control sent a page that is not https: {url}"));
+    }
+    match std::process::Command::new("/usr/bin/open")
+        .arg(url)
+        .status()
+    {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("the browser could not be opened: {status}")),
+        Err(e) => Err(format!("the browser could not be opened: {e}")),
+    }
 }
 
 /// Ends the window to sign in to a captive portal, so that `block` is back.

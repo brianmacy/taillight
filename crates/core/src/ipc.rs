@@ -1,7 +1,7 @@
 //! The messages between the app (menu or CLI) and the tunnel, sent through the Network
 //! Extension's `sendProviderMessage`. See docs/adr/0001-packet-tunnel-system-extension.md.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -217,6 +217,9 @@ pub enum Response {
         cur_addr: String,
         /// As [`Device::relay`].
         relay: String,
+        /// As [`Device::peer_relay`]. A field with a default: a reader of the version before skips it.
+        #[serde(default)]
+        peer_relay: String,
     },
     /// The answer to [`Request::Network`].
     Network(NetworkReport),
@@ -325,6 +328,42 @@ pub struct Status {
     /// What Tailnet Lock does on this Mac; `None` when the tailnet doesn't use it, or before it is known.
     #[serde(default)]
     pub tailnet_lock: Option<TailnetLock>,
+    /// What control says is wrong with this device, to show the user, such as that it was sent without addresses
+    /// because its system changed since it last connected. A field with a default: a reader of the version before
+    /// skips it.
+    #[serde(default)]
+    pub control_messages: Vec<ControlMessage>,
+}
+
+/// Something control says is wrong with this device, and what the user can do about it. Fields are only ever added,
+/// each with a default, so that a reader of the version before skips what it doesn't know.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ControlMessage {
+    /// A short summary.
+    pub title: String,
+    /// What it is about, in full.
+    pub text: String,
+    /// How much it matters: `high`, `medium` or `low`.
+    pub severity: String,
+    /// Whether it affects this device's connections.
+    pub impacts_connectivity: bool,
+    /// A page for what the user can do about it; empty if there is none.
+    pub action_url: String,
+    /// The link's text, such as `Reauthenticate`; empty if there is none.
+    pub action_label: String,
+}
+
+impl ControlMessage {
+    /// It as one line: its title, and its text if that says more.
+    pub fn line(&self) -> String {
+        match (self.title.trim(), self.text.trim()) {
+            (title, "") => title.to_string(),
+            ("", text) => text.to_string(),
+            (title, text) if text.starts_with(title) => text.to_string(),
+            (title, text) => format!("{title}: {text}"),
+        }
+    }
 }
 
 /// What Tailnet Lock does on this Mac, while the tailnet uses it (ADR 0004). Fields are only ever added, each with a
@@ -476,9 +515,10 @@ pub struct Device {
     pub name: String,
     /// The full MagicDNS name, without the final dot.
     pub dns_name: String,
-    /// Its IPv4 tailnet address.
+    /// Its IPv4 tailnet address; unspecified (`0.0.0.0`) if control gave it none. Read it with
+    /// [`Device::known_ipv4`].
     pub ipv4: Ipv4Addr,
-    /// Its IPv6 tailnet address.
+    /// Its IPv6 tailnet address; unspecified (`::`) if control gave it none. Read it with [`Device::known_ipv6`].
     pub ipv6: Ipv6Addr,
     /// Whether control says it is connected.
     pub online: bool,
@@ -498,6 +538,10 @@ pub struct Device {
     pub cur_addr: String,
     /// The DERP region it is reached through, as Go's `Relay`; empty when direct or idle.
     pub relay: String,
+    /// The peer relay it is reached through, as Go's `PeerRelay`, such as `192.0.2.1:7777:vni:7`; empty if not. A
+    /// field with a default: a reader of the version before skips it.
+    #[serde(default)]
+    pub peer_relay: String,
     /// Whether its WireGuard handshake is the hybrid post-quantum one. Taillight has no other, so a peer
     /// without it can't connect.
     #[serde(default)]
@@ -522,12 +566,39 @@ impl Device {
         self.exit_node_option && !self.unsigned_peer_api_only
     }
 
+    /// Its IPv4 tailnet address, if control gave it one: a node may have none (fork #59).
+    pub fn known_ipv4(&self) -> Option<Ipv4Addr> {
+        Some(self.ipv4).filter(|a| !a.is_unspecified())
+    }
+
+    /// Its IPv6 tailnet address, if control gave it one.
+    pub fn known_ipv6(&self) -> Option<Ipv6Addr> {
+        Some(self.ipv6).filter(|a| !a.is_unspecified())
+    }
+
+    /// Its tailnet addresses that control gave it: IPv4 first.
+    pub fn addresses(&self) -> impl Iterator<Item = IpAddr> {
+        let v4 = self.known_ipv4().map(IpAddr::V4);
+        v4.into_iter().chain(self.known_ipv6().map(IpAddr::V6))
+    }
+
+    /// Its address to reach it at, IPv4 if it has one.
+    pub fn address(&self) -> Option<IpAddr> {
+        self.addresses().next()
+    }
+
+    /// Its address as a list shows it: IPv4 if it has one, else IPv6, else `-`.
+    pub fn address_text(&self) -> String {
+        self.address().map_or_else(|| "-".into(), |a| a.to_string())
+    }
+
     /// Whether `name` is its MagicDNS name or one of its addresses, which no other device has.
     fn is_exactly(&self, name: &str) -> bool {
         let name = name.trim_end_matches('.');
         self.dns_name.eq_ignore_ascii_case(name)
-            || name.parse() == Ok(self.ipv4)
-            || name.parse() == Ok(self.ipv6)
+            || name
+                .parse::<IpAddr>()
+                .is_ok_and(|a| self.addresses().any(|ours| ours == a))
     }
 }
 
@@ -548,6 +619,7 @@ impl Default for Device {
             user_id: 0,
             cur_addr: String::new(),
             relay: String::new(),
+            peer_relay: String::new(),
             post_quantum: false,
             tagged: false,
             peerapi_port: None,
@@ -783,6 +855,7 @@ mod tests {
             user_id: 0,
             cur_addr: String::new(),
             relay: String::new(),
+            peer_relay: String::new(),
             post_quantum: true,
             tagged: false,
             peerapi_port: Some(41000),
@@ -864,6 +937,7 @@ mod tests {
                 round_trip_us: Some(1234),
                 cur_addr: String::new(),
                 relay: "nyc".into(),
+                peer_relay: "192.0.2.9:7777:vni:7".into(),
             },
             Response::Network(NetworkReport {
                 udp: true,
@@ -929,6 +1003,11 @@ mod tests {
                     left_out: 1,
                     ..TailnetLock::default()
                 }),
+                control_messages: vec![ControlMessage {
+                    title: "Reauthentication needed".into(),
+                    action_url: "https://login.example.com/a/1".into(),
+                    ..ControlMessage::default()
+                }],
             })),
         ] {
             assert_eq!(decode::<Response>(&encode(&response)).unwrap(), response);

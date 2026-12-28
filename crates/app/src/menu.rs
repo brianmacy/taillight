@@ -359,6 +359,7 @@ impl MenuHandler for AppMenu {
             | MenuAction::Copy(_)
             | MenuAction::ChooseFiles(_)
             | MenuAction::ConfirmPortalWindow => Ok(None),
+            MenuAction::OpenLink(url) => run::open_link(&url).map(|()| None),
             MenuAction::CheckForPortal => run::installed()
                 .and_then(|m| run::check_for_portal(&m))
                 .map(|()| None),
@@ -422,6 +423,7 @@ fn failure(action: &MenuAction) -> String {
                 .into()
         }
         MenuAction::PortalWindow(false) => "The sign-in could not be ended. Try again.".into(),
+        MenuAction::OpenLink(_) => "The page could not be opened.".into(),
         MenuAction::Traffic
         | MenuAction::Settings
         | MenuAction::Updates
@@ -721,7 +723,36 @@ fn up_header(status: &Status) -> Header {
         header.alert = true;
         header.notes.push(note.into());
     }
+    for message in &status.control_messages {
+        header.alert |= message.impacts_connectivity || message.severity == "high";
+        header.notes.push(message.line());
+    }
     header
+}
+
+/// A link for each of control's messages that has one, in any state: control may say what is wrong before this Mac
+/// has connected, as when it sends it without addresses (fork #59).
+fn control_links(status: &Status) -> Vec<MenuEntry> {
+    let mut entries: Vec<MenuEntry> = status
+        .control_messages
+        .iter()
+        .filter(|m| m.action_url.starts_with("https://"))
+        .map(|m| {
+            let label = match m.action_label.trim() {
+                "" => "Learn More",
+                label => label,
+            };
+            MenuEntry::Item(item(
+                &format!("{label}…"),
+                "",
+                MenuAction::OpenLink(m.action_url.clone()),
+            ))
+        })
+        .collect();
+    if !entries.is_empty() {
+        entries.push(MenuEntry::Separator);
+    }
+    entries
 }
 
 /// The way to the internet while it is blocked.
@@ -866,7 +897,8 @@ pub fn menu_state(tunnel: Tunnel, notice: Option<&str>) -> MenuState {
             Icon::Off,
         ),
         Tunnel::Up(status) => {
-            let entries = match status.state {
+            let mut entries = control_links(&status);
+            entries.extend(match status.state {
                 State::Running => running_entries(&status),
                 State::NeedsLogin => {
                     vec![MenuEntry::Item(item("Sign In…", "", MenuAction::SignIn))]
@@ -874,7 +906,7 @@ pub fn menu_state(tunnel: Tunnel, notice: Option<&str>) -> MenuState {
                 // Before it has connected, or when it could not.
                 _ if status.blocking => vec![way_out()],
                 _ => Vec::new(),
-            };
+            });
             // Blocked also before it has connected, or when it could not start: the tunnel holds traffic back then too.
             let icon = match status.state {
                 _ if status.blocking => Icon::Blocked,
@@ -994,13 +1026,16 @@ fn device_entries(status: &Status) -> Vec<MenuEntry> {
 
 /// What can be copied of a device. What it does not have is left out.
 fn copy_entries(device: &Device) -> Vec<MenuEntry> {
-    let (ipv4, ipv6) = (device.ipv4, device.ipv6);
-    let address = (ipv4 != Ipv4Addr::UNSPECIFIED).then(|| ipv4.to_string());
-    let long = (ipv6 != Ipv6Addr::UNSPECIFIED).then(|| ipv6.to_string());
+    let address = device.known_ipv4().map(|a| a.to_string());
+    let long = device.known_ipv6();
     let (name, full) = (device.name.clone(), device.dns_name.clone());
     let rows = [
         ("Copy Address", address.clone(), address),
-        ("Copy IPv6 Address", long, Some(shortened(ipv6))),
+        (
+            "Copy IPv6 Address",
+            long.map(|a| a.to_string()),
+            long.map(shortened),
+        ),
         ("Copy Name", Some(name.clone()), Some(name)),
         ("Copy Full Name", Some(full.clone()), Some(full)),
     ];
@@ -1025,7 +1060,7 @@ fn shortened(address: Ipv6Addr) -> String {
 
 /// One device: its name, what is worth knowing, and what can be done with it.
 fn device_menu(device: &Device, takes_files: bool) -> MenuEntry {
-    let address = device.ipv4.to_string();
+    let address = device.address_text();
     let detail = if !device.online {
         "Offline"
     } else if device.offers_exit_node() {
@@ -1053,7 +1088,7 @@ fn device_menu(device: &Device, takes_files: bool) -> MenuEntry {
 mod tests {
     use std::net::Ipv4Addr;
 
-    use taillight_core::ipc::TailnetLock;
+    use taillight_core::ipc::{ControlMessage, TailnetLock};
 
     use super::*;
 
@@ -1624,6 +1659,62 @@ mod tests {
             state.header.notes,
             ["Your network’s DNS servers can’t be used"]
         );
+    }
+
+    /// What control says is wrong is shown before this Mac has connected too, as when control sent it without
+    /// addresses (fork #59), with a link to its page; only an https one.
+    #[test]
+    fn what_control_says_is_shown_with_its_link() {
+        let why = ControlMessage {
+            title: "Reauthentication needed".into(),
+            text: "This device's OS changed since it last connected".into(),
+            severity: "high".into(),
+            impacts_connectivity: true,
+            action_url: "https://login.example.com/a/1".into(),
+            action_label: "Reauthenticate".into(),
+        };
+        let plain = ControlMessage {
+            title: "Something".into(),
+            text: "Something is up".into(),
+            severity: "low".into(),
+            action_url: "http://example.com".into(),
+            ..ControlMessage::default()
+        };
+        let state = up(Status {
+            state: State::Starting,
+            control_messages: vec![why, plain],
+            ..Status::default()
+        });
+        assert!(state.header.alert);
+        assert_eq!(
+            state.header.notes,
+            [
+                "Reauthentication needed: This device's OS changed since it last connected",
+                "Something is up",
+            ]
+        );
+        assert_eq!(
+            state.entries[0],
+            MenuEntry::Item(item(
+                "Reauthenticate…",
+                "",
+                MenuAction::OpenLink("https://login.example.com/a/1".into()),
+            ))
+        );
+        assert_eq!(state.entries[1], MenuEntry::Separator);
+        assert!(!state.entries.iter().any(|e| matches!(e,
+            MenuEntry::Item(MenuItem { action: MenuAction::OpenLink(url), .. }) if url.starts_with("http:"))));
+        // A low one alone is no alert.
+        let low = up(Status {
+            state: State::Running,
+            control_messages: vec![ControlMessage {
+                severity: "low".into(),
+                title: "Note".into(),
+                ..ControlMessage::default()
+            }],
+            ..Status::default()
+        });
+        assert!(!low.header.alert);
     }
 
     #[test]

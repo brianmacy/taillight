@@ -47,7 +47,7 @@ pub fn find_exit_node<'a>(peers: &'a [Peer], wanted: &str) -> Option<&'a Peer> {
     let exact = peers.iter().find(|peer| {
         let d = &peer.device;
         d.dns_name.eq_ignore_ascii_case(wanted)
-            || address.is_some_and(|a| a == IpAddr::V4(d.ipv4) || a == IpAddr::V6(d.ipv6))
+            || address.is_some_and(|a| d.addresses().any(|ours| ours == a))
     });
     let mut short = with_short_name(peers, wanted);
     exact
@@ -90,8 +90,10 @@ pub fn magic_dns_records(tailnet_dns: &TailnetDns, me: &Device, peers: &[Peer]) 
             .map(|p| &p.device)
             .filter(|d| !d.unsigned_peer_api_only);
         for device in std::iter::once(me).chain(named) {
-            records.add(&device.dns_name, device.ipv4.into());
-            records.add(&device.dns_name, device.ipv6.into());
+            // Only the addresses it has: none is made up for one that control gave it none of (fork #59).
+            for address in device.addresses() {
+                records.add(&device.dns_name, address);
+            }
         }
     }
     records
@@ -206,6 +208,7 @@ pub(crate) mod tests {
                 user_id: 0,
                 cur_addr: String::new(),
                 relay: String::new(),
+                peer_relay: String::new(),
                 post_quantum: true,
                 ..Default::default()
             },
@@ -416,6 +419,26 @@ pub(crate) mod tests {
             ]
         );
         assert!(records.lookup("mac.example.ts.net").is_some());
+    }
+
+    /// A peer that control gave no IPv4 address (fork #59) has a MagicDNS name for its IPv6 address only, and isn't
+    /// found as an exit node by the address it lacks.
+    #[test]
+    fn a_peer_without_an_address_gets_none_made_up() {
+        let tailnet = TailnetDns {
+            magic_dns: true,
+            search_domains: vec!["example.ts.net".into()],
+            ..TailnetDns::default()
+        };
+        let mut only_v6 = peer("mini", 2, true, &[]);
+        only_v6.device.ipv4 = Ipv4Addr::UNSPECIFIED;
+        let me = peer("mac", 1, false, &[]).device;
+        let peers = [only_v6];
+        let records = magic_dns_records(&tailnet, &me, &peers);
+        let answer = records.lookup("mini.example.ts.net").unwrap();
+        assert_eq!(answer, ["fd7a:115c:a1e0::2".parse::<IpAddr>().unwrap()]);
+        assert!(find_exit_node(&peers, "0.0.0.0").is_none());
+        assert!(find_exit_node(&peers, "fd7a:115c:a1e0::2").is_some());
     }
 
     #[test]

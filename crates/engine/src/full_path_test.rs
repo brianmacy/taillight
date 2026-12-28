@@ -355,13 +355,15 @@ fn packets_flow_and_the_state_stays_running_with_taildrop_on() {
     with_watchdog(full_path_with_taildrop);
 }
 
-/// What control is told of the app: its version after its name, keys in a plain file, as this Os keeps them, and
+/// What control is told of the app: its version after its name, and as the node's version, keys in a plain file, as this Os keeps them, and
 /// updates installed by the app only once it says so.
 #[test]
 fn control_is_told_the_version_where_the_keys_are_and_whether_updates_install() {
     let Tailnet { engine, net, .. } = tailnet();
     let told = |key: &str| net.control.host_info()[key].clone();
     assert_eq!(told("App"), "tailscale-rs (Taillight 9.8.7)");
+    // Whose version it is, so that control doesn't take it for one of Tailscale's own and mark it as out of date.
+    assert_eq!(told("IPNVersion"), "taillight-9.8.7");
     assert_eq!(told("StateEncrypted"), false);
     assert_eq!(told("Package"), Value::Null);
     assert!(!told("AllowsUpdate").as_bool().unwrap_or(false));
@@ -705,6 +707,66 @@ fn tailnet_trying(
     panic!("the engine's UDP port was taken {PORT_TRIES} times in a row");
 }
 
+/// Control sends this Mac without addresses and says why, as it does when the Mac's system changed since it last
+/// connected (fork #59): the engine stays connecting, with control's reason in the status, and goes on once control
+/// sends them, when the reason goes. A peer that control gives no IPv4 address shows none.
+#[test]
+fn control_says_why_this_mac_has_no_addresses_and_it_waits_for_them() {
+    const WHY: &str = "This device's OS changed since it last connected: reauthenticate it";
+    let net = Net::start();
+    let (to_mac, _from_tailnet) = mpsc::channel();
+    let engine = Engine::start_with(
+        Arc::new(Mac(Mutex::new(to_mac))),
+        None,
+        net.state_dir.path(),
+        net.config(),
+        Box::new(|what| panic!("{what} broke")),
+        Arc::default(),
+    )
+    .unwrap();
+    net.control_runtime
+        .block_on(net.control.wait_for(|requests| requests.streams == 1));
+    let mut mac = describe_mac(&net.keys, net.control.disco_key(), net.mac_port);
+    mac["Addresses"] = Value::Null;
+    mac["AllowedIPs"] = json!([]);
+    net.control.send(&json!({
+        "Node": mac,
+        "Peers": [net.peer.describe()],
+        "UserProfiles": [{"ID": 1, "LoginName": "someone@example.com", "DisplayName": "Someone"}],
+        "Health": [WHY],
+    }));
+    let status = wait_for_status(&engine, "control's reason", |s| {
+        s.control_messages.iter().any(|m| m.line().contains(WHY))
+    });
+    assert_eq!(status.state, State::Starting, "{status:?}");
+    assert!(status.this_device.is_none(), "no address is made up for it");
+
+    // Control sends the addresses, and a peer with only IPv6.
+    let mut peer = net.peer.describe();
+    let v6 = format!("{}/128", net.peer.address_v6());
+    (peer["Addresses"], peer["AllowedIPs"]) = (json!([v6]), json!([v6]));
+    net.control.send(&json!({
+        "Node": describe_mac(&net.keys, net.control.disco_key(), net.mac_port),
+        "Peers": [peer],
+        "UserProfiles": [{"ID": 1, "LoginName": "someone@example.com", "DisplayName": "Someone"}],
+        "Health": [],
+    }));
+    let status = wait_for_status(&engine, "running without the reason", |s| {
+        s.state == State::Running && s.control_messages.is_empty() && !s.peers.is_empty()
+    });
+    let me = status.this_device.as_ref().unwrap();
+    assert_eq!((me.ipv4, me.ipv6), (MAC, MAC_V6));
+    let peer = &status.peers[0];
+    assert_eq!(peer.known_ipv4(), None, "{peer:?}");
+    assert_eq!(peer.known_ipv6(), Some(net.peer.address_v6()));
+    assert_eq!(
+        net.control.requests().streams,
+        1,
+        "one connection to control all along"
+    );
+    engine.stop();
+}
+
 /// Takes UDP `port` on every address, as another program would: IPv4, and IPv6 too where the system lets it apart.
 fn hold_port(port: u16) -> Vec<std::net::UdpSocket> {
     let v4 =
@@ -782,11 +844,16 @@ fn full_path_with_taildrop() {
         round_trip_us: Some(_),
         cur_addr,
         relay,
+        peer_relay,
     } = &answer
     else {
         panic!("{answer:?}");
     };
     assert!(!cur_addr.is_empty() || !relay.is_empty(), "{answer:?}");
+    assert!(
+        peer_relay.is_empty(),
+        "no peer relay in this tailnet: {answer:?}"
+    );
     let to_itself = engine.answer(Request::Ping { address: MAC });
     assert!(
         matches!(&to_itself, Response::Error { message } if message.contains("no other device")),

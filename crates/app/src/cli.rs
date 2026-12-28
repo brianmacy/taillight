@@ -345,6 +345,12 @@ pub fn format_status(status: &Status) -> String {
     if status.keys_not_in_keychain {
         out.push_str("This Mac's keys are still in keys.json: the Keychain did not take them; see the system log\n");
     }
+    for message in &status.control_messages {
+        let _ = writeln!(out, "control says: {}", message.line());
+        if !message.action_url.is_empty() {
+            let _ = writeln!(out, "  {}", message.action_url);
+        }
+    }
     if let Some(line) = tailnet_lock_sentence(status) {
         out.push_str(&line);
         out.push('\n');
@@ -366,6 +372,8 @@ pub fn format_status(status: &Status) -> String {
         // As Go's `tailscale status` shows the way to a peer with recent traffic.
         if !device.cur_addr.is_empty() {
             notes.push(format!("direct {}", device.cur_addr));
+        } else if !device.peer_relay.is_empty() {
+            notes.push(format!("peer relay {}", device.peer_relay));
         } else if !device.relay.is_empty() {
             notes.push(format!("relay \"{}\"", device.relay));
         }
@@ -381,7 +389,7 @@ pub fn format_status(status: &Status) -> String {
         let _ = writeln!(
             out,
             "{:<15}  {:<width$}  {}",
-            device.ipv4.to_string(),
+            device.address_text(),
             device.name,
             notes.join(", ")
         );
@@ -401,10 +409,12 @@ pub fn find<'a>(status: &'a Status, who: &str) -> Result<&'a Device, String> {
 
 /// A device and its user, as text. One with tags acts as them, so it has no user.
 pub fn format_whois(device: &Device, user: Option<&User>) -> String {
-    let mut out = format!(
-        "{}\n  addresses  {}, {}\n",
-        device.dns_name, device.ipv4, device.ipv6
-    );
+    let addresses: Vec<String> = device.addresses().map(|a| a.to_string()).collect();
+    let addresses = match addresses.is_empty() {
+        true => "none".to_string(),
+        false => addresses.join(", "),
+    };
+    let mut out = format!("{}\n  addresses  {addresses}\n", device.dns_name);
     if !device.os.is_empty() {
         let _ = writeln!(out, "  system     {}", device.os);
     }
@@ -420,25 +430,41 @@ pub fn format_whois(device: &Device, user: Option<&User>) -> String {
     out
 }
 
+/// How a ping's answer came, as [`Response::Ping`](taillight_core::ipc::Response::Ping) says.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Way<'a> {
+    pub cur_addr: &'a str,
+    pub relay: &'a str,
+    pub peer_relay: &'a str,
+}
+
 /// One ping's answer as a line.
-pub fn format_ping(
-    device: &Device,
-    round_trip_us: Option<u64>,
-    cur_addr: &str,
-    relay: &str,
-) -> String {
+pub fn format_ping(device: &Device, round_trip_us: Option<u64>, way: Way) -> String {
     let Some(round_trip) = round_trip_us else {
-        return format!("no answer from {} ({})", device.name, device.ipv4);
+        return format!("no answer from {} ({})", device.name, device.address_text());
     };
-    let way = match (cur_addr, relay) {
-        ("", "") => String::new(),
-        ("", relay) => format!(" through relay \"{relay}\""),
-        (address, _) => format!(" directly at {address}"),
+    let way = match way {
+        Way {
+            cur_addr: "",
+            peer_relay: "",
+            relay: "",
+        } => String::new(),
+        Way {
+            cur_addr: "",
+            peer_relay: "",
+            relay,
+        } => format!(" through relay \"{relay}\""),
+        Way {
+            cur_addr: "",
+            peer_relay,
+            ..
+        } => format!(" through peer relay {peer_relay}"),
+        Way { cur_addr, .. } => format!(" directly at {cur_addr}"),
     };
     format!(
         "answer from {} ({}){way} in {}",
         device.name,
-        device.ipv4,
+        device.address_text(),
         milliseconds(round_trip)
     )
 }
@@ -544,7 +570,7 @@ pub fn format_exit_nodes(status: &Status) -> String {
         let line = format!(
             "{mark} {:<width$}  {:<15}  {online:<7}  {score}",
             device.name,
-            device.ipv4.to_string()
+            device.address_text()
         );
         let _ = writeln!(out, "{}", line.trim_end());
     }
@@ -706,6 +732,7 @@ mod tests {
             user_id: 0,
             cur_addr: String::new(),
             relay: String::new(),
+            peer_relay: String::new(),
             post_quantum: true,
             ..Default::default()
         }
@@ -784,18 +811,67 @@ mod tests {
     #[test]
     fn ping_lines() {
         let mini = device("mini", 2, true, false, &[]);
+        let relay = Way {
+            relay: "nyc",
+            ..Way::default()
+        };
         assert_eq!(
-            format_ping(&mini, Some(34_210), "", "nyc"),
+            format_ping(&mini, Some(34_210), relay),
             "answer from mini (100.64.0.2) through relay \"nyc\" in 34.2 ms"
         );
+        let direct = Way {
+            cur_addr: "192.0.2.1:41641",
+            ..Way::default()
+        };
         assert_eq!(
-            format_ping(&mini, Some(800), "192.0.2.1:41641", ""),
+            format_ping(&mini, Some(800), direct),
             "answer from mini (100.64.0.2) directly at 192.0.2.1:41641 in 0.8 ms"
         );
+        // A peer relay is named before the DERP region, which may still be known.
+        let peer_relay = Way {
+            peer_relay: "192.0.2.9:7777:vni:7",
+            relay: "nyc",
+            ..Way::default()
+        };
         assert_eq!(
-            format_ping(&mini, None, "", "nyc"),
+            format_ping(&mini, Some(2_000), peer_relay),
+            "answer from mini (100.64.0.2) through peer relay 192.0.2.9:7777:vni:7 in 2.0 ms"
+        );
+        assert_eq!(
+            format_ping(&mini, None, relay),
             "no answer from mini (100.64.0.2)"
         );
+    }
+
+    /// A device that control gave no address of a family (fork #59) shows only those it has, and none made up.
+    #[test]
+    fn a_device_without_an_address_shows_only_those_it_has() {
+        let mini = device("mini", 2, true, false, &[]);
+        let only_v6 = Device {
+            ipv4: std::net::Ipv4Addr::UNSPECIFIED,
+            ..mini.clone()
+        };
+        assert_eq!(only_v6.address_text(), mini.ipv6.to_string());
+        assert!(!format_whois(&only_v6, None).contains("0.0.0.0"));
+        let none = Device {
+            ipv6: std::net::Ipv6Addr::UNSPECIFIED,
+            ..only_v6.clone()
+        };
+        assert_eq!(none.address_text(), "-");
+        assert!(format_whois(&none, None).contains("addresses  none"));
+        assert_eq!(
+            format_ping(&none, None, Way::default()),
+            "no answer from mini (-)"
+        );
+        let status = Status {
+            peers: vec![none.clone()],
+            ..Status::default()
+        };
+        assert!(
+            find(&status, "0.0.0.0").is_err(),
+            "no device is at an address it lacks"
+        );
+        assert!(!format_status(&status).contains("0.0.0.0"));
     }
 
     #[test]

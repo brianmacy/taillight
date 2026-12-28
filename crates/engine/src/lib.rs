@@ -245,6 +245,8 @@ struct Shared {
     fail_after_peers: AtomicBool,
     /// The keys should be in the Keychain but are still in their file.
     keys_not_in_keychain: bool,
+    /// What control says is wrong with this device now, as [`follow_control_messages`] last heard it.
+    control_messages: Mutex<Vec<ipc::ControlMessage>>,
     /// Panics, and who hears when the engine is broken.
     faults: Faults,
     /// The engine is about to stop: nothing waits any longer.
@@ -484,6 +486,7 @@ impl Engine {
             #[cfg(test)]
             fail_after_peers: AtomicBool::new(false),
             keys_not_in_keychain,
+            control_messages: Mutex::default(),
             faults: Faults::new(on_broken),
             stopping: watch::Sender::new(false),
             portal: Mutex::default(),
@@ -1104,6 +1107,12 @@ async fn connect(shared: &Arc<Shared>) -> Result<(), String> {
         for_os.broken("the tailnet's side");
     });
     keep(shared, "counting the traffic", log_traffic);
+    // Before the addresses: control may send this Mac without them, and say why (fork #59).
+    keep(
+        shared,
+        "following what control says",
+        follow_control_messages,
+    );
     refresh(shared).await?;
     let ipv4 = shared.device.ipv4_addr().await.map_err(text)?;
     save_addresses(
@@ -1148,6 +1157,7 @@ fn status_of(shared: &Shared) -> Status {
     status.portal_window_forbidden = !lock(&shared.settings).captive_portal_window;
     status.inbox = peerapi.map(|api| api.inbox()).unwrap_or_default();
     status.keys_not_in_keychain = shared.keys_not_in_keychain;
+    status.control_messages = lock(&shared.control_messages).clone();
     status.allows_update_heard = Some(shared.allows_update_heard.load(Ordering::Relaxed));
     status.state = match &*shared.phase.borrow() {
         Phase::Starting => State::Starting,
@@ -1385,7 +1395,7 @@ fn may_send(status: &Status, from: IpAddr) -> Option<taillight_taildrop::Sender>
     let peer = status
         .peers
         .iter()
-        .find(|peer| IpAddr::V4(peer.ipv4) == from || IpAddr::V6(peer.ipv6) == from)?;
+        .find(|peer| peer.addresses().any(|a| a == from))?;
     taillight_core::taildrop::may_send(peer, me).then(|| taillight_taildrop::Sender {
         key: peer.key.clone(),
         name: peer.name.clone(),
@@ -1768,6 +1778,47 @@ async fn follow_peer_health(shared: Arc<Shared>) {
     }
 }
 
+/// Keeps [`Shared::control_messages`] as control says, and has a waiting app look again at each change.
+async fn follow_control_messages(shared: Arc<Shared>) {
+    let mut messages = match shared.device.control_messages().await {
+        Ok(messages) => messages,
+        Err(e) => {
+            tracing::warn!(error = %e, "what control says of this Mac can't be followed");
+            // Kept running: tries again later, not at once.
+            tokio::time::sleep(PING_EVERY).await;
+            return;
+        }
+    };
+    loop {
+        let now = control_messages(&messages.borrow_and_update());
+        *lock(&shared.control_messages) = now;
+        shared.touched.notify_one();
+        if messages.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Control's messages as the app shows them, in the order of their IDs.
+fn control_messages(
+    messages: &std::collections::BTreeMap<String, tailscale::DisplayMessage>,
+) -> Vec<ipc::ControlMessage> {
+    messages
+        .values()
+        .map(|m| {
+            let action = m.primary_action.as_ref();
+            ipc::ControlMessage {
+                title: m.title.clone(),
+                text: m.text.clone(),
+                severity: m.severity.clone(),
+                impacts_connectivity: m.impacts_connectivity,
+                action_url: action.map(|a| a.url.clone()).unwrap_or_default(),
+                action_label: action.map(|a| a.label.clone()).unwrap_or_default(),
+            }
+        })
+        .collect()
+}
+
 /// The DERP regions as this Mac measured them last, for the exit nodes' tie-breaker (#34).
 fn regions_of(report: &tailscale::NetworkReport) -> failover::Regions {
     failover::Regions {
@@ -1901,13 +1952,14 @@ async fn ping_candidates(shared: Arc<Shared>) {
             .peers
             .iter()
             .filter(|d| d.offers_exit_node() && d.online)
-            .map(|d| {
+            // Pinged over IPv4: one without that address can't be measured (fork #59).
+            .filter_map(|d| {
                 let count = if failover.score(&d.id, now).is_some() {
                     1
                 } else {
                     failover::MIN_ANSWERS + 1
                 };
-                (d.id.clone(), d.name.clone(), d.ipv4, count)
+                Some((d.id.clone(), d.name.clone(), d.known_ipv4()?, count))
             })
             .collect();
         (me.ipv4, nodes)
@@ -1955,7 +2007,7 @@ fn ask_ways_out(shared: &Arc<Shared>) {
                 Some((
                     d.id.clone(),
                     d.name.clone(),
-                    SocketAddr::new(d.ipv4.into(), d.peerapi_port?),
+                    SocketAddr::new(d.address()?, d.peerapi_port?),
                 ))
             })
             .collect()
@@ -1990,7 +2042,10 @@ async fn ping(shared: &Shared, address: Ipv4Addr) -> Result<Response, String> {
     let (ours, key) = {
         let status = lock(&shared.status);
         let me = status.this_device.as_ref().ok_or("not connected yet")?;
-        let peer = status.peers.iter().find(|d| d.ipv4 == address);
+        let peer = status
+            .peers
+            .iter()
+            .find(|d| d.known_ipv4() == Some(address));
         let peer = peer.ok_or("that is the address of no other device of the tailnet")?;
         (me.ipv4, peer.key.clone())
     };
@@ -2002,11 +2057,12 @@ async fn ping(shared: &Shared, address: Ipv4Addr) -> Result<Response, String> {
         .await
         .map_err(|e| e.to_string())?;
     let path = paths.iter().find(|(k, _)| k.to_string() == key);
-    let (cur_addr, relay) = path_text(path.map(|(_, path)| path));
+    let (cur_addr, relay, peer_relay) = path_text(path.map(|(_, path)| path));
     Ok(Response::Ping {
         round_trip_us: round_trip.map(micros),
         cur_addr,
         relay,
+        peer_relay,
     })
 }
 
@@ -2057,7 +2113,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
     *lock(&shared.peerapi_only) = peers
         .iter()
         .filter(|p| p.device.unsigned_peer_api_only)
-        .flat_map(|p| [IpAddr::V4(p.device.ipv4), IpAddr::V6(p.device.ipv6)])
+        .flat_map(|p| p.device.addresses())
         .collect();
     #[cfg(test)]
     if shared.fail_after_peers.load(Ordering::Relaxed) {
@@ -2097,10 +2153,16 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         tracing::warn!(%message, "the Mac's own networks are unknown");
         Vec::new()
     });
-    let addresses = (
-        me.tailnet_address.ipv4.addr(),
-        me.tailnet_address.ipv6.addr(),
-    );
+    // Without both (fork #59), nothing is changed: the tunnel keeps its settings, and at the start the engine waits for
+    // them in `Device::ipv4_addr`, while the menu shows what control says is wrong.
+    let (Some(ipv4), Some(ipv6)) = (me.tailnet_address.ipv4, me.tailnet_address.ipv6) else {
+        tracing::warn!(
+            address = ?me.tailnet_address,
+            "control sent this Mac without both of its tailnet addresses: the tunnel's settings stay as they are"
+        );
+        return Ok(());
+    };
+    let addresses = (ipv4.addr(), ipv6.addr());
     let tailnet_dns = tailnet_dns(shared, shared.device.dns_config().await.map_err(text)?);
     let now = tokio::time::Instant::now();
     shared.networks_seen(&local_networks, now);
@@ -2370,16 +2432,24 @@ fn this_mac(mut me: Peer, version: Option<&str>) -> Peer {
 fn add_paths(peers: &mut [Peer], paths: &[(String, PeerPath)]) {
     for peer in peers {
         let path = paths.iter().find(|(key, _)| *key == peer.device.key);
-        (peer.device.cur_addr, peer.device.relay) = path_text(path.map(|(_, path)| path));
+        (
+            peer.device.cur_addr,
+            peer.device.relay,
+            peer.device.peer_relay,
+        ) = path_text(path.map(|(_, path)| path));
     }
 }
 
-/// A path as [`ipc::Device::cur_addr`] and [`ipc::Device::relay`].
-fn path_text(path: Option<&PeerPath>) -> (String, String) {
+/// A path as [`ipc::Device::cur_addr`], [`ipc::Device::relay`] and [`ipc::Device::peer_relay`].
+fn path_text(path: Option<&PeerPath>) -> (String, String, String) {
     match path {
-        Some(PeerPath::Direct(address)) => (address.to_string(), String::new()),
-        Some(PeerPath::Relay(region)) => (String::new(), region.clone()),
-        None => (String::new(), String::new()),
+        Some(PeerPath::Direct(address)) => (address.to_string(), String::new(), String::new()),
+        Some(PeerPath::Relay(region)) => (String::new(), region.clone(), String::new()),
+        // As Go's `PeerStatus.PeerRelay`.
+        Some(PeerPath::PeerRelay { server, vni }) => {
+            (String::new(), String::new(), format!("{server}:vni:{vni}"))
+        }
+        None => (String::new(), String::new(), String::new()),
     }
 }
 
@@ -2399,8 +2469,15 @@ fn peer(node: &NodeInfo) -> Peer {
             id: node.stable_id.0.clone(),
             name: node.hostname.clone(),
             dns_name,
-            ipv4: node.tailnet_address.ipv4.addr(),
-            ipv6: node.tailnet_address.ipv6.addr(),
+            // A node may have no address of a family (fork #59): the menu and the CLI leave it out.
+            ipv4: node
+                .tailnet_address
+                .ipv4
+                .map_or(Ipv4Addr::UNSPECIFIED, |net| net.addr()),
+            ipv6: node
+                .tailnet_address
+                .ipv6
+                .map_or(Ipv6Addr::UNSPECIFIED, |net| net.addr()),
             online: matches!(node.status, tailscale::NodeStatus::Online),
             exit_node_option: trusted && node.offers_exit_node(),
             subnet_routes: subnet_routes.iter().map(ToString::to_string).collect(),
@@ -2410,6 +2487,7 @@ fn peer(node: &NodeInfo) -> Peer {
             user_id: node.user_id,
             cur_addr: String::new(),
             relay: String::new(),
+            peer_relay: String::new(),
             post_quantum: node.uses_hybrid_handshakes(),
             tagged: !node.tags.is_empty(),
             peerapi_port: node.peerapi_port,

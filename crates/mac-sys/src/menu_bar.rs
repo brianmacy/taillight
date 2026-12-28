@@ -144,6 +144,8 @@ pub enum MenuAction {
     ConfirmPortalWindow,
     /// Open (`true`) or end (`false`) the window to sign in to a captive portal.
     PortalWindow(bool),
+    /// Open this page of control's in the browser, for what it says is wrong with this Mac.
+    OpenLink(String),
 }
 
 /// The app's side of the menu and the windows. All are called on threads other than the main thread.

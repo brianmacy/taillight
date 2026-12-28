@@ -142,7 +142,8 @@ leaves directly meanwhile. A copy you built yourself does not update itself. To 
 
 **What control is told of the app.** Besides what Tailscale's own app sends about the Mac, the admin console and its device
 posture rules see:
-- the app as `tailscale-rs (Taillight 0.1.7)`, with the version from its bundle;
+- the app as `tailscale-rs (Taillight 0.1.7)`, with the version from its bundle, and the node's version as
+  `taillight-0.1.7`, so that the admin console doesn't take it for an old release of Tailscale's own app;
 - whether the node's keys are kept encrypted: yes only while every one of them is read from the Keychain, no while they
   are in `keys.json` ([ADR 0012](docs/adr/0012-keys-in-the-keychain.md)). An encrypted disk doesn't count;
 - whether it installs its updates by itself: yes only while the menu bar app runs, both switches are on (or a profile
@@ -153,6 +154,16 @@ posture rules see:
 
 How it was installed (Homebrew or the disk image) is not sent, since the copies are the same and it can't be told for
 certain.
+
+**What control says is wrong.** When control says something is wrong with this Mac, the menu shows it under its header,
+with the warning triangle if it affects the connection, and a link to control's page if it gives one; `taillight status`
+prints it too. One case: when the Mac's system changed since it last connected, control may send it without its
+addresses until it is signed in again. Taillight then stays *Connecting…* and carries no traffic, and shows why.
+
+**Devices without an address.** Control may give a device no IPv4 or no IPv6 address. The menu, the CLI and MagicDNS then
+show only the address it has, and `-` for one with none; none is made up. A device without IPv4 can't be pinged or
+measured as an exit node, since both go over IPv4. A path through a peer relay shows as `peer relay` with the relay's
+address, as Tailscale's own `PeerRelay`.
 
 **Taildrop.** While the menu bar app runs and Taillight is connected, your own devices can send files to this Mac: they land
 in `taildrop_folder` (`~/Downloads` unless set; `""` takes none) under their own name, or `name (1).ext` if it is taken, and
