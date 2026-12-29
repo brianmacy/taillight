@@ -538,18 +538,7 @@ fn exit_node_list(list: Vec<String>) -> Result<Vec<String>, SettingsErrorKind> {
     if list.len() == 1 && list[0].is_empty() {
         return Ok(Vec::new());
     }
-    let mut seen: Vec<String> = Vec::new();
-    for name in &list {
-        if name.is_empty() {
-            return Err(SettingsErrorKind::ExitNodes("an entry is empty".into()));
-        }
-        if seen.iter().any(|s| s.eq_ignore_ascii_case(name)) {
-            return Err(SettingsErrorKind::ExitNodes(format!(
-                "{name:?} is on the list twice"
-            )));
-        }
-        seen.push(name.clone());
-    }
+    taillight_exitnodes::validate(&list).map_err(SettingsErrorKind::ExitNodes)?;
     Ok(list)
 }
 

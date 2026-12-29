@@ -13,48 +13,9 @@ pub const MAX_BYPASS: usize = 256;
 /// The settings of a new install.
 pub(crate) const DEFAULTS: &str = include_str!("../../../config/defaults.yaml");
 
-/// The word in [`Settings::exit_nodes`] for any other exit node that is healthy (ADR 0007).
-pub const AUTO: &str = "auto";
-
-/// What happens while an exit node is wanted and none is healthy (ADR 0007).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum WhenNoExitNode {
-    /// Traffic that would leave through an exit node is dropped; the tailnet and the bypass list still work.
-    #[default]
-    Block,
-    /// Traffic leaves the normal way until an exit node is healthy again.
-    Direct,
-}
-
-impl WhenNoExitNode {
-    /// The word in the settings file.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            WhenNoExitNode::Block => "block",
-            WhenNoExitNode::Direct => "direct",
-        }
-    }
-}
-
-/// Whether `auto` moves from a working exit node to a clearly better one (ADR 0007).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AutoSwitch {
-    /// Only when this Mac's traffic is quiet, so no busy flow is reset.
-    #[default]
-    WhenIdle,
-    /// Only when the node in use fails.
-    Never,
-}
-
-impl AutoSwitch {
-    /// The word in the settings file.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AutoSwitch::WhenIdle => "when_idle",
-            AutoSwitch::Never => "never",
-        }
-    }
-}
+/// The word in [`Settings::exit_nodes`] for any other exit node that is healthy, what happens while none is, and
+/// whether `auto` moves to a better one (ADR 0007): kept in `taillight-exitnodes`, which taillightd shares.
+pub use taillight_exitnodes::{AUTO, AutoSwitch, WhenNone as WhenNoExitNode};
 
 /// What the user has chosen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +151,15 @@ impl Settings {
     /// Whether an exit node is wanted.
     pub fn wants_exit_node(&self) -> bool {
         !self.exit_nodes.is_empty()
+    }
+
+    /// The exit nodes wanted, for the choice between them.
+    pub fn wanted_exit_nodes(&self) -> taillight_exitnodes::Wanted<'_> {
+        taillight_exitnodes::Wanted {
+            list: &self.exit_nodes,
+            when_none: self.when_no_exit_node,
+            auto_switch: self.auto_switch,
+        }
     }
 
     /// Whether `exit_node_resolvers` is empty while an exit node is wanted, so that Taillight's own defaults are asked

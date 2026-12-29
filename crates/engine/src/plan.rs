@@ -1,6 +1,6 @@
 //! What the engine should do, worked out from the peers, the settings and the Mac's networks. No I/O.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::failover::Choice;
 
@@ -39,33 +39,34 @@ pub struct Plan {
     pub blocking: bool,
 }
 
-/// The peer that `wanted` names, by tailnet address, MagicDNS name or short name, if it offers itself as an exit node.
-/// A short name that several peers have, as one that another tailnet shares may, names none of them.
-pub fn find_exit_node<'a>(peers: &'a [Peer], wanted: &str) -> Option<&'a Peer> {
-    let wanted = wanted.trim().trim_end_matches('.');
-    let address: Option<IpAddr> = wanted.parse().ok();
-    let exact = peers.iter().find(|peer| {
-        let d = &peer.device;
-        d.dns_name.eq_ignore_ascii_case(wanted)
-            || address.is_some_and(|a| d.addresses().any(|ours| ours == a))
-    });
-    let mut short = with_short_name(peers, wanted);
-    exact
-        .or_else(|| short.next().filter(|_| short.next().is_none()))
-        .filter(|peer| peer.device.offers_exit_node())
+/// The peers as the choice of exit node sees them.
+pub fn exit_peers(peers: &[Peer]) -> Vec<taillight_exitnodes::Peer> {
+    peers.iter().map(exit_peer).collect()
 }
 
-fn with_short_name<'a>(peers: &'a [Peer], name: &str) -> impl Iterator<Item = &'a Peer> {
-    (peers.iter()).filter(move |peer| peer.device.name.eq_ignore_ascii_case(name))
-}
-
-/// Why [`find_exit_node`] finds none for `wanted`.
-pub fn why_not_found(peers: &[Peer], wanted: &str) -> String {
-    if with_short_name(peers, wanted.trim()).count() > 1 {
-        format!("{wanted} is the name of several devices: use the full name")
-    } else {
-        format!("{wanted} not found")
+fn exit_peer(peer: &Peer) -> taillight_exitnodes::Peer {
+    let d = &peer.device;
+    taillight_exitnodes::Peer {
+        id: d.id.clone(),
+        name: d.name.clone(),
+        dns_name: d.dns_name.clone(),
+        addresses: d.addresses().collect(),
+        // Not one that Tailnet Lock lets reach only the PeerAPI: see `Device::offers_exit_node`.
+        offers_exit_node: d.offers_exit_node(),
+        online: d.online,
+        direct: !d.cur_addr.is_empty(),
+        home_region: peer.home_region,
     }
+}
+
+/// The peer that `wanted` names, by tailnet address, MagicDNS name or short name, if it offers itself as an exit node:
+/// see [`taillight_exitnodes::find`].
+pub fn find_exit_node<'a>(peers: &'a [Peer], wanted: &str) -> Option<&'a Peer> {
+    let found = taillight_exitnodes::find(&exit_peers(peers), wanted)
+        .ok()?
+        .id
+        .clone();
+    peers.iter().find(|peer| peer.device.id == found)
 }
 
 /// The peers' subnet routes that carry this Mac's traffic. A peer that Tailnet Lock lets reach only the PeerAPI
@@ -186,6 +187,8 @@ pub fn status(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::net::IpAddr;
+
     use taillight_core::{routes::Routes, settings::WhenNoExitNode};
 
     use super::*;
@@ -228,7 +231,12 @@ pub(crate) mod tests {
         }
         let mut failover = Failover::default();
         let settings = settings("mini", true);
-        let choice = failover.choose(&settings, &peers, true, tokio::time::Instant::now());
+        let choice = failover.choose(
+            &settings.wanted_exit_nodes(),
+            &exit_peers(&peers),
+            true,
+            std::time::Instant::now(),
+        );
         assert_eq!(choice.node, None);
         assert!(choice.default_routes, "blocked, as no exit node is healthy");
         let addresses = (
@@ -308,7 +316,12 @@ pub(crate) mod tests {
         local_networks: &[IpNet],
         tailnet_dns: &TailnetDns,
     ) -> Plan {
-        let choice = Failover::default().choose(settings, peers, true, tokio::time::Instant::now());
+        let choice = Failover::default().choose(
+            &settings.wanted_exit_nodes(),
+            &exit_peers(peers),
+            true,
+            std::time::Instant::now(),
+        );
         super::plan(
             settings,
             &choice,
@@ -327,49 +340,6 @@ pub(crate) mod tests {
     fn has_default(routes: &Routes) -> bool {
         routes.included.contains(&"0.0.0.0/0".parse().unwrap())
             && routes.included.contains(&"::/0".parse().unwrap())
-    }
-
-    #[test]
-    fn exit_node_by_name_dns_name_or_address() {
-        let peers = peers();
-        for wanted in [
-            "mini",
-            "MINI",
-            "mini.example.ts.net.",
-            "100.64.0.2",
-            "fd7a:115c:a1e0::2",
-            " mini ",
-        ] {
-            assert_eq!(
-                find_exit_node(&peers, wanted).map(|p| p.device.name.as_str()),
-                Some("mini"),
-                "{wanted}"
-            );
-        }
-        assert_eq!(
-            find_exit_node(&peers, "pi").map(|p| p.device.name.as_str()),
-            Some("Pi")
-        );
-        // Not offering, or nobody.
-        assert!(find_exit_node(&peers, "phone").is_none());
-        assert!(find_exit_node(&peers, "100.64.0.9").is_none());
-    }
-
-    /// Such as a device that another tailnet shares.
-    #[test]
-    fn a_short_name_of_several_devices_names_none() {
-        let mut peers = peers();
-        let mut other = peer("mini", 9, true, &[]);
-        other.device.id = "id-other".into();
-        other.device.dns_name = "mini.other.ts.net".into();
-        peers.insert(0, other);
-        let find = |wanted| find_exit_node(&peers, wanted).map(|p| p.device.id.as_str());
-        assert_eq!(find("mini"), None);
-        assert!(why_not_found(&peers, "mini").contains("several devices"));
-        assert_eq!(find("mini.example.ts.net"), Some("id-mini"));
-        assert_eq!(find("mini.other.ts.net"), Some("id-other"));
-        assert_eq!(find("100.64.0.2"), Some("id-mini"));
-        assert_eq!(why_not_found(&peers, "gone"), "gone not found");
     }
 
     #[test]

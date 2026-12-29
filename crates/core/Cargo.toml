@@ -15,6 +15,7 @@ serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 simple-dns.workspace = true
+taillight-exitnodes = { workspace = true, features = ["serde"] }
 thiserror.workspace = true
 
 [dev-dependencies]

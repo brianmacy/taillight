@@ -6,7 +6,8 @@ pub mod debug_log;
 pub mod dns;
 mod dns_tcp;
 mod doh;
-mod failover;
+/// Which exit node is used, and when to change it: ADR 0007, in `taillight-exitnodes`.
+use taillight_exitnodes as failover;
 mod faults;
 mod held;
 mod keeper;
@@ -1691,7 +1692,13 @@ async fn watch_exit_node(shared: Arc<Shared>) {
         } else {
             tunnel_of(&shared, &node).await
         };
-        if lock(&shared.failover).probed_with(&node, answered, tunnel, began, now) {
+        if lock(&shared.failover).probed_with(
+            &node,
+            answered,
+            tunnel,
+            began.into_std(),
+            now.into_std(),
+        ) {
             missed = false;
             shared.refresh.notify_one();
         }
@@ -1703,12 +1710,11 @@ async fn tunnel_of(shared: &Shared, node: &str) -> Option<failover::Tunnel> {
     let key = key_of(shared, node)?;
     let health = shared.device.peer_health().await.ok()?;
     let (_, health) = health.into_iter().find(|(k, _)| k.to_string() == key)?;
-    let at = |time: Option<std::time::Instant>| time.map(tokio::time::Instant::from_std);
     Some(failover::Tunnel {
-        last_received: at(health.last_received),
-        unanswered_since: at(health.unanswered_since),
-        handshake_pending_since: at(health.handshake_pending.map(|pending| pending.since)),
-        handshake_failed: at(health.handshake_failed),
+        last_received: health.last_received,
+        unanswered_since: health.unanswered_since,
+        handshake_pending_since: health.handshake_pending.map(|pending| pending.since),
+        handshake_failed: health.handshake_failed,
     })
 }
 
@@ -2004,7 +2010,7 @@ async fn ping_candidates(shared: Arc<Shared>) {
             .filter(|d| d.offers_exit_node() && d.online)
             // Pinged over IPv4: one without that address can't be measured (fork #59).
             .filter_map(|d| {
-                let count = if failover.score(&d.id, now).is_some() {
+                let count = if failover.score(&d.id, now.into_std()).is_some() {
                     1
                 } else {
                     failover::MIN_ANSWERS + 1
@@ -2036,7 +2042,7 @@ async fn ping_candidates(shared: Arc<Shared>) {
         let mut failover = lock(&shared.failover);
         let now = tokio::time::Instant::now();
         for round_trip in round_trips {
-            failover.pinged(&id, round_trip, now);
+            failover.pinged(&id, round_trip, now.into_std());
         }
     }
     shared.refresh.notify_one();
@@ -2065,7 +2071,7 @@ fn ask_ways_out(shared: &Arc<Shared>) {
     };
     let now = tokio::time::Instant::now();
     for (id, name, at) in nodes {
-        if !lock(&shared.failover).way_out_due(&id, now) {
+        if !lock(&shared.failover).way_out_due(&id, now.into_std()) {
             continue;
         }
         if !lock(&shared.way_out_asking).insert(id.clone()) {
@@ -2234,14 +2240,18 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         if let Some(regions) = regions {
             failover.note_regions(regions);
         }
-        let choice = failover.choose(&settings, &peers, quiet, now);
+        let (wanted, exit_peers) = (settings.wanted_exit_nodes(), plan::exit_peers(&peers));
+        let choice = failover.choose(&wanted, &exit_peers, quiet, now.into_std());
         // The user's window to sign in to a captive portal: direct, until it ends (ADR 0013).
         let choice = if portal::window_allowed(&settings) && lock(&shared.portal).window_open(now) {
             portal::window_choice()
         } else {
             choice
         };
-        (choice, failover.status(&settings, &peers, now))
+        (
+            choice,
+            failover.status(&wanted, &exit_peers, now.into_std()),
+        )
     };
     *lock(&shared.subnet_routes) = Arc::new(plan::used_subnet_routes(&peers));
     let plan = plan::plan(

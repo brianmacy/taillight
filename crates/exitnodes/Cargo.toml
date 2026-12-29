@@ -1,0 +1,18 @@
+[package]
+name = "taillight-exitnodes"
+description = "Which exit node to use, from an ordered list with auto, and when to change it: shared by Taillight and taillightd"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Serialize and Deserialize for the status rows (`Candidate`).
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+tracing.workspace = true

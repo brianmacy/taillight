@@ -361,7 +361,7 @@ action by the item's tag. *Settings → Bypass* (ADR 0003) comes with the settin
 ### Task 4.3: exit node `auto` and fail-over (ADR 0007)
 
 Settings `exit_nodes` (ordered, with `auto`; the old `exit_node` is read as a list of one) and `when_no_exit_node: block|direct`.
-`engine/src/failover.rs` chooses, from the peers, the probe results and the time, which node is used and why; `refresh` applies
+`engine/src/failover.rs` (now `exitnodes/src/failover.rs`, the crate `taillight-exitnodes` that taillightd shares) chooses, from the peers, the probe results and the time, which node is used and why; `refresh` applies
 its choice, and `watch_exit_node` probes the node in use through it (a DNS query for the root to the exit node resolvers, every
 2 s while this Mac sends and 10 s when idle; failed after 2 rounds without an answer). Status carries the label, the id in use and
 the list; the CLI takes `exit-node NAME... | auto | off`, the menu shows *In use: …*, *None*, *Auto* and the nodes.

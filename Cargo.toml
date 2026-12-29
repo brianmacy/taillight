@@ -24,6 +24,7 @@ taillight-engine = { version = "0.1.0", path = "crates/engine" }
 taillight-client = { version = "0.1.0", path = "crates/client" }
 taillight-updates = { version = "0.1.0", path = "crates/updates" }
 taillight-taildrop = { version = "0.1.0", path = "crates/taildrop" }
+taillight-exitnodes = { version = "0.1.0", path = "crates/exitnodes" }
 # The fork, at a released tag.
 # Post-quantum only, the fork's default since `.14`: the classical WireGuard handshake is not in the program
 # (ADR 0004). No crate may turn on the fork's `classical-fallback`; the engine's test `post_quantum` fails to

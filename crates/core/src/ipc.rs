@@ -472,28 +472,8 @@ pub struct InboxFile {
     pub bytes: u64,
 }
 
-/// An exit node as `auto` sees it (ADR 0007).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExitCandidate {
-    /// The device's stable id, as [`Device::id`].
-    pub id: String,
-    /// Its name.
-    pub name: String,
-    /// Its score in milliseconds, lower is better: the round trip with penalties for DERP, loss and a
-    /// recent failure. `None` until it has answered enough pings.
-    pub score_ms: Option<u32>,
-    /// The middle round trip of its recent pings, in milliseconds.
-    pub round_trip_ms: Option<u32>,
-    /// The share of its recent pings that got no answer, in percent.
-    pub loss_percent: u8,
-    /// Whether the path to it is direct, not through DERP.
-    pub direct: bool,
-    /// Whether it failed recently: it is left alone or carries the failure's penalty.
-    pub failed_recently: bool,
-    /// Whether it may be used because of `auto`, not because the settings name it.
-    #[serde(default)]
-    pub automatic: bool,
-}
+/// An exit node as `auto` sees it (ADR 0007), as status shows it: kept in `taillight-exitnodes`.
+pub use taillight_exitnodes::Candidate as ExitCandidate;
 
 /// A user of the tailnet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

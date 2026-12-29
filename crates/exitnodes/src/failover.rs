@@ -3,18 +3,12 @@
 //! Pure: it is told the peers, the results of the probes, whether this Mac's traffic is quiet, and the
 //! time.
 
-use std::{collections::HashMap, collections::VecDeque, time::Duration};
-
-use taillight_core::{
-    ipc::ExitCandidate,
-    settings::{AUTO, AutoSwitch, Settings, WhenNoExitNode},
+use std::{
+    collections::{HashMap, VecDeque},
+    time::{Duration, Instant},
 };
-use tokio::time::Instant;
 
-use crate::{
-    plan::{Peer, find_exit_node, why_not_found},
-    way_out::Answer,
-};
+use crate::{AUTO, Answer, AutoSwitch, Peer, Wanted, WhenNone, find};
 
 /// Missed probes in a row after which the node in use has failed.
 pub const FAILED_AFTER: u32 = 2;
@@ -77,6 +71,30 @@ pub struct Choice {
     pub default_routes: bool,
     /// What status shows, such as `nas (first choice)`; `None` when no exit node is wanted.
     pub label: Option<String>,
+}
+
+/// An exit node as `auto` sees it, for status (ADR 0007).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Candidate {
+    /// The device's stable id, as [`Peer::id`].
+    pub id: String,
+    /// Its name.
+    pub name: String,
+    /// Its score in milliseconds, lower is better: the round trip with penalties for DERP, loss and a
+    /// recent failure. `None` until it has answered enough pings.
+    pub score_ms: Option<u32>,
+    /// The middle round trip of its recent pings, in milliseconds.
+    pub round_trip_ms: Option<u32>,
+    /// The share of its recent pings that got no answer, in percent.
+    pub loss_percent: u8,
+    /// Whether the path to it is direct, not through DERP.
+    pub direct: bool,
+    /// Whether it failed recently: it is left alone or carries the failure's penalty.
+    pub failed_recently: bool,
+    /// Whether it may be used because of `auto`, not because the settings name it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub automatic: bool,
 }
 
 /// A node's score and what it is made of.
@@ -280,8 +298,8 @@ pub struct Failover {
     regions: Regions,
 }
 
-/// A candidate: a peer that offers itself, and whether the user named it (rather than `auto`).
-struct Candidate<'a> {
+/// A peer that offers itself, in the order it is tried, and whether the user named it (rather than `auto`).
+struct Ranked<'a> {
     peer: &'a Peer,
     named: bool,
 }
@@ -310,8 +328,8 @@ impl Failover {
     }
 
     /// Notes a round of probes of the node in use. Returns whether that node has now failed, so the
-    /// choice must be made again: after [`FAILED_AFTER`] rounds in a row without an answer.
-    #[cfg(test)]
+    /// choice must be made again: after [`FAILED_AFTER`] rounds in a row without an answer. [`Self::probed_with`] says
+    /// more, when what the tunnel says of the node is known.
     pub fn probed(&mut self, node: &str, answered: bool, now: Instant) -> bool {
         self.probed_with(node, answered, None, now, now)
     }
@@ -439,15 +457,9 @@ impl Failover {
 
     /// Chooses the exit node for these settings and peers. `quiet` says whether this Mac's traffic is
     /// quiet enough to move flows to another node without hurting them.
-    pub fn choose(
-        &mut self,
-        settings: &Settings,
-        peers: &[Peer],
-        quiet: bool,
-        now: Instant,
-    ) -> Choice {
+    pub fn choose(&mut self, wanted: &Wanted, peers: &[Peer], quiet: bool, now: Instant) -> Choice {
         self.note_peers(peers, now);
-        if !settings.wants_exit_node() {
+        if wanted.list.is_empty() {
             self.current = None;
             self.better = None;
             return Choice {
@@ -456,20 +468,20 @@ impl Failover {
                 label: None,
             };
         }
-        let candidates = self.candidates(settings, peers, now);
-        let usable = |c: &Candidate| self.usable(&c.peer.device.id, c.peer.device.online, now);
+        let candidates = self.candidates(wanted, peers, now);
+        let usable = |c: &Ranked| self.usable(&c.peer.id, c.peer.online, now);
 
         // The node in use stays until its probes fail, even if the netmap says it is offline: the
         // netmap can be stale while control or DERP is down and the node still forwards.
         let current = self
             .current
             .as_ref()
-            .and_then(|(id, _)| candidates.iter().position(|c| &c.peer.device.id == id));
+            .and_then(|(id, _)| candidates.iter().position(|c| &c.peer.id == id));
         let earlier_ready = |end: usize| {
             candidates[..end].iter().position(|c| {
                 c.named
                     && usable(c)
-                    && self.nodes.get(&c.peer.device.id).is_some_and(|n| {
+                    && self.nodes.get(&c.peer.id).is_some_and(|n| {
                         n.answered_since_failing()
                             && n.online_since
                                 .is_some_and(|since| now.duration_since(since) >= FAIL_BACK)
@@ -479,7 +491,7 @@ impl Failover {
         let pick = match current {
             Some(i) => match earlier_ready(i) {
                 Some(back) => Some((back, self.reason_for(&candidates, back, now))),
-                None => match self.better_auto(settings, &candidates, i, quiet, now) {
+                None => match self.better_auto(wanted, &candidates, i, quiet, now) {
                     Some(better) => {
                         let reason = self.switch_reason(&candidates, better, i, now);
                         Some((better, reason))
@@ -495,7 +507,7 @@ impl Failover {
 
         match pick {
             Some((i, reason)) => {
-                let id = candidates[i].peer.device.id.clone();
+                let id = candidates[i].peer.id.clone();
                 if self.current.as_ref().map(|(c, _)| c) != Some(&id) {
                     if let Some(state) = self.nodes.get_mut(&id) {
                         state.missed = 0;
@@ -503,11 +515,11 @@ impl Failover {
                         // What its DNS service said before is outweighed by the probes through it from now on.
                         state.way_out = WayOut::default();
                     }
-                    tracing::info!(node = %candidates[i].peer.device.name, %reason, "exit node");
+                    tracing::info!(node = %candidates[i].peer.name, %reason, "exit node");
                     self.settling = !candidates[i].named
                         && candidates
                             .iter()
-                            .all(|c| c.named || self.score(&c.peer.device.id, now).is_none());
+                            .all(|c| c.named || self.score(&c.peer.id, now).is_none());
                     self.current = Some((id.clone(), now));
                     self.reason = reason;
                     self.better = None;
@@ -515,20 +527,20 @@ impl Failover {
                 Choice {
                     node: Some(id),
                     default_routes: true,
-                    label: Some(label(&candidates[i].peer.device.name, &self.reason)),
+                    label: Some(label(&candidates[i].peer.name, &self.reason)),
                 }
             }
             None => {
                 if self.current.take().is_some() {
                     tracing::warn!("no exit node is healthy");
                 }
-                let blocking = settings.when_no_exit_node == WhenNoExitNode::Block;
+                let blocking = wanted.when_none == WhenNone::Block;
                 let what = if blocking { "blocking" } else { "going direct" };
-                let missing = settings
-                    .exit_nodes
+                let missing = wanted
+                    .list
                     .iter()
-                    .filter(|n| n.as_str() != AUTO && find_exit_node(peers, n).is_none())
-                    .map(|n| why_not_found(peers, n));
+                    .filter(|n| n.as_str() != AUTO && find(peers, n).is_err())
+                    .map(|n| find(peers, n).unwrap_err().to_string());
                 let failures = self.failures(now);
                 let reasons: Vec<String> = missing
                     .chain((!failures.is_empty()).then_some(failures))
@@ -551,29 +563,27 @@ impl Failover {
     /// and the settings and the traffic allow it.
     fn better_auto(
         &mut self,
-        settings: &Settings,
-        candidates: &[Candidate],
+        wanted: &Wanted,
+        candidates: &[Ranked],
         current: usize,
         quiet: bool,
         now: Instant,
     ) -> Option<usize> {
-        if candidates[current].named || settings.auto_switch == AutoSwitch::Never {
+        if candidates[current].named || wanted.auto_switch == AutoSwitch::Never {
             self.better = None;
             return None;
         }
         // The best other node of `auto`: those with a score come first, best first.
-        let current_id = &candidates[current].peer.device.id;
+        let current_id = &candidates[current].peer.id;
         let best = candidates.iter().position(|c| {
-            !c.named
-                && &c.peer.device.id != current_id
-                && self.usable(&c.peer.device.id, c.peer.device.online, now)
+            !c.named && &c.peer.id != current_id && self.usable(&c.peer.id, c.peer.online, now)
         });
-        let theirs = best.and_then(|b| self.score(&candidates[b].peer.device.id, now));
+        let theirs = best.and_then(|b| self.score(&candidates[b].peer.id, now));
         let (Some(best), Some(theirs)) = (best, theirs) else {
             self.better = None;
             return None;
         };
-        let best_id = candidates[best].peer.device.id.clone();
+        let best_id = candidates[best].peer.id.clone();
         let ours = self.score(current_id, now);
         if self.settling {
             // Taken before anything was measured: move to the best as soon as it is known.
@@ -605,12 +615,12 @@ impl Failover {
         (quiet && held && now.duration_since(since) >= SWITCH_SUSTAINED).then_some(best)
     }
 
-    fn reason_for(&self, candidates: &[Candidate], i: usize, now: Instant) -> String {
+    fn reason_for(&self, candidates: &[Ranked], i: usize, now: Instant) -> String {
         let failures = self.failures(now);
         if !failures.is_empty() {
             failures
         } else if !candidates[i].named {
-            match self.score(&candidates[i].peer.device.id, now) {
+            match self.score(&candidates[i].peer.id, now) {
                 Some(score) => match self.tied_with(candidates, i, score.total, now) {
                     Some((other, code)) => format!(
                         "auto, {}, tied with {other}; nearer region {code}",
@@ -631,7 +641,7 @@ impl Failover {
     /// if that is what put `i` first.
     fn tied_with<'a>(
         &'a self,
-        candidates: &'a [Candidate],
+        candidates: &'a [Ranked],
         i: usize,
         total: Duration,
         now: Instant,
@@ -639,28 +649,22 @@ impl Failover {
         let (latency, _, code) = self.region_of(candidates[i].peer);
         let (latency, code) = (latency?, code?);
         candidates.iter().enumerate().find_map(|(j, c)| {
-            let theirs = self.score(&c.peer.device.id, now)?.total;
+            let theirs = self.score(&c.peer.id, now)?.total;
             let tied = j != i && !c.named && theirs.abs_diff(total) <= tie_band(total.min(theirs));
             let farther = self.region_of(c.peer).0.is_none_or(|l| l > latency);
-            (tied && farther).then_some((c.peer.device.name.as_str(), code))
+            (tied && farther).then_some((c.peer.name.as_str(), code))
         })
     }
 
-    fn switch_reason(
-        &self,
-        candidates: &[Candidate],
-        to: usize,
-        from: usize,
-        now: Instant,
-    ) -> String {
+    fn switch_reason(&self, candidates: &[Ranked], to: usize, from: usize, now: Instant) -> String {
         let score = |i: usize| {
-            self.score(&candidates[i].peer.device.id, now)
+            self.score(&candidates[i].peer.id, now)
                 .map_or_else(|| "not measured".to_owned(), |s| ms(s.total))
         };
         format!(
             "auto, {} against {}'s {}",
             score(to),
-            candidates[from].peer.device.name,
+            candidates[from].peer.name,
             score(from)
         )
     }
@@ -676,11 +680,11 @@ impl Failover {
     }
 
     fn note_peers(&mut self, peers: &[Peer], now: Instant) {
-        for peer in peers.iter().filter(|p| p.device.offers_exit_node()) {
-            let state = self.nodes.entry(peer.device.id.clone()).or_default();
-            state.name.clone_from(&peer.device.name);
-            state.direct = !peer.device.cur_addr.is_empty();
-            if !peer.device.online {
+        for peer in peers.iter().filter(|p| p.offers_exit_node) {
+            let state = self.nodes.entry(peer.id.clone()).or_default();
+            state.name.clone_from(&peer.name);
+            state.direct = !!peer.direct;
+            if !peer.online {
                 state.online_since = None;
             } else if state.online_since.is_none() {
                 state.online_since = Some(now);
@@ -703,37 +707,27 @@ impl Failover {
     /// The candidates in the order they are tried: the named ones as listed (those not found are
     /// left out), and for `auto` the other peers that offer themselves, best score first; those
     /// without a score after, direct paths first, then by name.
-    fn candidates<'a>(
-        &self,
-        settings: &Settings,
-        peers: &'a [Peer],
-        now: Instant,
-    ) -> Vec<Candidate<'a>> {
-        let named: Vec<&Peer> = settings
-            .exit_nodes
+    fn candidates<'a>(&self, wanted: &Wanted, peers: &'a [Peer], now: Instant) -> Vec<Ranked<'a>> {
+        let named: Vec<&Peer> = wanted
+            .list
             .iter()
             .filter(|entry| entry.as_str() != AUTO)
-            .filter_map(|entry| find_exit_node(peers, entry))
+            .filter_map(|entry| find(peers, entry).ok())
             .collect();
         let mut out = Vec::new();
-        for entry in &settings.exit_nodes {
+        for entry in wanted.list {
             if entry == AUTO {
                 let mut rest: Vec<&Peer> = peers
                     .iter()
-                    .filter(|p| p.device.offers_exit_node())
-                    .filter(|p| !named.iter().any(|n| n.device.id == p.device.id))
+                    .filter(|p| p.offers_exit_node)
+                    .filter(|p| !named.iter().any(|n| n.id == p.id))
                     .collect();
                 self.order_auto(&mut rest, now);
-                out.extend(
-                    rest.into_iter()
-                        .map(|peer| Candidate { peer, named: false }),
-                );
-            } else if let Some(peer) = find_exit_node(peers, entry)
-                && !out
-                    .iter()
-                    .any(|c: &Candidate| c.peer.device.id == peer.device.id)
+                out.extend(rest.into_iter().map(|peer| Ranked { peer, named: false }));
+            } else if let Some(peer) = find(peers, entry).ok()
+                && !out.iter().any(|c: &Ranked| c.peer.id == peer.id)
             {
-                out.push(Candidate { peer, named: true });
+                out.push(Ranked { peer, named: true });
             }
         }
         out
@@ -747,15 +741,15 @@ impl Failover {
         let tie_break = |p: &Peer| {
             let (latency, home, _) = self.region_of(p);
             (
-                current != Some(p.device.id.as_str()),
+                current != Some(p.id.as_str()),
                 latency.is_none(),
                 latency,
                 !home,
-                p.device.name.to_lowercase(),
+                p.name.to_lowercase(),
             )
         };
-        let score = |p: &Peer| self.score(&p.device.id, now).map(|s| s.total);
-        rest.sort_by_key(|p| (score(p).is_none(), score(p), p.device.name.to_lowercase()));
+        let score = |p: &Peer| self.score(&p.id, now).map(|s| s.total);
+        rest.sort_by_key(|p| (score(p).is_none(), score(p), p.name.to_lowercase()));
         let (measured, unmeasured): (Vec<&Peer>, Vec<&Peer>) =
             rest.drain(..).partition(|p| score(p).is_some());
         let mut groups: Vec<Vec<&Peer>> = Vec::new();
@@ -778,35 +772,35 @@ impl Failover {
             rest.extend(group);
         }
         let mut unmeasured = unmeasured;
-        unmeasured.sort_by_key(|p| (p.device.cur_addr.is_empty(), tie_break(p)));
+        unmeasured.sort_by_key(|p| (!p.direct, tie_break(p)));
         rest.extend(unmeasured);
     }
 
     /// The peers that offer themselves as exit nodes, for status: the candidates in order, then the
     /// others, each with its score.
-    pub fn status(&self, settings: &Settings, peers: &[Peer], now: Instant) -> Vec<ExitCandidate> {
+    pub fn status(&self, wanted: &Wanted, peers: &[Peer], now: Instant) -> Vec<Candidate> {
         let mut ordered: Vec<(&Peer, bool)> = self
-            .candidates(settings, peers, now)
+            .candidates(wanted, peers, now)
             .into_iter()
             .map(|c| (c.peer, !c.named))
             .collect();
-        for peer in peers.iter().filter(|p| p.device.offers_exit_node()) {
-            if !ordered.iter().any(|(p, _)| p.device.id == peer.device.id) {
+        for peer in peers.iter().filter(|p| p.offers_exit_node) {
+            if !ordered.iter().any(|(p, _)| p.id == peer.id) {
                 ordered.push((peer, false));
             }
         }
         ordered
             .into_iter()
             .map(|(peer, automatic)| {
-                let node = self.nodes.get(&peer.device.id);
+                let node = self.nodes.get(&peer.id);
                 let score = node.and_then(|n| n.score(now));
-                ExitCandidate {
-                    id: peer.device.id.clone(),
-                    name: peer.device.name.clone(),
+                Candidate {
+                    id: peer.id.clone(),
+                    name: peer.name.clone(),
                     score_ms: score.map(|s| millis(s.total)),
                     round_trip_ms: score.map(|s| millis(s.round_trip)),
                     loss_percent: score.map_or(0, |s| s.loss_percent),
-                    direct: !peer.device.cur_addr.is_empty(),
+                    direct: !!peer.direct,
                     failed_recently: node.is_some_and(|n| n.failed_recently(now)),
                     automatic,
                 }
@@ -839,19 +833,20 @@ fn label(name: &str, reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::tests::peer;
+    use crate::peer::tests::peer;
 
-    fn settings(list: &[&str], when: WhenNoExitNode) -> Settings {
-        Settings {
-            exit_nodes: list.iter().map(|s| s.to_string()).collect(),
-            when_no_exit_node: when,
-            ..Settings::defaults()
+    /// The settings' list, kept for the whole test run.
+    fn settings(list: &[&str], when: WhenNone) -> Wanted<'static> {
+        Wanted {
+            list: Vec::leak(list.iter().map(|s| s.to_string()).collect()),
+            when_none: when,
+            auto_switch: AutoSwitch::default(),
         }
     }
 
     fn exit(name: &str, last: u8, online: bool) -> Peer {
-        let mut p = peer(name, last, true, &[]);
-        p.device.online = online;
+        let mut p = peer(name, last, true);
+        p.online = online;
         p
     }
 
@@ -864,12 +859,13 @@ mod tests {
     #[test]
     fn a_peer_that_tailnet_lock_lets_reach_only_the_peerapi_is_never_the_exit_node() {
         let mut unsigned = exit("shared", 2, true);
-        unsigned.device.unsigned_peer_api_only = true;
+        // Taillight's settings say it offers none: see `Device::offers_exit_node`.
+        unsigned.offers_exit_node = false;
         let t0 = Instant::now();
         // Named, chosen by `auto`, or the only one: never used, and blocking holds.
         for list in [&["shared"][..], &["auto"], &["shared", "auto"]] {
             let mut f = Failover::default();
-            let s = settings(list, WhenNoExitNode::Block);
+            let s = settings(list, WhenNone::Block);
             let choice = f.choose(&s, std::slice::from_ref(&unsigned), true, t0);
             assert_eq!(
                 (choice.node, choice.default_routes),
@@ -880,7 +876,7 @@ mod tests {
         }
         let mut f = Failover::default();
         let peers = [unsigned, exit("nas", 3, true)];
-        let s = settings(&["shared", "auto"], WhenNoExitNode::Block);
+        let s = settings(&["shared", "auto"], WhenNone::Block);
         assert_eq!(
             f.choose(&s, &peers, true, t0).node.as_deref(),
             Some("id-nas")
@@ -891,7 +887,7 @@ mod tests {
     fn the_first_healthy_node_in_order() {
         let mut f = Failover::default();
         let peers = [exit("nas", 2, true), exit("mini", 3, true)];
-        let s = settings(&["mini", "nas"], WhenNoExitNode::Block);
+        let s = settings(&["mini", "nas"], WhenNone::Block);
         let choice = f.choose(&s, &peers, true, Instant::now());
         assert_eq!(choice.node.as_deref(), Some("id-mini"));
         assert_eq!(choice.label.as_deref(), Some("mini (first choice)"));
@@ -902,7 +898,7 @@ mod tests {
     fn fail_over_in_place_then_fail_back() {
         let mut f = Failover::default();
         let peers = [exit("nas", 2, true), exit("mini", 3, true)];
-        let s = settings(&["nas", "mini"], WhenNoExitNode::Block);
+        let s = settings(&["nas", "mini"], WhenNone::Block);
         let t0 = Instant::now();
         assert_eq!(
             f.choose(&s, &peers, true, t0).node.as_deref(),
@@ -952,7 +948,7 @@ mod tests {
     fn a_node_that_fails_again_waits_longer() {
         let mut f = Failover::default();
         let peers = [exit("nas", 2, true), exit("mini", 3, true)];
-        let s = settings(&["nas", "mini"], WhenNoExitNode::Block);
+        let s = settings(&["nas", "mini"], WhenNone::Block);
         let mut now = Instant::now();
         let mut waits = Vec::new();
         for _ in 0..5 {
@@ -978,7 +974,7 @@ mod tests {
     #[test]
     fn a_stale_netmap_does_not_fail_a_working_node() {
         let mut f = Failover::default();
-        let s = settings(&["nas", "mini"], WhenNoExitNode::Block);
+        let s = settings(&["nas", "mini"], WhenNone::Block);
         let now = Instant::now();
         f.choose(
             &s,
@@ -1005,7 +1001,7 @@ mod tests {
     fn a_lost_path_fails_at_once() {
         let mut f = Failover::default();
         let peers = [exit("nas", 2, true), exit("mini", 3, true)];
-        let s = settings(&["nas", "mini"], WhenNoExitNode::Block);
+        let s = settings(&["nas", "mini"], WhenNone::Block);
         let now = Instant::now();
         f.choose(&s, &peers, true, now);
         assert!(
@@ -1023,24 +1019,16 @@ mod tests {
     fn none_healthy_blocks_or_goes_direct() {
         let peers = [exit("nas", 2, false)];
         let now = Instant::now();
-        let block = Failover::default().choose(
-            &settings(&["nas"], WhenNoExitNode::Block),
-            &peers,
-            true,
-            now,
-        );
+        let block =
+            Failover::default().choose(&settings(&["nas"], WhenNone::Block), &peers, true, now);
         assert_eq!((block.node, block.default_routes), (None, true));
         assert!(block.label.unwrap().starts_with("none healthy, blocking"));
-        let direct = Failover::default().choose(
-            &settings(&["nas"], WhenNoExitNode::Direct),
-            &peers,
-            true,
-            now,
-        );
+        let direct =
+            Failover::default().choose(&settings(&["nas"], WhenNone::Direct), &peers, true, now);
         assert_eq!((direct.node, direct.default_routes), (None, false));
         // It recovers by itself.
         let mut f = Failover::default();
-        let s = settings(&["nas"], WhenNoExitNode::Block);
+        let s = settings(&["nas"], WhenNone::Block);
         assert_eq!(f.choose(&s, &peers, true, now).node, None);
         assert_eq!(
             f.choose(&s, &[exit("nas", 2, true)], true, now)
@@ -1054,7 +1042,7 @@ mod tests {
     /// and the first node to answer again is used without anyone doing anything.
     #[test]
     fn both_nodes_fail_in_use_then_it_blocks_or_goes_direct_and_recovers() {
-        for when in [WhenNoExitNode::Block, WhenNoExitNode::Direct] {
+        for when in [WhenNone::Block, WhenNone::Direct] {
             let mut f = Failover::default();
             let peers = [exit("alpha", 2, true), exit("beta", 3, true)];
             let s = settings(&["alpha", "beta"], when);
@@ -1071,11 +1059,7 @@ mod tests {
             fail(&mut f, "id-beta", t0);
             let none = f.choose(&s, &peers, true, t0);
             assert_eq!(none.node, None);
-            assert_eq!(
-                none.default_routes,
-                when == WhenNoExitNode::Block,
-                "{when:?}"
-            );
+            assert_eq!(none.default_routes, when == WhenNone::Block, "{when:?}");
             let label = none.label.unwrap();
             assert!(label.contains("alpha") && label.contains("beta"), "{label}");
 
@@ -1109,7 +1093,7 @@ mod tests {
     fn a_flapping_node_is_taken_back_ever_more_rarely() {
         let mut f = Failover::default();
         let peers = [exit("alpha", 2, true), exit("beta", 3, true)];
-        let s = settings(&["alpha", "beta"], WhenNoExitNode::Block);
+        let s = settings(&["alpha", "beta"], WhenNone::Block);
         let t0 = Instant::now();
         let (mut down_in_use, mut longest_down_in_use) = (0, 0);
         let mut fail_backs = Vec::new();
@@ -1174,7 +1158,7 @@ mod tests {
     fn a_flapping_node_with_the_tunnels_word_fails_only_while_down() {
         let mut f = Failover::default();
         let peers = [exit("alpha", 2, true), exit("beta", 3, true)];
-        let s = settings(&["alpha", "beta"], WhenNoExitNode::Block);
+        let s = settings(&["alpha", "beta"], WhenNone::Block);
         let t0 = Instant::now();
         let (mut down_in_use, mut longest_down_in_use) = (0, 0);
         let (mut current, mut rounds, mut failed_while_up) = (None, 0_u32, Vec::new());
@@ -1241,11 +1225,10 @@ mod tests {
 
     #[test]
     fn auto_prefers_direct_paths_and_does_not_flap() {
-        let mut relayed = exit("alpha", 2, true);
-        relayed.device.relay = "nyc".into();
+        let relayed = exit("alpha", 2, true);
         let mut direct = exit("beta", 3, true);
-        direct.device.cur_addr = "192.0.2.3:41641".into();
-        let s = settings(&[AUTO], WhenNoExitNode::Block);
+        direct.direct = true;
+        let s = settings(&[AUTO], WhenNone::Block);
         let mut f = Failover::default();
         let now = Instant::now();
         let choice = f.choose(&s, &[relayed.clone(), direct.clone()], true, now);
@@ -1254,9 +1237,9 @@ mod tests {
             Some("beta (auto, not measured yet)")
         );
         // beta's path goes through DERP for a while: no switch while it works.
-        direct.device.cur_addr.clear();
+        direct.direct = false;
         let mut alpha = relayed.clone();
-        alpha.device.cur_addr = "192.0.2.2:41641".into();
+        alpha.direct = true;
         let later = now + Duration::from_secs(600);
         assert_eq!(
             f.choose(&s, &[alpha, direct], true, later).node.as_deref(),
@@ -1271,11 +1254,11 @@ mod tests {
             exit("mini", 3, true),
             exit("pi", 4, true),
         ];
-        let s = settings(&["nas", AUTO], WhenNoExitNode::Block);
+        let s = settings(&["nas", AUTO], WhenNone::Block);
         let choice = Failover::default().choose(&s, &peers, true, Instant::now());
         assert_eq!(choice.node.as_deref(), Some("id-mini"));
         // Not found entries are skipped; an empty list wants none.
-        let s = settings(&["gone", "pi"], WhenNoExitNode::Block);
+        let s = settings(&["gone", "pi"], WhenNone::Block);
         assert_eq!(
             Failover::default()
                 .choose(&s, &peers, true, Instant::now())
@@ -1284,7 +1267,7 @@ mod tests {
             Some("id-pi")
         );
         let none = Failover::default().choose(
-            &settings(&[], WhenNoExitNode::Block),
+            &settings(&[], WhenNone::Block),
             &peers,
             true,
             Instant::now(),
@@ -1311,7 +1294,7 @@ mod tests {
     }
 
     fn direct(mut p: Peer) -> Peer {
-        p.device.cur_addr = "192.0.2.9:41641".into();
+        p.direct = true;
         p
     }
 
@@ -1320,7 +1303,7 @@ mod tests {
         let now = Instant::now();
         let mut f = Failover::default();
         let peers = [direct(exit("near", 2, true)), exit("relayed", 3, true)];
-        f.choose(&settings(&[AUTO], WhenNoExitNode::Block), &peers, true, now);
+        f.choose(&settings(&[AUTO], WhenNone::Block), &peers, true, now);
         pings(&mut f, "id-near", &[30, 10, 20]);
         let score = f.score("id-near", now).unwrap();
         assert_eq!(score.round_trip, Duration::from_millis(20));
@@ -1347,12 +1330,7 @@ mod tests {
         let now = Instant::now();
         let mut f = Failover::default();
         let peers = [direct(exit("node", 2, true))];
-        f.choose(
-            &settings(&["other"], WhenNoExitNode::Block),
-            &peers,
-            true,
-            now,
-        );
+        f.choose(&settings(&["other"], WhenNone::Block), &peers, true, now);
         pings(&mut f, "id-node", &[20, 20]);
         let base = f.score("id-node", now).unwrap().total;
         // The fork's own nodes, older versions, a tailnet that doesn't let this Mac ask: always nothing.
@@ -1367,12 +1345,7 @@ mod tests {
         let now = Instant::now();
         let mut f = Failover::default();
         let peers = [direct(exit("node", 2, true))];
-        f.choose(
-            &settings(&["other"], WhenNoExitNode::Block),
-            &peers,
-            true,
-            now,
-        );
+        f.choose(&settings(&["other"], WhenNone::Block), &peers, true, now);
         pings(&mut f, "id-node", &[20, 20]);
         let base = f.score("id-node", now).unwrap().total;
         let total = |f: &Failover| f.score("id-node", now).unwrap().total;
@@ -1402,12 +1375,7 @@ mod tests {
         let now = Instant::now();
         let mut f = Failover::default();
         let peers = [direct(exit("node", 2, true))];
-        f.choose(
-            &settings(&["other"], WhenNoExitNode::Block),
-            &peers,
-            true,
-            now,
-        );
+        f.choose(&settings(&["other"], WhenNone::Block), &peers, true, now);
         pings(&mut f, "id-node", &[20, 20]);
         let base = f.score("id-node", now).unwrap().total;
         f.way_out("id-node", Answer::Answered);
@@ -1446,7 +1414,7 @@ mod tests {
     /// once it is in use (asked before) is dropped.
     #[test]
     fn the_node_in_use_is_judged_by_its_probes_not_its_old_way_out() {
-        let s = settings(&[AUTO], WhenNoExitNode::Block);
+        let s = settings(&[AUTO], WhenNone::Block);
         let t0 = Instant::now();
         let mut peers = [
             direct(exit("alpha", 2, true)),
@@ -1474,7 +1442,7 @@ mod tests {
             Duration::from_millis(60)
         );
         // beta comes online, worse than alpha: alpha stays for an hour.
-        peers[1].device.online = true;
+        peers[1].online = true;
         pings(&mut f, "id-beta", &[90; SAMPLES]);
         let changes = run(&mut f, &s, &peers, |_| true, t0, Duration::from_secs(3600));
         assert!(changes.is_empty(), "{changes:?}");
@@ -1485,12 +1453,7 @@ mod tests {
         let now = Instant::now();
         let mut f = Failover::default();
         let peers = [direct(exit("node", 2, true))];
-        f.choose(
-            &settings(&["other"], WhenNoExitNode::Block),
-            &peers,
-            true,
-            now,
-        );
+        f.choose(&settings(&["other"], WhenNone::Block), &peers, true, now);
         pings(&mut f, "id-node", &[20, 20]);
         let base = f.score("id-node", now).unwrap().total;
         // Even as its first answer.
@@ -1507,10 +1470,10 @@ mod tests {
     }
 
     /// nas in use, named first; mini named second.
-    fn nas_in_use() -> (Failover, Settings, [Peer; 2], Instant) {
+    fn nas_in_use() -> (Failover, Wanted<'static>, [Peer; 2], Instant) {
         let mut f = Failover::default();
         let peers = [exit("nas", 2, true), exit("mini", 3, true)];
-        let s = settings(&["nas", "mini"], WhenNoExitNode::Block);
+        let s = settings(&["nas", "mini"], WhenNone::Block);
         let t0 = Instant::now();
         f.choose(&s, &peers, true, t0);
         assert_eq!(f.current(), Some("id-nas"));
@@ -1694,14 +1657,14 @@ mod tests {
     }
 
     /// alpha and beta, direct, of `auto`, with homes in regions 1 and 2, which this Mac reaches in 40 and 10 ms.
-    fn two_regions() -> (Failover, Settings, [Peer; 2]) {
+    fn two_regions() -> (Failover, Wanted<'static>, [Peer; 2]) {
         let mut alpha = direct(exit("alpha", 2, true));
         alpha.home_region = Some(1);
         let mut beta = direct(exit("beta", 3, true));
         beta.home_region = Some(2);
         let mut f = Failover::default();
         f.note_regions(regions(&[(1, "far", 40), (2, "near", 10)], None));
-        (f, settings(&[AUTO], WhenNoExitNode::Block), [alpha, beta])
+        (f, settings(&[AUTO], WhenNone::Block), [alpha, beta])
     }
 
     fn regions(list: &[(u32, &str, u64)], home: Option<u32>) -> Regions {
@@ -1834,7 +1797,7 @@ mod tests {
             direct(exit("gamma", 4, true)),
         ];
         let mut f = Failover::default();
-        f.choose(&settings(&[AUTO], WhenNoExitNode::Block), &peers, true, now);
+        f.choose(&settings(&[AUTO], WhenNone::Block), &peers, true, now);
         pings(&mut f, "id-alpha", &[80, 80]);
         pings(&mut f, "id-beta", &[15, 15]);
         pings(&mut f, "id-gamma", &[40, 40]);
@@ -1842,10 +1805,10 @@ mod tests {
             nodes: std::mem::take(&mut f.nodes),
             ..Failover::default()
         };
-        let choice = fresh.choose(&settings(&[AUTO], WhenNoExitNode::Block), &peers, true, now);
+        let choice = fresh.choose(&settings(&[AUTO], WhenNone::Block), &peers, true, now);
         assert_eq!(choice.label.as_deref(), Some("beta (auto, best: 15 ms)"));
         // A named node is first however it scores; auto is the best of the rest.
-        let s = settings(&["alpha", AUTO], WhenNoExitNode::Block);
+        let s = settings(&["alpha", AUTO], WhenNone::Block);
         let order: Vec<(String, bool)> = fresh
             .status(&s, &peers, now)
             .into_iter()
@@ -1876,7 +1839,7 @@ mod tests {
             direct(exit("alpha", 2, true)),
             direct(exit("beta", 3, true)),
         ];
-        let s = settings(&[AUTO], WhenNoExitNode::Block);
+        let s = settings(&[AUTO], WhenNone::Block);
         let mut f = Failover::default();
         let first = f.choose(&s, &peers, true, t0);
         assert_eq!(
@@ -1908,7 +1871,7 @@ mod tests {
     /// Runs `choose` every 5 s from `from` for `span`, and returns when the node in use changed.
     fn run(
         f: &mut Failover,
-        s: &Settings,
+        s: &Wanted,
         peers: &[Peer],
         quiet: impl Fn(Duration) -> bool,
         from: Instant,
@@ -1938,7 +1901,7 @@ mod tests {
         let mut f = Failover::default();
         pings(&mut f, "id-alpha", &[60, 60, 60, 60, 60]);
         pings(&mut f, "id-beta", &[90, 90]);
-        f.choose(&settings(&[AUTO], WhenNoExitNode::Block), &peers, true, t0);
+        f.choose(&settings(&[AUTO], WhenNone::Block), &peers, true, t0);
         assert_eq!(f.current(), Some("id-alpha"));
         pings(&mut f, "id-beta", &[beta; SAMPLES]);
         (f, t0, peers)
@@ -1946,7 +1909,7 @@ mod tests {
 
     #[test]
     fn auto_moves_only_when_clearly_better_for_long_enough_and_quiet() {
-        let s = settings(&[AUTO], WhenNoExitNode::Block);
+        let s = settings(&[AUTO], WhenNone::Block);
         let hour = Duration::from_secs(3600);
         // 50 against 60 ms: 10 ms and 17% better, not clearly.
         let (mut f, t0, peers) = settled(50);
@@ -1970,9 +1933,9 @@ mod tests {
         );
         assert_eq!(changes, [(1200, "id-beta".to_owned())]);
         // Never: stays.
-        let never = Settings {
+        let never = Wanted {
             auto_switch: AutoSwitch::Never,
-            ..s.clone()
+            ..s
         };
         let (mut f, t0, peers) = settled(30);
         assert!(run(&mut f, &never, &peers, |_| true, t0, hour).is_empty());
@@ -1980,7 +1943,7 @@ mod tests {
 
     #[test]
     fn a_brief_better_score_does_not_move_auto() {
-        let s = settings(&[AUTO], WhenNoExitNode::Block);
+        let s = settings(&[AUTO], WhenNone::Block);
         let (mut f, t0, peers) = settled(90);
         // beta is clearly better for 2 min at a time, then worse again, over and over: never 3 min.
         let mut t = SWITCH_HOLD;
@@ -2005,7 +1968,7 @@ mod tests {
     fn status_lists_each_candidate_with_its_score() {
         let now = Instant::now();
         let peers = [direct(exit("alpha", 2, true)), exit("beta", 3, true)];
-        let s = settings(&[AUTO], WhenNoExitNode::Block);
+        let s = settings(&[AUTO], WhenNone::Block);
         let mut f = Failover::default();
         f.choose(&s, &peers, true, now);
         pings(&mut f, "id-beta", &[10, 10, 0, 10]);
@@ -2028,7 +1991,7 @@ mod tests {
 
     #[test]
     fn a_node_that_pings_well_but_does_not_forward_is_not_taken_again_and_again() {
-        let s = settings(&[AUTO], WhenNoExitNode::Block);
+        let s = settings(&[AUTO], WhenNone::Block);
         let peers = [direct(exit("kvm", 2, true)), direct(exit("nas", 3, true))];
         let mut f = Failover::default();
         pings(&mut f, "id-kvm", &[5; SAMPLES]);

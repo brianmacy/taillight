@@ -2566,6 +2566,7 @@ dependencies = [
  "serde_json",
  "simple-dns",
  "taillight-core 0.1.0",
+ "taillight-exitnodes",
  "tempfile",
  "thiserror",
 ]
@@ -2586,6 +2587,7 @@ dependencies = [
  "serde_json",
  "simple-dns",
  "taillight-core 0.1.8",
+ "taillight-exitnodes",
  "taillight-mac-sys",
  "taillight-taildrop",
  "tailscale",
@@ -2598,6 +2600,14 @@ dependencies = [
  "ts_runtime",
  "ts_tls_util",
  "ts_tunnel",
+]
+
+[[package]]
+name = "taillight-exitnodes"
+version = "0.1.8"
+dependencies = [
+ "serde",
+ "tracing",
 ]
 
 [[package]]
