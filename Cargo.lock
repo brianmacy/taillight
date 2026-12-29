@@ -2607,6 +2607,7 @@ name = "taillight-exitnodes"
 version = "0.1.8"
 dependencies = [
  "serde",
+ "serde_json",
  "tracing",
 ]
 

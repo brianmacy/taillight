@@ -73,7 +73,8 @@ pub struct Choice {
     pub label: Option<String>,
 }
 
-/// An exit node as `auto` sees it, for status (ADR 0007).
+/// An exit node as `auto` sees it, for status (ADR 0007). With the `serde` feature its field names are part of
+/// Taillight's IPC and taillightd's status JSON: they stay as they are, and a new field takes `serde(default)`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Candidate {
@@ -833,6 +834,41 @@ fn label(name: &str, reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The field names that Taillight's IPC and taillightd's status JSON show.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_candidate_keeps_its_field_names() {
+        let candidate = Candidate {
+            id: "id-nas".into(),
+            name: "nas".into(),
+            score_ms: Some(12),
+            round_trip_ms: Some(10),
+            loss_percent: 20,
+            direct: true,
+            failed_recently: false,
+            automatic: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&candidate).unwrap(),
+            serde_json::json!({
+                "id": "id-nas",
+                "name": "nas",
+                "score_ms": 12,
+                "round_trip_ms": 10,
+                "loss_percent": 20,
+                "direct": true,
+                "failed_recently": false,
+                "automatic": true,
+            })
+        );
+        // From a sender before `automatic`.
+        let older: Candidate = serde_json::from_str(
+            r#"{"id":"a","name":"a","score_ms":null,"round_trip_ms":null,"loss_percent":0,"direct":false,"failed_recently":false}"#,
+        )
+        .unwrap();
+        assert!(!older.automatic);
+    }
     use crate::peer::tests::peer;
 
     /// The settings' list, kept for the whole test run.
