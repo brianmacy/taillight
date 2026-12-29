@@ -684,7 +684,7 @@ impl Failover {
         for peer in peers.iter().filter(|p| p.offers_exit_node) {
             let state = self.nodes.entry(peer.id.clone()).or_default();
             state.name.clone_from(&peer.name);
-            state.direct = !!peer.direct;
+            state.direct = peer.direct;
             if !peer.online {
                 state.online_since = None;
             } else if state.online_since.is_none() {
@@ -801,7 +801,7 @@ impl Failover {
                     score_ms: score.map(|s| millis(s.total)),
                     round_trip_ms: score.map(|s| millis(s.round_trip)),
                     loss_percent: score.map_or(0, |s| s.loss_percent),
-                    direct: !!peer.direct,
+                    direct: peer.direct,
                     failed_recently: node.is_some_and(|n| n.failed_recently(now)),
                     automatic,
                 }
