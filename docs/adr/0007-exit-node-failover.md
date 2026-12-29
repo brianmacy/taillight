@@ -242,6 +242,17 @@ goes dark in the middle of traffic is still failed by two rounds, about 4 s, bef
 in the end-to-end tests (exit_node_test.rs, 4 runs each, before and after): a node that stops forwarding 9.1 s (one
 6.1 s) both ways; one that goes away 9.1 s before, 9.1 s and 7.6 s after (twice each). The time includes the test's own
 sending every half second.
+Again on 2026-12-29, 10 runs each, taking turns, against the same code with only the tunnel's word switched off (its
+failing a node at once, and its waking the probes; a node just taken keeps its first handshake's time in both):
+
+| | without the tunnel's word | with it |
+|---|---|---|
+| a node that stops forwarding | 6.0–6.6 s, median 6.1 s | 4.0–6.1 s, median 5.5 s (three runs 4.0 s, two 5.0 s) |
+| a node that goes away | 6.0 s every time | 4.0–6.5 s, median 6.0 s (one run 4.0 s) |
+
+So the tunnel's word sometimes saves a round, about 2 s, and never makes it slower; two rounds still decide most runs.
+A build from before f2f1f68 itself can't be measured: it doesn't build with the fork's .37 on its own, and the test
+measured from the wrong moment then.
 
 **Not used, by decision (2026-12-29): a lost path, and the fork's disco pings.** A lost direct path already shows as no
 direct path: the score carries the DERP penalty, and `auto` prefers a node with a direct one. A path that is lost
