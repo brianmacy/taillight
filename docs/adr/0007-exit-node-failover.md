@@ -152,8 +152,8 @@ stays in use. It has no preference list and no direct fallback. Its blackhole wi
 - Network changes (build 67): the same 15 s after the Mac's own networks change (Wi-Fi to a hotspot or Ethernet), and no
   unanswered round counts while it has no network at all. They are looked at on each refresh (5 s) and again at each unanswered
   round, so losing Wi-Fi is seen before it can fail the node.
-- Not yet: the fork's own signals (handshake not completed, nothing received while sending, path lost, disco ping). The engine has
-  `Failover::fail` for them; the fork does not report them yet.
+- The fork's own signals (handshake not completed or given up, nothing received while sending) fail the node in use sooner
+  since 0.1.8: see "The tunnel's word" below. A lost path and the disco pings are not used, by decision.
 
 ### Scores for `auto` (build 50)
 
@@ -242,6 +242,12 @@ goes dark in the middle of traffic is still failed by two rounds, about 4 s, bef
 in the end-to-end tests (exit_node_test.rs, 4 runs each, before and after): a node that stops forwarding 9.1 s (one
 6.1 s) both ways; one that goes away 9.1 s before, 9.1 s and 7.6 s after (twice each). The time includes the test's own
 sending every half second.
+
+**Not used, by decision (2026-12-29): a lost path, and the fork's disco pings.** A lost direct path already shows as no
+direct path: the score carries the DERP penalty, and `auto` prefers a node with a direct one. A path that is lost
+altogether leaves the node in use unanswered, and the probes and the handshake signals above fail it. The disco pings
+answer whether a path to the node works, not whether the node forwards traffic, which the probes through it already
+show. Reporting them would be fork work with nothing for failover to gain, so the fork is not asked for them.
 
 ### Live, 2026-12-16
 
