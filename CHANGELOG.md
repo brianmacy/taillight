@@ -2,7 +2,7 @@
 
 What changed for users, newest first. Earlier versions are described in their release commits.
 
-## Unreleased
+## 0.1.9
 
 - *Quit Taillight*, ⌘Q, and *Quit* in the Dock or the app switcher stop Taillight, the tunnel included, and the Mac has its normal connection again, also with an
   exit node in use or the internet blocked. Opening Taillight again connects, if quitting is what disconnected it;
@@ -13,6 +13,14 @@ What changed for users, newest first. Earlier versions are described in their re
 - An exit node that stops working is left sooner while this Mac is busy (#37).
 - Other exit nodes are asked less often whether they reach the internet, and a node that can't be asked never counts
   as broken (#34).
+- The first connection to a device is made within about a second, rather than after 5 to 10 s, when the device hears
+  of this Mac a moment after this Mac hears of it, or before the connection to Tailscale's relays is up (fork #63, #65).
+- On a Mac whose firewall blocks all incoming connections, transfers from another device, and traffic that flows one
+  way only, such as a stream, no longer stop for several seconds (fork #67).
+- The fork's 0.8.0+brianmacy.38, and fixes to the tests.
+
+Known limit: on a direct route that drops large packets without saying so, a transfer can stand still while small
+packets still pass (fork #69).
 
 ## 0.1.8
 

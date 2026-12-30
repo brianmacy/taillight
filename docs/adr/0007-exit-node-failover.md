@@ -250,7 +250,8 @@ failing a node at once, and its waking the probes; a node just taken keeps its f
 | a node that stops forwarding | 6.0–6.6 s, median 6.1 s | 4.0–6.1 s, median 5.5 s (three runs 4.0 s, two 5.0 s) |
 | a node that goes away | 6.0 s every time | 4.0–6.5 s, median 6.0 s (one run 4.0 s) |
 
-So the tunnel's word sometimes saves a round, about 2 s, and never makes it slower; two rounds still decide most runs.
+So the tunnel's word sometimes saves a round, about 2 s, and the medians are no slower (one run with it took 6.5 s,
+where every run without it took 6.0 s); two rounds still decide most runs.
 A build from before f2f1f68 itself can't be measured: it doesn't build with the fork's .37 on its own, and the test
 measured from the wrong moment then.
 

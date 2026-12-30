@@ -125,13 +125,50 @@ fn packets_flow_both_ways(
     };
     assert_eq!(arrived, (peer_at, mac_at));
 
-    // macOS to the tailnet.
+    // macOS to the tailnet. One reply has to be enough: it is resent only to tell a lost packet, when a later one
+    // arrives, from one that the peer's reader never hears of, when none does.
     let reply = udp::build(mac_at, peer_at, b"reply").unwrap();
-    engine.packets_from_os(&[&reply]);
-    let (from, payload) = peer_runtime
-        .block_on(async { tokio::time::timeout(PATIENCE, socket.recv_from_bytes()).await })
-        .expect("macOS's packet reached the peer")
-        .unwrap();
+    let start = Instant::now();
+    let mut sent = 0;
+    let arrived = loop {
+        engine.packets_from_os(&[&reply]);
+        sent += 1;
+        let wait = if sent == 1 {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(1)
+        };
+        if let Ok(got) = peer_runtime
+            .block_on(async { tokio::time::timeout(wait, socket.recv_from_bytes()).await })
+        {
+            break Some(got.unwrap());
+        }
+        if start.elapsed() > PATIENCE {
+            break None;
+        }
+    };
+    let seen = || {
+        format!(
+            "{}; the engine dropped {:?}; {}",
+            what_the_engine_sees(engine),
+            engine
+                .runtime
+                .block_on(engine.shared.device.dropped_packets()),
+            what_the_peer_sees(peer_runtime, peer)
+        )
+    };
+    let Some((from, payload)) = arrived else {
+        panic!(
+            "none of {sent} replies from macOS reached the peer: {}",
+            seen()
+        );
+    };
+    assert_eq!(
+        sent,
+        1,
+        "macOS's first reply was lost; reply {sent} reached the peer: {}",
+        seen()
+    );
     assert_eq!((from, payload.as_ref()), (mac_at, &b"reply"[..]));
 }
 
