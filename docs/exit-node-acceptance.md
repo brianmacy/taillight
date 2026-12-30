@@ -36,7 +36,7 @@ it is known only from reading Go's code, that is said.
 | 15 | **No DNS leak** while an exit node is wanted | no query leaves outside the tunnel, except to a resolver on the bypass list | Tests: `nothing_leaks_while_an_exit_node_is_wanted`, `an_exit_node_takes_every_name`. No packet capture. An empty `exit_node_resolvers` takes the defaults: `no_exit_node_resolvers_take_the_defaults_while_an_exit_node_is_wanted` | Not measured | proven only in tests |
 | 16 | **No IPv6 leak** | `::/0` is in the tunnel with any exit node and under `block`, also through a node without IPv6 | Tests: `ipv6_default_route_enters_the_tunnel_with_any_exit_node`, `nothing_leaks_while_an_exit_node_is_wanted`, `missing_exit_node_still_keeps_traffic_in_the_tunnel` | IPv6 through the exit node (code reading, ADR 0004). Not measured | proven only in tests |
 | 17 | **Bypass list** | listed networks leave directly; nothing else does; `enforceRoutes` beats other interfaces' more specific routes | Tests: `exit_node_with_local_and_apple`, `subnet_routes_win_over_the_bypass_list`, `the_tailnet_wins_over_a_local_network`, `a_local_network_that_claims_the_internet_gets_only_private_ranges`, the bypass tests. Soak row (`route -n get 17.253.144.10`) not recorded | Only "allow LAN access"; no list | proven only in tests |
-| 18 | **MTU black holes** | TCP through the exit node completes on a path whose MTU is 1280 to 1400 and which drops ICMP | Only that the tunnel's MTU is 1280 (`addresses_routes_dns_and_mtu`) and that ICMP errors from beyond the tailnet are let in (ADR 0004). That is the setting, not the behaviour | MTU 1280 too. Not measured | untested |
+| 18 | **MTU black holes** | TCP through the exit node completes on a path whose MTU is 1280 to 1400 and which drops ICMP | That the tunnel's MTU is 1280 (`addresses_routes_dns_and_mtu`) and that ICMP errors from beyond the tailnet are let in (ADR 0004). The fork's `a_path_that_loses_large_datagrams_without_a_word`, to a tailnet peer and not through an exit node: with DERP a transfer completes through DERP; without it no session comes up (2026-12-30, see L8 on 0.1.10) | MTU 1280 too. Not measured | untested |
 | 19 | **Long soak**: memory and CPU | over 24 h with an exit node: memory grows less than 20 MB; idle CPU under 1% | Only short runs: build 36, 34–37 MB flat over downloads; build 51, 35 MB (ADR 0006). Not over hours | 80 MB and 72% CPU during the same download (build 36's comparison, a tailnet peer, not an exit node) | untested |
 | 20 | **Tunnel restart, connect at boot** | connected right after login, without a click | Live: build 77, 2026-12-18, logged in 14:44:12, tunnel serving 14:44:25, a peer direct 14:44:29 | Not measured | proven |
 | 21 | **`block` holds across a restart and a failed start** | default routes in the tunnel from the first packet, before sign-in and when the engine can't start | Tests in hold_back_test: `blocked_from_the_start_until_the_exit_node_is_turned_off`, `blocked_from_the_start_also_before_this_macs_addresses_are_known`, `a_failed_start_still_blocks_and_the_exit_node_can_be_turned_off` | Not measured | proven only in tests |
@@ -80,7 +80,7 @@ covers it.
 
 ## Live tests that need a yes
 
-Each one runs on the test Mac (Taillight 0.1.9) with two test exit nodes, A and B: Tailscale 1.106.6 in userspace mode, in
+Each one runs on a test Mac with the release under test and two test exit nodes, A and B: Tailscale 1.106.6 in userspace mode, in
 containers.
 
 Rules for all of them:
@@ -91,14 +91,14 @@ Rules for all of them:
 
 | | Test | Rows | What goes offline, how long | How it undoes itself | Recovery |
 |---|---|---|---|---|---|
-| L1 | Fail-over and fail-back again, on 0.1.9 and `.38`: `taillight exit-node A B`, a curl every 2 s, then cut A | 1, 2, 3, 10 | A forwards nothing for 90 s; this Mac's internet for up to 10 s | in A's container, one command: `iptables -I OUTPUT -j DROP; sleep 90; iptables -D OUTPUT -j DROP` | `taillight exit-node off` |
+| L1 | Fail-over and fail-back again, on the release under test: `taillight exit-node A B`, a curl every 2 s, then cut A | 1, 2, 3, 10 | A forwards nothing for 90 s; this Mac's internet for up to 10 s | in A's container, one command: `iptables -I OUTPUT -j DROP; sleep 90; iptables -D OUTPUT -j DROP` | `taillight exit-node off` |
 | L2 | Both nodes down, once with `block` and once with `direct` | 5, 6 | both containers forward nothing for 60 s; with `block`, this Mac's internet for those 60 s | the same one-command rule in each container, 60 s | `taillight exit-node off` |
 | L3 | Flapping: A cut 20 s, open 20 s, for 10 min | 7 | A half the time; this Mac's internet up to 4 s per fail-back | in A's container: `trap 'iptables -D OUTPUT -j DROP' EXIT; for i in $(seq 15); do iptables -I OUTPUT -j DROP; sleep 20; iptables -D OUTPUT -j DROP; sleep 20; done` | `taillight exit-node off` |
 | L4 | Control and DERP cut, open states killed, with the exit node set and `debug_log` on for path discovery (ADR 0007's way), 4 min. Closes the open case of row 8 or reproduces it | 8, 9, 10 | this Mac's connections to control and all DERP nodes, 4 min | a pf anchor loaded with its own unload timer started first: `(sleep 240; sudo pfctl -a taillight-cut -F all) &`. Needs sudo, so the user runs it | `sudo pfctl -a taillight-cut -F all` |
 | L5 | Sleep and wake, 5 times, with an exit node | 11 | everything while asleep | waking up | `taillight exit-node off` |
 | L6 | Wi-Fi off 20 s, on; then a hotspot and Ethernet, by hand | 12 | this Mac's network, 20 s each | `networksetup -setairportpower en0 off; sleep 20; networksetup -setairportpower en0 on` | `networksetup -setairportpower en0 on` |
 | L7 | Leak capture: browse through the exit node for 60 s while capturing on en0 | 14, 15, 16, 17 | nothing | `sudo tcpdump -i en0 -n -c 100000 'port 53 or ip6' & sleep 60; sudo kill %1`. Pass: port 53 only to bypass resolvers, no global IPv6 except the bypass list | none needed |
-| L8 | MTU black hole: in B's container, drop ICMP "fragmentation needed" and lower its egress MTU to 1300 for 5 min; download 50 MB through B | 18 | large transfers through B may stall, 5 min | one command that restores the rule and MTU after `sleep 300` | `taillight exit-node off` |
+| L8 | MTU black hole **between this Mac and the exit node**: on a router between them, or on the node's uplink, lower the MTU to 1300 and drop ICMP "fragmentation needed" and "packet too big" for 5 min. Check it first from the Mac: `ping -D -s 1272 NODE` (1300 bytes) is answered, `ping -D -s 1400 NODE` is not, and says nothing of a message too long. Then download 50 MB through the node, once with DERP reachable and once with it blocked. Pass on 0.1.10: with DERP the download completes, through DERP; without DERP no session is the known result (brianmacy/tailscale-rs#69) | 18 | large packets between the Mac and the node, 5 min | one command that restores the MTU and the rule after `sleep 300` | `taillight exit-node off` |
 | L9 | Throughput and latency through an exit node (#32): `package/measure-exit.sh DOWN_URL UP_URL PING_HOST` with the exit node on, then the same with Go's app and `io.tailscale.ipn.macsys.network-extension` as the fourth argument | 24, 25 | nothing; the network is busy for about 5 min | — | — |
 | L10 | Soak with an exit node, 24 h: the tunnel's memory and CPU every 5 min (`ps -o rss,%cpu`), read-only | 19 | nothing | the sampling loop ends after 24 h | — |
 | L11 | Update while connected, with an exit node, through `package/test-update.sh` | 22 | the tunnel for a few seconds | macOS restarts the new tunnel | `taillight exit-node off`; reinstall 0.1.6 from its disk image |
@@ -111,8 +111,57 @@ Notes on running them:
 - **Tests the user must run themselves:** L4 and L7 need sudo. L5, L6's hotspot and Ethernet steps, L12 and L13 need hands
   or the admin console.
 - **Installs:** L11 installs a build, which needs its own yes.
+- **L8 before 2026-12-30** lowered the exit node's way out to the internet. That hop can't black-hole the tunnel:
+  the packets through it are at most the tunnel's 1280 bytes. The hop that can is the one between the Mac and the
+  node, which carries those packets inside WireGuard, 1340 bytes over IPv4.
 - **Go's side of L9:** Tailscale's app was removed from the test Mac on 2026-12-18. Go's numbers on macOS would mean
   installing it again; otherwise they come from containers (next section).
+
+## What tests show of the live tests, offline (0.1.10)
+
+None of this touched a real network: it all ran in-process, on loopback. For each live test: what an automated test
+shows, what has been seen live, and what only a live run can show. **Shown by a test** is not **seen live**.
+
+The builds:
+- **Taillight** dda9ea8, on the fork's `.39` candidate (cc32a3ec): all 455 of Taillight's tests passed, 2026-12-30.
+- **Fork** 43a45697: the whole suite passed on macOS and on Linux arm64 (there without the relay test that needs Go),
+  2026-12-30. GitHub's runs on cc32a3ec, which holds 43a45697, ran the whole suite on macOS, Linux amd64 and Linux
+  arm64 and passed, 2026-12-30.
+
+Every test named below is in those builds and not ignored, so the runs above ran it.
+
+| | Rows | Shown by a test | Seen live | Only a live run can show |
+|---|---|---|---|---|
+| L1 | 1, 2, 3, 10 | Taillight: `an_exit_node_that_stops_forwarding_is_left_and_taken_back`, `an_exit_node_that_goes_away_is_left` (the whole engine against two exit nodes), `a_stale_netmap_does_not_fail_a_working_node`. Pass | Builds 59 to 77, 2026-12-16 to 12-18 (rows 1, 2, 3 and 10). Not since | The times through macOS's network stack and real exit nodes |
+| L2 | 5, 6 | Taillight: `both_exit_nodes_down_blocks_and_recovers`, `both_exit_nodes_down_goes_direct_and_recovers`. Pass | No: only one broken node (row 4) | That nothing leaves outside the tunnel under `block` |
+| L3 | 7 | Taillight: `a_flapping_node_is_taken_back_ever_more_rarely`, 30 min simulated. Pass | No | Real timings |
+| L4 | 8, 9, 10 | Taillight: `the_tailnet_keeps_working_while_control_is_cut_off` (70 s). Fork: `a_direct_path_outlives_derp` (40 s); `a_quiet_peer_is_reached_directly_after_derp_went`: DERP cut, the peer quiet for 60, 60 and 90 s, longer than the 45 s after which its path search stops, and answered directly each time. Pass. Neither reproduces row 8's open case | Builds 68, 74 and 77, 2026-12-17 and 12-18, with row 8's open case | A firewall that kills open states, real control, the Mac's own firewall, and row 8's open case |
+| L5 | 11 | Taillight: `misses_do_not_count_while_asleep_nor_just_after_waking`. Pass | No | All of sleeping and waking |
+| L6 | 12 | Taillight: `misses_do_not_count_without_a_network_nor_just_after_it_changes`, the routes tests. Pass | No | Real changes of network |
+| L7 | 14 to 17 | Taillight: `nothing_leaks_while_an_exit_node_is_wanted`, `an_exit_node_takes_every_name`, `ipv6_default_route_enters_the_tunnel_with_any_exit_node`. Pass. They show what Taillight asks macOS for, not what macOS does | No | The capture: whether apps bound to the Wi-Fi or Ethernet interface, mDNSResponder or IPv6 go around the routes |
+| L8 | 18 | Fork: `a_path_that_loses_large_datagrams_without_a_word`. Pass, with the black hole still there without DERP (below) | No | The same through macOS's TCP and a real hop |
+| L9 | 24, 25 | None on macOS | No: row 27 is a tailnet peer, not an exit node | All of it |
+| L10 | 19 | None | No: short runs only (row 19) | All of it: 24 hours on macOS |
+| L11 | 22 | Taillight: the `updates` crate's tests, `an_update_says_what_it_does_to_the_exit_node`. Pass | No | The install itself |
+| L12 | 23 | Taillight: `sign_in_follows_control`, `only_what_control_said_stops_signing_in`. Pass | No | The admin console's expiry |
+
+L13 to L15, the captive portal, are tracked in #39: they need a network with a real portal.
+
+### L8 on 0.1.10
+
+The fork's test runs a direct path over a hop that loses every datagram larger than its MTU without a word, as where
+ICMP is dropped. On `.39` it finds:
+- MTU 1400: everything goes directly.
+- 1300 with DERP: pings fit, but the padded pings, as large as a full tunnel packet, go unanswered, so the direct path
+  is left for DERP, and 1 MiB arrives through DERP. Before `.39` it never arrived, as the path answered pings.
+- 1360 with DERP: the post-quantum handshake's 1376-byte initiation doesn't fit. The session comes up through DERP,
+  and then the path is direct, as full packets fit.
+- 1300 or 1360 **without DERP: no session at all.** The test prints that and doesn't check it.
+
+So on 0.1.10 a transfer no longer stands still while pings pass, but such a hop still costs the direct path: traffic
+goes through DERP, and without DERP the peer can't be reached. Over IPv4 the fork's sockets allow fragments, so a hop
+that splits datagrams and lets the fragments through carries the traffic directly. Where fragments are dropped, or over
+IPv6, it is as above. A direct path for small packets is brianmacy/tailscale-rs#69.
 
 ## What depends on the coming fork tag
 
