@@ -15,6 +15,10 @@ pub const MAGIC_DNS_V6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0
 /// The DNS port.
 pub const PORT: u16 = 53;
 
+/// The domain of the tailnets on Tailscale's own control server. Control may stop sending a route for it to a node
+/// of capability version 154 or later (#43), and then Taillight routes it itself: [`TailnetDns::with_ts_net_route`].
+pub const TS_NET: &str = "ts.net";
+
 /// A DNS resolver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolver {
@@ -70,6 +74,10 @@ pub fn reverse_zones() -> Vec<String> {
         .collect();
     zones.push("0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa".into());
     zones
+}
+
+fn is_magic_dns_address(address: IpAddr) -> bool {
+    address == IpAddr::V4(MAGIC_DNS_V4) || address == IpAddr::V6(MAGIC_DNS_V6)
 }
 
 fn normalize(name: &str) -> String {
@@ -134,6 +142,41 @@ impl TailnetDns {
             match_domains,
             search_domains,
         })
+    }
+
+    /// Whether `ts.net` is to be asked here, with the network's own resolvers for the names MagicDNS doesn't know,
+    /// as Go's `needsTSNetSplitRoute` decides (tailscale/tailscale af91a8820): MagicDNS is on, the tailnet doesn't
+    /// take every name, control sent no route for `ts.net` itself, and a domain that MagicDNS answers for alone lies
+    /// under `ts.net` without being it. So names of devices shared from other tailnets, `device.other.ts.net`, come
+    /// to MagicDNS without a route for each tailnet. A tailnet of another control server, whose domain is elsewhere,
+    /// leaves `ts.net` alone.
+    pub fn needs_ts_net_route(&self) -> bool {
+        self.magic_dns
+            && self.resolvers.is_empty()
+            && !self.unusable
+            && !self.routes.keys().any(|domain| normalize(domain) == TS_NET)
+            && self
+                .magic_domains()
+                .iter()
+                .any(|domain| domain != TS_NET && in_domain(domain, TS_NET))
+    }
+
+    /// With `ts.net` routed to `network`, the resolvers of the network the Mac is on, where
+    /// [`Self::needs_ts_net_route`]. MagicDNS's own addresses among them are left out, so that a query never comes
+    /// back to it. Without any other, `ts.net` is left out too, as Go does.
+    pub fn with_ts_net_route(mut self, network: &[SocketAddr]) -> Self {
+        if !self.needs_ts_net_route() {
+            return self;
+        }
+        let resolvers: Vec<Resolver> = network
+            .iter()
+            .filter(|at| !is_magic_dns_address(at.ip()))
+            .map(|at| Resolver::Plain(*at))
+            .collect();
+        if !resolvers.is_empty() {
+            self.routes.insert(TS_NET.into(), resolvers);
+        }
+        self
     }
 
     /// Whether `name` is that of a resolver asked over HTTPS whose address is not known: it can't be asked
@@ -326,5 +369,128 @@ mod tests {
             ..tailnet()
         };
         assert_eq!(off.magic_domains(), ["example.ts.net"]);
+    }
+
+    fn lan() -> [SocketAddr; 2] {
+        [
+            "192.168.1.1:53".parse().unwrap(),
+            "[fd00::1]:53".parse().unwrap(),
+        ]
+    }
+
+    fn routed_to_lan(dns: &TailnetDns) -> bool {
+        dns.routes
+            .get(TS_NET)
+            .is_some_and(|resolvers| *resolvers == lan().map(Resolver::Plain).to_vec())
+    }
+
+    #[test]
+    fn ts_net_goes_to_the_networks_resolvers_where_control_sends_no_route_for_it() {
+        let dns = tailnet().with_ts_net_route(&lan());
+        assert!(routed_to_lan(&dns));
+        let settings = dns.settings(false, &QUAD9).unwrap();
+        assert!(settings.match_domains.contains(&TS_NET.into()));
+        // A shared device's name comes to MagicDNS, which knows it; an unknown one goes to the network; the
+        // tailnet's own names stay MagicDNS's.
+        assert_eq!(
+            dns.upstream("unknown.ts.net", false, &[]),
+            Upstream::Resolvers(&lan().map(Resolver::Plain))
+        );
+        assert_eq!(
+            dns.upstream("device.other.ts.net.", false, &[]),
+            Upstream::Resolvers(&lan().map(Resolver::Plain))
+        );
+        assert!(dns.magic_domains().contains(&"example.ts.net".into()));
+        assert!(!dns.magic_domains().contains(&TS_NET.into()));
+        // Everything else is as it was.
+        assert_eq!(
+            dns.upstream("host.lab.corp.example", false, &[]),
+            Upstream::Resolvers(&[resolver("10.9.0.53:53")])
+        );
+    }
+
+    #[test]
+    fn controls_routes_win_over_ours() {
+        for (domain, resolvers) in [
+            ("ts.net.", vec![resolver("199.247.155.53:53")]),
+            ("TS.NET", vec![]),
+        ] {
+            let mut dns = tailnet();
+            dns.routes.insert(domain.into(), resolvers.clone());
+            assert!(!dns.needs_ts_net_route());
+            assert_eq!(dns.clone().with_ts_net_route(&lan()), dns);
+        }
+        // A more specific route keeps its own resolvers beside ours.
+        let mut dns = tailnet();
+        dns.routes
+            .insert("other.ts.net".into(), vec![resolver("10.0.0.53:53")]);
+        let dns = dns.with_ts_net_route(&lan());
+        assert!(routed_to_lan(&dns));
+        assert_eq!(
+            dns.upstream("device.other.ts.net", false, &[]),
+            Upstream::Resolvers(&[resolver("10.0.0.53:53")])
+        );
+    }
+
+    #[test]
+    fn ts_net_is_left_alone_unless_a_domain_of_magic_dns_lies_under_it() {
+        for domains in [
+            vec!["tailnet.example.com"],
+            vec!["notts.net"],
+            vec!["ts.net"],
+            vec!["example.ts.net.org"],
+        ] {
+            let dns = TailnetDns {
+                magic_dns: true,
+                search_domains: domains.iter().map(|d| d.to_string()).collect(),
+                ..TailnetDns::default()
+            };
+            assert!(!dns.needs_ts_net_route(), "{domains:?}");
+            assert_eq!(dns.clone().with_ts_net_route(&lan()), dns, "{domains:?}");
+        }
+        let dns = TailnetDns {
+            magic_dns: true,
+            search_domains: vec!["Example.TS.NET.".into()],
+            ..TailnetDns::default()
+        };
+        assert!(dns.needs_ts_net_route());
+    }
+
+    #[test]
+    fn ts_net_is_left_alone_without_magic_dns_or_where_the_tailnet_takes_every_name() {
+        let off = TailnetDns {
+            magic_dns: false,
+            ..tailnet()
+        };
+        let all = TailnetDns {
+            resolvers: vec![resolver("10.0.0.53:53")],
+            ..tailnet()
+        };
+        let unusable = TailnetDns {
+            unusable: true,
+            ..tailnet()
+        };
+        for dns in [off, all, unusable] {
+            assert_eq!(dns.clone().with_ts_net_route(&lan()), dns);
+        }
+    }
+
+    #[test]
+    fn without_resolvers_of_the_network_ts_net_is_left_out() {
+        let magic: Vec<SocketAddr> = vec![
+            SocketAddr::new(MAGIC_DNS_V4.into(), PORT),
+            SocketAddr::new(MAGIC_DNS_V6.into(), PORT),
+        ];
+        for network in [vec![], magic.clone()] {
+            let dns = tailnet().with_ts_net_route(&network);
+            assert_eq!(dns, tailnet());
+            let settings = dns.settings(false, &QUAD9).unwrap();
+            assert!(!settings.match_domains.contains(&TS_NET.into()));
+        }
+        // MagicDNS's own address is never asked, beside another.
+        let mut network = magic;
+        network.push(lan()[0]);
+        let dns = tailnet().with_ts_net_route(&network);
+        assert_eq!(dns.routes[TS_NET], [Resolver::Plain(lan()[0])]);
     }
 }

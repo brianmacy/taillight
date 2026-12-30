@@ -174,7 +174,9 @@ beginning. Files are taken inside the tunnel, on its own TCP/IP stack, so no por
 firewall set to block all incoming connections. They wait there until the menu bar app moves them to the folder; half a minute after the app is gone, no more are taken. A file may have up to 100 GiB, and 10 GiB of the disk stay free. On a disk with less free than that, 256 MiB of files may wait at a time, down to 2 GiB free. One device, known by its node key, has at most 8 connections at once over IPv4 and IPv6 together, of 32, and a file that comes slower than 256 KiB a minute is given up.
 
 **DNS.** With `dns on`, macOS asks `100.100.100.100`, over UDP or TCP, for the tailnet's names, its split-DNS domains and its reverse zones; other
-names stay with the Mac's own resolvers. While an exit node is on, or when the tailnet overrides local DNS, every name is asked
+names stay with the Mac's own resolvers. Where the tailnet's domain is under `ts.net` and control sends no route for `ts.net`
+itself, `ts.net` is asked there too, so that devices shared from other tailnets resolve; a name under it that MagicDNS doesn't
+know goes on to the network's own resolvers. While an exit node is on, or when the tailnet overrides local DNS, every name is asked
 there and goes where the traffic goes: through the exit node to `exit_node_resolvers` (Quad9 by default) unless the tailnet names
 resolvers. Resolvers given as `https://` addresses, such as NextDNS and Cloudflare, are asked over HTTPS; their own address comes
 from the tailnet or from `exit_node_resolvers`. Resolvers over TLS (`tls://`) are skipped, and the menu says so when none is left.

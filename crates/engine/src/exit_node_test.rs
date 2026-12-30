@@ -50,6 +50,8 @@ struct Mac {
     settings: Mutex<Option<TunnelSettings>>,
     /// The network's DNS server, as the captive portal check finds it: one that never answers, as a portal's may not.
     silent_resolver: std::net::UdpSocket,
+    /// Another DNS server for the same network, given instead while set.
+    other_resolver: Mutex<Option<SocketAddr>>,
 }
 
 impl Os for Mac {
@@ -68,6 +70,9 @@ impl Os for Mac {
 
     /// A network of its own: with none, the engine takes this Mac to be offline and counts no missed probe.
     fn network_resolvers(&self) -> Vec<SocketAddr> {
+        if let Some(other) = *self.other_resolver.lock().unwrap() {
+            return vec![other];
+        }
         self.silent_resolver.local_addr().into_iter().collect()
     }
 
@@ -330,6 +335,7 @@ fn setup_once(when_no_exit_node: &str) -> Option<Setup> {
         to_mac: Mutex::new(to_mac),
         settings: Mutex::new(None),
         silent_resolver: std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+        other_resolver: Mutex::new(None),
     });
     let settings = format!(
         "exit_nodes: [\"100.64.0.2\", \"100.64.0.3\"]\nwhen_no_exit_node: {when_no_exit_node}\n\
@@ -677,6 +683,70 @@ fn window_goes_direct() {
     ));
     assert_eq!(setup.status().portal_window_left, None);
     setup.engine.wake();
+    setup.engine.stop();
+}
+
+/// The network watch also fires when only a network's DNS servers change (#43). That is no change of network: with the
+/// same networks and another DNS server, refreshes neither restart the time to settle nor touch the portal's state, so
+/// an open window stays as it was.
+#[test]
+fn other_dns_servers_on_the_same_networks_are_no_change_of_network() {
+    with_watchdog(other_dns_servers);
+}
+
+fn other_dns_servers() {
+    let setup = setup("block");
+    setup.until("through the first node", PATIENCE, |s, reached| {
+        reached && s.carried(0) > 0
+    });
+    for node in &setup.nodes {
+        node.forwarding.store(false, Ordering::Relaxed);
+    }
+    setup.until("blocking", PATIENCE, |s, reached| {
+        !reached && s.status().blocking
+    });
+    assert_eq!(
+        setup.ask(&Request::PortalWindow { open: true }),
+        Response::Ok
+    );
+    let start = Instant::now();
+    while setup.mac.default_routes_in_tunnel() {
+        assert!(start.elapsed() < PATIENCE, "the window didn't go direct");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let state = |engine: &crate::Engine| {
+        (
+            lock(&engine.shared.rest).unsettled_at,
+            lock(&engine.shared.portal).began(),
+        )
+    };
+    let before = setup.engine.on_engine(state);
+    let refreshed = setup
+        .engine
+        .on_engine(|engine| *engine.shared.refreshed.borrow());
+
+    *setup.mac.other_resolver.lock().unwrap() = Some("127.0.0.1:9".parse().unwrap());
+    for _ in 0..3 {
+        setup
+            .engine
+            .on_engine(|engine| engine.shared.refresh.notify_one());
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let start = Instant::now();
+    while setup
+        .engine
+        .on_engine(|engine| *engine.shared.refreshed.borrow())
+        < refreshed + 2
+    {
+        assert!(start.elapsed() < PATIENCE, "no refresh came");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(setup.engine.on_engine(state), before);
+    assert!(
+        setup.status().portal_window_left.is_some(),
+        "the window ended"
+    );
+    assert!(!setup.mac.default_routes_in_tunnel());
     setup.engine.stop();
 }
 

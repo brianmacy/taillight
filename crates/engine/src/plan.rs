@@ -1,6 +1,6 @@
 //! What the engine should do, worked out from the peers, the settings and the Mac's networks. No I/O.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::failover::Choice;
 
@@ -98,6 +98,22 @@ pub fn magic_dns_records(tailnet_dns: &TailnetDns, me: &Device, peers: &[Peer]) 
         }
     }
     records
+}
+
+/// The tailnet's DNS as Taillight uses it: with `ts.net` routed to the network's own resolvers where control sends no
+/// route for it (#43, [`TailnetDns::with_ts_net_route`]), but only while Taillight's DNS is in use and no exit node takes
+/// the default routes. Through an exit node every name goes to its resolvers, `*.ts.net` too, and none to the
+/// network's outside the tunnel. `network_resolvers` is read only when it is needed.
+pub fn tailnet_dns_in_use(
+    tailnet_dns: TailnetDns,
+    settings: &Settings,
+    choice: &Choice,
+    network_resolvers: impl FnOnce() -> Vec<SocketAddr>,
+) -> TailnetDns {
+    if !settings.accept_dns || choice.default_routes || !tailnet_dns.needs_ts_net_route() {
+        return tailnet_dns;
+    }
+    tailnet_dns.with_ts_net_route(&network_resolvers())
 }
 
 /// Works out the route preferences and the tunnel's settings.
@@ -570,5 +586,74 @@ pub(crate) mod tests {
         let status = status(State::Running, None, &peers(), None);
         let names: Vec<_> = status.peers.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["mini", "phone", "Pi"]);
+    }
+
+    /// What a refresh does with `ts.net` (#43): the tailnet's DNS as it is used, and the match domains macOS is told.
+    fn ts_net(settings: &Settings, network: &[SocketAddr]) -> (TailnetDns, Option<Vec<String>>) {
+        let tailnet = TailnetDns {
+            magic_dns: true,
+            search_domains: vec!["example.ts.net".into()],
+            ..TailnetDns::default()
+        };
+        let choice = Failover::default().choose(
+            &settings.wanted_exit_nodes(),
+            &exit_peers(&peers()),
+            true,
+            std::time::Instant::now(),
+        );
+        let dns = tailnet_dns_in_use(tailnet, settings, &choice, || network.to_vec());
+        let plan = super::plan(settings, &choice, ME, &peers(), &[], &dns);
+        (dns, plan.tunnel.dns.map(|d| d.match_domains))
+    }
+
+    fn lan() -> Vec<SocketAddr> {
+        vec!["192.168.1.1:53".parse().unwrap()]
+    }
+
+    #[test]
+    fn ts_net_is_routed_to_the_network_only_without_an_exit_node() {
+        let (dns, domains) = ts_net(&settings("", true), &lan());
+        assert!(dns.routes.contains_key("ts.net"));
+        assert!(domains.unwrap().contains(&"ts.net".into()));
+        // An exit node in use, or wanted and none healthy under `block`: every name goes into the tunnel.
+        for wanted in ["mini", "gone"] {
+            let (dns, domains) = ts_net(&settings(wanted, true), &lan());
+            assert!(!dns.routes.contains_key("ts.net"), "{wanted}");
+            assert_eq!(domains.unwrap()[0], "", "{wanted}");
+        }
+        // Wanted, none healthy, and `direct`: traffic leaves directly, and so may this.
+        let direct = Settings {
+            when_no_exit_node: WhenNoExitNode::Direct,
+            ..settings("gone", true)
+        };
+        assert!(ts_net(&direct, &lan()).0.routes.contains_key("ts.net"));
+    }
+
+    #[test]
+    fn ts_net_is_left_alone_without_taillights_dns() {
+        let off = Settings {
+            accept_dns: false,
+            ..settings("", true)
+        };
+        let (dns, domains) = ts_net(&off, &lan());
+        assert!(!dns.routes.contains_key("ts.net"));
+        assert_eq!(domains, None);
+    }
+
+    #[test]
+    fn ts_net_follows_the_networks_resolvers() {
+        let has = |network: &[SocketAddr]| {
+            let (dns, domains) = ts_net(&settings("", true), network);
+            let domains = domains.unwrap();
+            assert_eq!(
+                dns.routes.contains_key("ts.net"),
+                domains.contains(&"ts.net".into())
+            );
+            assert!(domains.contains(&"example.ts.net".into()));
+            domains.contains(&"ts.net".into())
+        };
+        assert!(has(&lan()));
+        assert!(!has(&[]), "a network without DNS servers leaves ts.net out");
+        assert!(has(&lan()), "and one with them puts it back");
     }
 }

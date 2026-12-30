@@ -145,8 +145,9 @@ pub trait Os: Send + Sync + 'static {
     fn secrets(&self) -> Option<Box<dyn Secrets>> {
         None
     }
-    /// The DNS servers of the network the Mac is on, not the tunnel's, for the captive portal check (ADR 0013), with
-    /// their port. Empty if they can't be told, and then nothing is checked.
+    /// The DNS servers of the network the Mac is on, not the tunnel's, with their port: for the captive portal check
+    /// (ADR 0013), and for names under `ts.net` that MagicDNS doesn't know (#43). Empty if they can't be told, and then
+    /// nothing is checked, and `ts.net` is left to control's routes.
     fn network_resolvers(&self) -> Vec<SocketAddr> {
         Vec::new()
     }
@@ -2254,6 +2255,9 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         )
     };
     *lock(&shared.subnet_routes) = Arc::new(plan::used_subnet_routes(&peers));
+    let tailnet_dns = plan::tailnet_dns_in_use(tailnet_dns, &settings, &choice, || {
+        shared.os.network_resolvers()
+    });
     let plan = plan::plan(
         &settings,
         &choice,
