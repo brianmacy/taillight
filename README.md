@@ -163,7 +163,8 @@ addresses until it is signed in again. Taillight then stays *Connecting…* and 
 **Devices without an address.** Control may give a device no IPv4 or no IPv6 address. The menu, the CLI and MagicDNS then
 show only the address it has, and `-` for one with none; none is made up. A device without IPv4 can't be pinged or
 measured as an exit node, since both go over IPv4. A path through a peer relay shows as `peer relay` with the relay's
-address, as Tailscale's own `PeerRelay`. Taildrop to a device without IPv4 goes to its IPv6 address at the PeerAPI's
+address, as Tailscale's own `PeerRelay`. A direct path that takes small packets only, as behind PPPoE or another VPN, shows as `direct (small
+packets)`: it stays direct, with what goes to the device kept small. Taildrop to a device without IPv4 goes to its IPv6 address at the PeerAPI's
 IPv4 port, as a Taillight node has one port for both; a node of Tailscale's own app may have another for IPv6.
 
 **Taildrop.** While the menu bar app runs and Taillight is connected, your own devices can send files to this Mac: they land

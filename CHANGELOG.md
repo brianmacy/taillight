@@ -2,12 +2,21 @@
 
 What changed for users, newest first. Earlier versions are described in their release commits.
 
-## Unreleased
+## 0.1.10
 
-- `taillight status` shows a peer whose direct path takes small packets only, as behind PPPoE or another VPN, as
-  "direct (small packets)": it stays direct, with what goes to it kept small, instead of going through a relay. The
-  status message has a new `small_packets` field for it, which an older app ignores and an older tunnel doesn't send.
+- On a direct route that drops large packets without saying so, as behind PPPoE, another VPN or a tunnel that lowers
+  the MTU, a transfer no longer stands still while small packets still pass: the route stays direct, with what goes
+  to that device kept small, rather than going through a relay (fork #69). `taillight status` shows such a device as
+  "direct (small packets)". The status message has a new `small_packets` field for it, which an older app ignores and
+  an older tunnel doesn't send.
+- Devices shared from other tailnets resolve by name: where the tailnet's domain is under `ts.net` and Tailscale's
+  server sends no route for `ts.net` itself, names under it go to MagicDNS, and those it doesn't know to the network's
+  own resolvers, as Tailscale's own client does (#43).
+- Stopping the tunnel no longer logs errors while its connections close (fork #71).
 - The fork's 0.8.0+brianmacy.39.
+
+Known limit: where even the handshake's first packet doesn't fit on the direct route and Tailscale's relays can't be
+reached, no connection to the device comes up (fork #69).
 
 ## 0.1.9
 
