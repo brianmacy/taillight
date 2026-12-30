@@ -1412,4 +1412,109 @@ mod tests {
         ));
         assert_eq!(read(&asking.await.unwrap().unwrap()).2, RCODE::NameError);
     }
+
+    /// A resolver of the network on this machine for `ts.net` (#43): `found.ts.net` gets two addresses, any other
+    /// name NXDOMAIN. Returns its address, and the replies it sent, in order.
+    async fn network_resolver() -> (SocketAddr, Arc<Mutex<Vec<Vec<u8>>>>) {
+        let resolver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = resolver.local_addr().unwrap();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let replies = sent.clone();
+        tokio::spawn(async move {
+            let mut buffer = vec![0; 512];
+            loop {
+                let (length, from) = resolver.recv_from(&mut buffer).await.unwrap();
+                let query = Packet::parse(&buffer[..length]).unwrap();
+                let mut reply = Packet::new_reply(query.id());
+                reply.set_flags(PacketFlag::RECURSION_AVAILABLE);
+                reply.questions = query.questions.clone();
+                let qname = query.questions[0].qname.clone();
+                if qname.to_string() == "found.ts.net" {
+                    for address in [[192, 0, 2, 7], [192, 0, 2, 8]] {
+                        reply.answers.push(simple_dns::ResourceRecord::new(
+                            qname.clone(),
+                            CLASS::IN,
+                            60,
+                            simple_dns::rdata::RData::A(Ipv4Addr::from(address).into()),
+                        ));
+                    }
+                } else {
+                    *reply.rcode_mut() = RCODE::NameError;
+                }
+                let reply = reply.build_bytes_vec().unwrap();
+                lock(&replies).push(reply.clone());
+                resolver.send_to(&reply, from).await.unwrap();
+            }
+        });
+        (at, sent)
+    }
+
+    /// With `ts.net` routed to the network's resolver: a shared device's name is MagicDNS's, the tailnet's own
+    /// unknown names stay NXDOMAIN without being forwarded, and any other name under `ts.net` gets the resolver's
+    /// answer whole, NXDOMAIN too.
+    #[tokio::test]
+    async fn names_under_ts_net_that_magic_dns_does_not_know_go_to_the_network() {
+        let (at, sent) = network_resolver().await;
+        let tailnet = magic().with_ts_net_route(&[at]);
+        let mut view = view(tailnet, Routes::default());
+        view.records
+            .add("device.other.ts.net", "100.64.0.9".parse().unwrap());
+        let dns = Dns::default();
+        dns.set_view(view);
+        let ask = |name: &str| {
+            let query = query(name);
+            let dns = &dns;
+            async move { dns.answer(&no_tunnel, &query, false).await.unwrap() }
+        };
+
+        let shared = ask("device.other.ts.net").await;
+        assert_eq!(Packet::parse(&shared).unwrap().answers.len(), 1);
+        let own = ask("nobody.example.ts.net").await;
+        assert_eq!(Packet::parse(&own).unwrap().rcode(), RCODE::NameError);
+        assert!(lock(&sent).is_empty(), "MagicDNS answered both itself");
+
+        let found = ask("found.ts.net").await;
+        let missing = ask("missing.other.ts.net").await;
+        let sent = lock(&sent).clone();
+        assert_eq!(
+            sent,
+            [found.clone(), missing.clone()],
+            "the answers come back whole"
+        );
+        assert_eq!(Packet::parse(&found).unwrap().answers.len(), 2);
+        assert_eq!(Packet::parse(&missing).unwrap().rcode(), RCODE::NameError);
+    }
+
+    /// A network resolver for `ts.net` that doesn't answer gives SERVFAIL, in the time any other route's resolver
+    /// that doesn't answer takes.
+    #[tokio::test]
+    async fn a_network_resolver_that_does_not_answer_gives_servfail_in_the_usual_time() {
+        let dead = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = dead.local_addr().unwrap();
+        let tailnet = TailnetDns {
+            routes: BTreeMap::from([("corp.example".into(), vec![Resolver::Plain(at)])]),
+            ..magic()
+        }
+        .with_ts_net_route(&[at]);
+        let dns = Dns::default();
+        dns.set_view(view(tailnet, Routes::default()));
+        let timed = |name: &str| {
+            let query = query(name);
+            let dns = &dns;
+            async move {
+                let start = Instant::now();
+                let reply = dns.answer(&no_tunnel, &query, false).await.unwrap();
+                (Packet::parse(&reply).unwrap().rcode(), start.elapsed())
+            }
+        };
+        let ((ts_net, ts_net_took), (corp, corp_took)) =
+            tokio::join!(timed("unknown.ts.net"), timed("host.corp.example"));
+        assert_eq!((ts_net, corp), (RCODE::ServerFailure, RCODE::ServerFailure));
+        for took in [ts_net_took, corp_took] {
+            assert!(
+                took >= TIMEOUT && took < TIMEOUT + Duration::from_secs(1),
+                "{took:?}"
+            );
+        }
+    }
 }

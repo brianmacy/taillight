@@ -67,7 +67,8 @@ impl Drop for NetworkWatch {
     }
 }
 
-/// Calls `changed` on a queue of its own whenever an interface's addresses or link, or the primary network, change.
+/// Calls `changed` on a queue of its own whenever an interface's addresses or link, the primary network, or a network's
+/// DNS servers change.
 /// Several changes at once may call it several times. `None` if SystemConfiguration refuses.
 pub fn watch(changed: impl Fn() + Send + Sync + 'static) -> Option<NetworkWatch> {
     unsafe extern "C" fn callout(_: *const c_void, _: *const c_void, info: *mut c_void) {
@@ -97,9 +98,14 @@ pub fn watch(changed: impl Fn() + Send + Sync + 'static) -> Option<NetworkWatch>
     };
     // SAFETY: returned retained (a Create function).
     let store = unsafe { CFRetained::from_raw(store) };
-    let keys =
-        ["State:/Network/Global/IPv4", "State:/Network/Global/IPv6"].map(CFString::from_static_str);
+    let keys = [
+        "State:/Network/Global/IPv4",
+        "State:/Network/Global/IPv6",
+        "State:/Network/Global/DNS",
+    ]
+    .map(CFString::from_static_str);
     let patterns = [
+        "State:/Network/Service/[^/]+/DNS",
         "State:/Network/Interface/[^/]+/IPv4",
         "State:/Network/Interface/[^/]+/IPv6",
         "State:/Network/Interface/[^/]+/Link",
