@@ -123,10 +123,8 @@ None of this touched a real network: it all ran in-process, on loopback. For eac
 shows, what has been seen live, and what only a live run can show. **Shown by a test** is not **seen live**.
 
 The builds:
-- **Taillight** 0.1.10, on the fork's `.39` (next-39 at 3027266c): all 467 of Taillight's tests passed, 2026-12-30.
-- **Fork** 43a45697: the whole suite passed on macOS and on Linux arm64 (there without the relay test that needs Go),
-  2026-12-30. GitHub's runs on cc32a3ec, which holds 43a45697, ran the whole suite on macOS, Linux amd64 and Linux
-  arm64 and passed, 2026-12-30.
+- **Taillight** 0.1.10, on the fork's `.39` (dc003117): all 467 of Taillight's tests passed, 2026-12-30.
+- **Fork** dc003117, the commit `.39` is tagged on: GitHub's run with the tag is to follow.
 
 Every test named below is in those builds and not ignored, so the runs above ran it.
 

@@ -13,6 +13,8 @@ What changed for users, newest first. Earlier versions are described in their re
   server sends no route for `ts.net` itself, names under it go to MagicDNS, and those it doesn't know to the network's
   own resolvers, as Tailscale's own client does (#43).
 - Stopping the tunnel no longer logs errors while its connections close (fork #71).
+- A stopped tunnel no longer keeps part of its memory until Taillight quits. The tunnel starts anew for each
+  connection, so this used to add up over a long session.
 - The fork's 0.8.0+brianmacy.39.
 
 Known limit: where even the handshake's first packet doesn't fit on the direct route and Tailscale's relays can't be
