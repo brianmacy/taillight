@@ -4,6 +4,9 @@ What changed for users, newest first. Earlier versions are described in their re
 
 ## Unreleased
 
+- `taillight status` shows a peer whose direct path takes small packets only, as behind PPPoE or another VPN, as
+  "direct (small packets)": it stays direct, with what goes to it kept small, instead of going through a relay. The
+  status message has a new `small_packets` field for it, which an older app ignores and an older tunnel doesn't send.
 - The fork's 0.8.0+brianmacy.39.
 
 ## 0.1.9

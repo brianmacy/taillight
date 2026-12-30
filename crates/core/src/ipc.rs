@@ -536,6 +536,10 @@ pub struct Device {
     /// tailnet does: it may not send files.
     #[serde(default)]
     pub unsigned_peer_api_only: bool,
+    /// Whether its direct path, `cur_addr`, takes small packets only, so that what goes to it is kept small
+    /// (tailscale-rs fork #69). Absent, as from an older tunnel, it means full size; an older app ignores it.
+    #[serde(default)]
+    pub small_packets: bool,
 }
 
 impl Device {
@@ -604,6 +608,7 @@ impl Default for Device {
             tagged: false,
             peerapi_port: None,
             unsigned_peer_api_only: false,
+            small_packets: false,
         }
     }
 }
@@ -840,6 +845,7 @@ mod tests {
             tagged: false,
             peerapi_port: Some(41000),
             unsigned_peer_api_only: false,
+            small_packets: false,
         }
     }
 
@@ -1146,6 +1152,39 @@ mod tests {
             let bytes = answer(&question, &Response::Status(Box::new(status)));
             assert!(old::decode::<old::Response>(&bytes).is_ok(), "{state:?}");
         }
+    }
+
+    /// A peer whose direct path takes small packets only (fork #69): the previous version's app reads the answer and
+    /// leaves the new field, and what a tunnel of the previous version sends, without it, reads as full size.
+    #[test]
+    fn small_packets_is_new_and_optional() {
+        use previous::ipc as old;
+        let question = old::encode(&old::Request::Status);
+        let mut status = full_status();
+        status.peers[0].cur_addr = "198.51.100.7:41641".into();
+        status.peers[0].small_packets = true;
+        let bytes = answer(&question, &Response::Status(Box::new(status)));
+        assert!(String::from_utf8_lossy(&bytes).contains("\"small_packets\":true"));
+        let Ok(old::Response::Status(read)) = old::decode(&bytes) else {
+            panic!("{:?}", old::decode::<old::Response>(&bytes))
+        };
+        assert_eq!(read.peers[0].name, "mini");
+        assert_eq!(read.peers[0].cur_addr, "198.51.100.7:41641");
+
+        let from_old = old::Response::Status(Box::new(old::Status {
+            state: old::State::Running,
+            peers: vec![old::Device {
+                name: "mini".into(),
+                cur_addr: "198.51.100.7:41641".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        let Response::Status(read) = decode::<Response>(&old::encode(&from_old)).unwrap() else {
+            panic!("no status")
+        };
+        assert_eq!(read.peers[0].cur_addr, "198.51.100.7:41641");
+        assert!(!read.peers[0].small_packets);
     }
 
     #[test]
