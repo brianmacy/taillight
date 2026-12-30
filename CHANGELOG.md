@@ -2,6 +2,10 @@
 
 What changed for users, newest first. Earlier versions are described in their release commits.
 
+## Unreleased
+
+- The fork's 0.8.0+brianmacy.39.
+
 ## 0.1.9
 
 - *Quit Taillight*, ⌘Q, and *Quit* in the Dock or the app switcher stop Taillight, the tunnel included, and the Mac has its normal connection again, also with an
