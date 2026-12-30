@@ -2206,8 +2206,22 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         .into_iter()
         .map(|(key, path)| (key.to_string(), path))
         .collect();
+    let small = shared
+        .device
+        .peer_health()
+        .await
+        .map(|all| {
+            all.into_iter()
+                .filter(|(_, health)| health.small_packets)
+                .map(|(key, _)| key.to_string())
+                .collect()
+        })
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "which paths take small packets only is unknown");
+            std::collections::HashSet::new()
+        });
     let mut peers = peers;
-    add_paths(&mut peers, &paths);
+    add_paths(&mut peers, &paths, &small);
     let settings = lock(&shared.settings).clone();
     // Without them, `local` keeps nothing out of the tunnel: traffic stays in rather than leaking.
     let local_networks = shared.os.local_networks().unwrap_or_else(|message| {
@@ -2494,7 +2508,12 @@ fn this_mac(mut me: Peer, version: Option<&str>) -> Peer {
 }
 
 /// Fills in how each peer is reached; `paths` are by node key, as [`ipc::Device::key`].
-fn add_paths(peers: &mut [Peer], paths: &[(String, PeerPath)]) {
+/// Those in `small`, by node key, have a direct path that takes small packets only.
+fn add_paths(
+    peers: &mut [Peer],
+    paths: &[(String, PeerPath)],
+    small: &std::collections::HashSet<String>,
+) {
     for peer in peers {
         let path = paths.iter().find(|(key, _)| *key == peer.device.key);
         (
@@ -2502,6 +2521,8 @@ fn add_paths(peers: &mut [Peer], paths: &[(String, PeerPath)]) {
             peer.device.relay,
             peer.device.peer_relay,
         ) = path_text(path.map(|(_, path)| path));
+        peer.device.small_packets =
+            !peer.device.cur_addr.is_empty() && small.contains(&peer.device.key);
     }
 }
 
@@ -2557,6 +2578,8 @@ fn peer(node: &NodeInfo) -> Peer {
             tagged: !node.tags.is_empty(),
             peerapi_port: node.peerapi_port,
             unsigned_peer_api_only: node.unsigned_peer_api_only,
+            // Set with the path, by `add_paths`.
+            small_packets: false,
         },
         subnet_routes,
         home_region: node.derp_region.map(|region| region.0.get()),
@@ -3004,12 +3027,27 @@ mod tests {
             ),
             ("nodekey:b".to_string(), PeerPath::Relay("nyc".into())),
         ];
-        add_paths(&mut peers, &paths);
-        let ways: Vec<(&str, &str)> = peers
+        // Small only where the path is direct: what the fork says of another is left out.
+        let small = ["nodekey:a".to_string(), "nodekey:b".to_string()].into();
+        add_paths(&mut peers, &paths, &small);
+        let ways: Vec<(&str, &str, bool)> = peers
             .iter()
-            .map(|p| (p.device.cur_addr.as_str(), p.device.relay.as_str()))
+            .map(|p| {
+                (
+                    p.device.cur_addr.as_str(),
+                    p.device.relay.as_str(),
+                    p.device.small_packets,
+                )
+            })
             .collect();
-        assert_eq!(ways, [("192.0.2.1:41641", ""), ("", "nyc"), ("", "")]);
+        assert_eq!(
+            ways,
+            [
+                ("192.0.2.1:41641", "", true),
+                ("", "nyc", false),
+                ("", "", false)
+            ]
+        );
     }
 
     #[test]

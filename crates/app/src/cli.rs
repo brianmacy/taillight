@@ -371,7 +371,10 @@ pub fn format_status(status: &Status) -> String {
         }
         // As Go's `tailscale status` shows the way to a peer with recent traffic.
         if !device.cur_addr.is_empty() {
-            notes.push(format!("direct {}", device.cur_addr));
+            notes.push(match device.small_packets {
+                true => format!("direct (small packets) {}", device.cur_addr),
+                false => format!("direct {}", device.cur_addr),
+            });
         } else if !device.peer_relay.is_empty() {
             notes.push(format!("peer relay {}", device.peer_relay));
         } else if !device.relay.is_empty() {
@@ -754,6 +757,11 @@ mod tests {
                     ..device("nas", 4, true, false, &[])
                 },
                 Device {
+                    cur_addr: "198.51.100.7:41641".into(),
+                    small_packets: true,
+                    ..device("pppoe", 6, true, false, &[])
+                },
+                Device {
                     post_quantum: false,
                     ..device("old", 5, true, false, &[])
                 },
@@ -768,6 +776,7 @@ mod tests {
              100.64.0.2       mini     online, direct 192.0.2.1:41641, offers exit node, routes 192.168.50.0/24\n\
              100.64.0.3       phone    offline\n\
              100.64.0.4       nas      online, relay \"nyc\"\n\
+             100.64.0.6       pppoe    online, direct (small packets) 198.51.100.7:41641\n\
              100.64.0.5       old      online, no post-quantum handshake, can't connect\n"
         );
     }
