@@ -2,7 +2,7 @@
 
 What changed for users, newest first. Earlier versions are described in their release commits.
 
-## Unreleased
+## 0.1.12
 
 - Where a profile or app has this Mac ask DNS over HTTPS or TLS, names under `ts.net` that MagicDNS doesn't know, such
   as Funnel addresses, go to that resolver, no longer to the network's DNS servers in the clear; devices shared from
@@ -11,6 +11,9 @@ What changed for users, newest first. Earlier versions are described in their re
   takes at least 30 seconds of its limit (#44).
 - When receiving files stops by itself, it starts again after a pause that grows each time, at most 6 times in 10
   minutes, and a start that fails is tried again (#45).
+- The fork's 0.8.0+brianmacy.41. One packet that the system refuses to send no longer moves a peer off its direct route
+  (fork #78), Tailscale hears of this Mac's addresses with each new connection (fork #79), and the tunnel announces
+  capability version 154, from which on Tailscale may leave the route for `ts.net` to it (#43).
 
 ## 0.1.11
 
