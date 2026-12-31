@@ -28,6 +28,10 @@ mostly sequential and each phase ends with its own test.
   the workflows (2026-12-22). cargo vet imports the audits of Mozilla, Google, the Bytecode Alliance, Zcash, ISRG and Embark;
   every other crate from crates.io is exempted in `supply-chain/config.toml`, and the fork's crates count as our own. A new or
   changed dependency needs `cargo vet` locally: an audit (`cargo vet certify`), or `cargo vet regenerate exemptions`.
+- The fork's `ts_smoltcp` is a renamed copy of smoltcp, so advisories for smoltcp don't name it. CI's
+  `package/check-upstream-advisories.sh` takes the smoltcp release from `ts_smoltcp`'s description ("smoltcp X.Y.Z ...") and
+  has `cargo audit` check that release against the database it has just fetched; an advisory for it fails the check (#44,
+  2026-12-31).
 - Configuration and data in YAML. No file names hardcoded outside YAML or one `const` per crate that names the default.
 - Tests use real implementations, not mocks. Files end with a newline.
 - Commits local, author `Brian Macy <24964308+brianmacy@users.noreply.github.com>`. No push, tag, PR, install or change on the mini

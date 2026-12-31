@@ -38,6 +38,10 @@ jobs:
       # The same exceptions as deny.toml, in .cargo/audit.toml.
       - name: cargo audit
         run: cargo audit
+      # The fork's ts_smoltcp is a renamed copy of smoltcp, which advisories don't name: the smoltcp release it was copied
+      # from, against the database cargo audit has just fetched.
+      - name: Advisories for the copy of smoltcp
+        run: package/check-upstream-advisories.sh
       # Every crate from crates.io is audited by a source in supply-chain/config.toml, or exempted there. The fork's crates
       # are our own. --locked: only the imports in supply-chain/imports.lock, nothing fetched.
       - name: cargo vet
