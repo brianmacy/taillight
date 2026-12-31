@@ -34,8 +34,88 @@ use crate::{Phase, Shared, failover::Choice, lock};
 pub(crate) const UNCONFIRMED_TIME: Duration = Duration::from_secs(10 * 60);
 /// The span over which [`UNCONFIRMED_TIME`] counts.
 pub(crate) const UNCONFIRMED_SPAN: Duration = Duration::from_secs(30 * 60);
-/// The least a window with no portal found opens for: less is no time to sign in.
-const UNCONFIRMED_LEAST: Duration = Duration::from_secs(60);
+/// How much of any [`FOUND_SPAN`] windows on a network found to be a portal may take together (#44). Generous, for
+/// portals that ask again after a while and sign-ins that take a few tries; but a network that only answers as a portal
+/// doesn't keep `block` off for good.
+pub(crate) const FOUND_TIME: Duration = Duration::from_secs(30 * 60);
+/// The span over which [`FOUND_TIME`] counts.
+pub(crate) const FOUND_SPAN: Duration = Duration::from_secs(60 * 60);
+/// The least a window opens for when its time is limited: less is no time to sign in.
+const LEAST: Duration = Duration::from_secs(60);
+/// The least time a window takes of its limit, even one ended at once: so windows opened and ended in a loop can't
+/// fill the list of them (#44). With it, a limit's list holds at most [`MOST_WINDOWS`].
+const LEAST_TAKEN: Duration = Duration::from_secs(30);
+/// The most windows a limit's list holds: those that fit in its time less [`LEAST`], at [`LEAST_TAKEN`] each, and one
+/// that began before its span. Never reached; past it a window is refused.
+const MOST_WINDOWS: usize = (FOUND_TIME.as_secs() / LEAST_TAKEN.as_secs()) as usize + 2;
+
+/// How much windows may take together.
+#[derive(Debug, Clone, Copy)]
+struct Limit {
+    time: Duration,
+    span: Duration,
+}
+
+/// Windows with no portal found.
+const UNCONFIRMED: Limit = Limit {
+    time: UNCONFIRMED_TIME,
+    span: UNCONFIRMED_SPAN,
+};
+/// Windows on a network found to be a portal.
+const FOUND: Limit = Limit {
+    time: FOUND_TIME,
+    span: FOUND_SPAN,
+};
+
+/// The windows a [`Limit`] counts, of the last span: when each opened and ended, or will end if it is still open.
+#[derive(Debug, Default)]
+struct Windows(Vec<(Instant, Instant)>);
+
+impl Windows {
+    /// Opens a window at `now` for at most `wanted`, within `limit`: its end, or how long until one can open.
+    fn open(&mut self, limit: Limit, now: Instant, wanted: Duration) -> Result<Instant, Duration> {
+        self.0.retain(|&(_, ended)| ended + limit.span > now);
+        let left = self.left(limit, now);
+        if left < LEAST || self.0.len() >= MOST_WINDOWS {
+            // With the list full, not before its first window drops out of it.
+            let mut next = match self.0.first() {
+                Some(&(_, ended)) if self.0.len() >= MOST_WINDOWS => ended + limit.span,
+                _ => now,
+            };
+            while self.left(limit, next) < LEAST {
+                next += Duration::from_secs(10);
+            }
+            return Err(next.duration_since(now));
+        }
+        let until = now + wanted.min(left);
+        self.0.push((now, until));
+        Ok(until)
+    }
+
+    /// How much more of `limit`'s time windows may take at `at`, from those opened in the span before it. Each counts
+    /// whole, also what is still to come of it: a window just ended still takes its [`LEAST_TAKEN`].
+    fn left(&self, limit: Limit, at: Instant) -> Duration {
+        let from = at.checked_sub(limit.span);
+        let taken: Duration = self
+            .0
+            .iter()
+            .map(|&(opened, ended)| {
+                let opened = from.map_or(opened, |from| opened.max(from));
+                ended.saturating_duration_since(opened)
+            })
+            .sum();
+        limit.time.saturating_sub(taken)
+    }
+
+    /// The window that was to end at `until` ended at `now`: it takes the time it was open, [`LEAST_TAKEN`] at least.
+    fn ended(&mut self, until: Instant, now: Instant) {
+        if let Some(last) = self.0.last_mut()
+            && last.1 == until
+        {
+            last.1 = until.min(now.max(last.0 + LEAST_TAKEN));
+        }
+    }
+}
 
 /// What is known of a portal on this network, and the user's window to sign in to it.
 #[derive(Debug, Default)]
@@ -44,9 +124,10 @@ pub(crate) struct Portal {
     pub(crate) found: Option<CaptivePortal>,
     /// Until when the window is open.
     window_until: Option<Instant>,
-    /// The windows opened with no portal found in the last [`UNCONFIRMED_SPAN`], as when each opened and ended, or
-    /// will end if it is still open.
-    unconfirmed: Vec<(Instant, Instant)>,
+    /// The windows opened with no portal found, for [`UNCONFIRMED`].
+    unconfirmed: Windows,
+    /// The windows opened on a network found to be a portal, for [`FOUND`].
+    found_windows: Windows,
     /// When the check last ran by itself.
     checked_at: Option<Instant>,
     /// How the last check the user asked for went.
@@ -80,42 +161,28 @@ impl Portal {
         if self.window_open(now) {
             return Ok(false);
         }
-        if self.found == Some(CaptivePortal::Found) {
-            self.window_until = Some(now + portal::WINDOW);
-            return Ok(true);
-        }
-        self.unconfirmed
-            .retain(|&(_, ended)| ended + UNCONFIRMED_SPAN > now);
-        let left = self.unconfirmed_left(now);
-        if left < UNCONFIRMED_LEAST {
-            let mut next = now;
-            while self.unconfirmed_left(next) < UNCONFIRMED_LEAST {
-                next += Duration::from_secs(10);
+        let found = self.found == Some(CaptivePortal::Found);
+        let (windows, limit) = if found {
+            (&mut self.found_windows, FOUND)
+        } else {
+            (&mut self.unconfirmed, UNCONFIRMED)
+        };
+        let until = windows.open(limit, now, portal::WINDOW).map_err(|wait| {
+            let minutes = wait.as_secs().div_ceil(60);
+            if found {
+                format!(
+                    "windows to sign in to a captive portal took {} min of the last {} min; another can open in {minutes} min",
+                    FOUND_TIME.as_secs() / 60,
+                    FOUND_SPAN.as_secs() / 60
+                )
+            } else {
+                format!(
+                    "no captive portal was found on this network; another window can open in {minutes} min"
+                )
             }
-            let minutes = next.duration_since(now).as_secs().div_ceil(60);
-            return Err(format!(
-                "no captive portal was found on this network; another window can open in {minutes} min"
-            ));
-        }
-        let until = now + portal::WINDOW.min(left);
-        self.unconfirmed.push((now, until));
+        })?;
         self.window_until = Some(until);
         Ok(true)
-    }
-
-    /// How much more of [`UNCONFIRMED_TIME`] windows with no portal found may take at `at`, from those already open
-    /// in the [`UNCONFIRMED_SPAN`] before it.
-    fn unconfirmed_left(&self, at: Instant) -> Duration {
-        let from = at.checked_sub(UNCONFIRMED_SPAN);
-        let taken: Duration = self
-            .unconfirmed
-            .iter()
-            .map(|&(opened, ended)| {
-                let opened = from.map_or(opened, |from| opened.max(from));
-                ended.min(at).saturating_duration_since(opened)
-            })
-            .sum();
-        UNCONFIRMED_TIME.saturating_sub(taken)
     }
 
     /// The Mac's networks changed at `now`: what was known of the last one's portal no longer counts (#40). The time
@@ -206,11 +273,10 @@ impl Portal {
     /// Ends the window, if one is open; returns whether one was.
     pub(crate) fn end_window(&mut self, now: Instant, why: &str) -> bool {
         let until = self.window_until.take();
-        // A window with no portal found takes only the time it was open.
-        if let Some(last) = self.unconfirmed.last_mut()
-            && until == Some(last.1)
-        {
-            last.1 = last.1.min(now);
+        // A window takes only the time it was open.
+        if let Some(until) = until {
+            self.unconfirmed.ended(until, now);
+            self.found_windows.ended(until, now);
         }
         let open = until.is_some();
         if open {
@@ -547,8 +613,8 @@ mod tests {
     use super::*;
 
     /// Windows with no portal found take at most [`UNCONFIRMED_TIME`] of any [`UNCONFIRMED_SPAN`]: two whole ones, then
-    /// none until the first has aged out. One with a portal found always opens; asking again while one is open never
-    /// moves its end.
+    /// none until the first has aged out. One with a portal found still opens, on a limit of its own; asking again while
+    /// one is open never moves its end.
     #[test]
     fn windows_without_a_portal_found_take_at_most_their_time_and_none_is_extended() {
         let start = Instant::now();
@@ -579,9 +645,9 @@ mod tests {
         portal.found = None;
         // The first window ages out from 30 min on: a minute of it is back a minute later.
         assert!(portal.open(start + UNCONFIRMED_SPAN).is_err());
-        let back = start + UNCONFIRMED_SPAN + UNCONFIRMED_LEAST;
+        let back = start + UNCONFIRMED_SPAN + LEAST;
         assert_eq!(portal.open(back), Ok(true), "the first window aged out");
-        assert_eq!(portal.window_left(back), Some(UNCONFIRMED_LEAST.as_secs()));
+        assert_eq!(portal.window_left(back), Some(LEAST.as_secs()));
     }
 
     /// #40: a window opened with no portal found on one network doesn't hold back the next network's: once the
@@ -645,6 +711,61 @@ mod tests {
         now += Duration::from_secs(50);
         portal.network_changed(now);
         assert!(portal.open(now).is_err(), "past 10 min of windows");
+    }
+
+    /// #44: windows opened and ended at once, in a loop, as a local program could, each take [`LEAST_TAKEN`]: the list
+    /// of them stays short, and they still end once the time is taken.
+    #[test]
+    fn windows_ended_at_once_keep_their_list_short() {
+        let start = Instant::now();
+        let mut portal = Portal::default();
+        let mut opened = 0;
+        let mut now = start;
+        while now < start + UNCONFIRMED_SPAN * 3 {
+            if portal.open(now) == Ok(true) {
+                opened += 1;
+                portal.end_window(now, "ended at once");
+            }
+            assert!(portal.unconfirmed.0.len() < MOST_WINDOWS, "{now:?}");
+            now += Duration::from_secs(1);
+        }
+        let per_span = ((UNCONFIRMED_TIME - LEAST).as_secs() / LEAST_TAKEN.as_secs()) as usize + 1;
+        assert!(portal.unconfirmed.0.len() <= per_span + 1);
+        assert!(opened <= per_span * 3 + 3, "{opened}");
+    }
+
+    /// #44: on a network found to be a portal, windows take at most [`FOUND_TIME`] of any [`FOUND_SPAN`], apart from
+    /// those with no portal found.
+    #[test]
+    fn windows_on_a_portal_take_at_most_their_own_time() {
+        let start = Instant::now();
+        let mut portal = Portal {
+            found: Some(CaptivePortal::Found),
+            ..Portal::default()
+        };
+        let mut now = start;
+        let whole = (FOUND_TIME.as_secs() / portal::WINDOW.as_secs()) as usize;
+        for window in 1..=whole {
+            assert_eq!(portal.open(now), Ok(true), "window {window}");
+            now += portal::WINDOW;
+        }
+        let refused = portal.open(now).unwrap_err();
+        assert!(
+            refused.contains("captive portal took 30 min of the last 60 min"),
+            "{refused}"
+        );
+
+        portal.found = None;
+        assert_eq!(
+            portal.open(now),
+            Ok(true),
+            "no portal found: the other limit"
+        );
+        portal.end_window(now, "done");
+        portal.found = Some(CaptivePortal::Found);
+        let back = start + FOUND_SPAN + LEAST;
+        assert_eq!(portal.open(back), Ok(true), "the first window aged out");
+        assert_eq!(portal.window_left(back), Some(LEAST.as_secs()));
     }
 
     /// #40: a check that outlived its network changes nothing on the next one: an old portal isn't recorded there, and

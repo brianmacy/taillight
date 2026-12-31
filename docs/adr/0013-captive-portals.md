@@ -115,12 +115,15 @@ The last sentence goes once the live test below shows that macOS ends them.
 - **Without a portal found:** a window still opens, as the check can miss a portal, but such windows take at most 10
   minutes of any 30 together (`UNCONFIRMED_TIME`, `UNCONFIRMED_SPAN`), so that asking again and again can't keep
   `block` off (#38). A window gets only what is left of the 10 minutes, and opens only with a minute left at least. A
-  portal that the last check found gets a window whenever it is asked for. A portal that the check sees while a
+  portal that the last check found gets windows on a limit of its own, a generous one: 30 minutes of any 60
+  (`FOUND_TIME`, `FOUND_SPAN`), for portals that ask again after a while and sign-ins that take a few tries, while a
+  network that only answers as a portal can't keep `block` off for good (#44). A portal that the check sees while a
   window is open counts as found. What was found is for one network: when the Mac's networks change, it starts again,
   so a window on the next network's portal isn't refused for want of the last one's (#40). The 10 minutes count across
   networks (#44): changing networks again and again, which code running as the user can do, doesn't keep `block` off
   either. A window that a change of networks cut short takes only the time it was open, so a flaky network at a
-  portal, as on a train whose Wi-Fi drops every minute, still gets the next one. A check by itself that was still running when the
+  portal, as on a train whose Wi-Fi drops every minute, still gets the next one. Each window takes 30 seconds of its
+  limit at least (`LEAST_TAKEN`), so windows opened and ended in a loop can't grow the list the limits keep (#44). A check by itself that was still running when the
   networks changed, or when its window opened or ended, counts for nothing. The check the user asks for counts while
   the network is the same, whatever the window did meanwhile, as a user at a portal asks for one and then signs in; a
   change of networks clears its answer, and its result from before is dropped.

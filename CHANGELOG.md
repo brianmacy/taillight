@@ -6,6 +6,8 @@ What changed for users, newest first. Earlier versions are described in their re
 
 - Where a profile or app has this Mac ask DNS over HTTPS or TLS, names under `ts.net` that MagicDNS doesn't know are
   answered as unknown, no longer asked of the network's DNS servers in the clear (#46).
+- Windows to sign in to a network found to be a captive portal take at most 30 minutes of any hour, and every window
+  takes at least 30 seconds of its limit (#44).
 
 ## 0.1.11
 
