@@ -8,6 +8,8 @@ What changed for users, newest first. Earlier versions are described in their re
   answered as unknown, no longer asked of the network's DNS servers in the clear (#46).
 - Windows to sign in to a network found to be a captive portal take at most 30 minutes of any hour, and every window
   takes at least 30 seconds of its limit (#44).
+- When receiving files stops by itself, it starts again after a pause that grows each time, at most 6 times in 10
+  minutes, and a start that fails is tried again (#45).
 
 ## 0.1.11
 

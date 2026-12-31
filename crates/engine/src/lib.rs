@@ -251,6 +251,10 @@ struct Shared {
     peerapi: Mutex<Option<Arc<peerapi::PeerApi>>>,
     /// Held while that is started or stopped.
     changing_peerapi: tokio::sync::Mutex<()>,
+    /// Whether the app last asked for files to be taken: a restart by itself is only for a PeerAPI still wanted.
+    taildrop_on: AtomicBool,
+    /// When the PeerAPI was started again by itself (#45).
+    restarts: Mutex<peerapi::Restarts>,
     /// Signed out since the engine started: the next sign-in starts it again.
     signed_out: AtomicBool,
     /// Until when the exit nodes are measured with none wanted, since the app's menu asked (#25).
@@ -260,6 +264,9 @@ struct Shared {
     /// Tests: a refresh fails right after it has read the peers, as when a later step does.
     #[cfg(test)]
     fail_after_peers: AtomicBool,
+    /// Tests: how many of the next starts of the PeerAPI fail.
+    #[cfg(test)]
+    fail_peerapi_starts: AtomicU64,
     /// The keys should be in the Keychain but are still in their file.
     keys_not_in_keychain: bool,
     /// What control says is wrong with this device now, as [`follow_control_messages`] last heard it.
@@ -495,6 +502,8 @@ impl Engine {
             from_beyond: AtomicU64::new(0),
             peerapi: Mutex::new(None),
             changing_peerapi: tokio::sync::Mutex::new(()),
+            taildrop_on: AtomicBool::new(false),
+            restarts: Mutex::default(),
             rest: Mutex::new(Rest::default()),
             history: Mutex::default(),
             signed_out: AtomicBool::new(false),
@@ -502,6 +511,8 @@ impl Engine {
             peerapi_only: Mutex::default(),
             #[cfg(test)]
             fail_after_peers: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_peerapi_starts: AtomicU64::new(0),
             keys_not_in_keychain,
             control_messages: Mutex::default(),
             faults: Faults::new(on_broken),
@@ -1325,6 +1336,7 @@ impl<T: Copy> LastAnswer<T> {
 /// own TCP/IP stack, and advertised to peers. Starting needs the device signed in.
 async fn set_taildrop(shared: &Arc<Shared>, on: bool) -> Result<(), String> {
     let _changing = shared.changing_peerapi.lock().await;
+    shared.taildrop_on.store(on, Ordering::Relaxed);
     let running = lock(&shared.peerapi).clone();
     if let Some(api) = running.as_ref().filter(|_| on) {
         api.wanted();
@@ -1351,6 +1363,14 @@ async fn set_taildrop(shared: &Arc<Shared>, on: bool) -> Result<(), String> {
 /// [`Shared::changing_peerapi`] held, with none running.
 async fn start_taildrop(shared: &Arc<Shared>, port: u16) -> Result<(), String> {
     shared.sender()?;
+    #[cfg(test)]
+    if shared
+        .fail_peerapi_starts
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+        .is_ok()
+    {
+        return Err("a start that fails, for a test".into());
+    }
     let text = |e: tailscale::Error| e.to_string();
     let ips = vec![
         IpAddr::V4(shared.device.ipv4_addr().await.map_err(text)?),
@@ -1396,40 +1416,66 @@ async fn start_taildrop(shared: &Arc<Shared>, port: u16) -> Result<(), String> {
 }
 
 /// Waits for `api` to end, and if it ended by itself while it is still the one running, as when a fault ended its
-/// stack's task (#45), starts it again on the same port. One that was stopped, or replaced, is left as it is.
+/// stack's task (#45), starts it again on the same port, after a pause that grows with each restart and within a limit
+/// ([`peerapi::Restarts`]). A start that fails is tried again in the same way. One that was stopped or replaced, or that
+/// the app no longer wants, is left as it is.
 fn heal_taildrop(
     shared: std::sync::Weak<Shared>,
     api: &Arc<peerapi::PeerApi>,
 ) -> impl Future<Output = ()> + Send + 'static {
     let ended = api.ended();
-    let api = Arc::downgrade(api);
+    let port = api.port();
+    // The PeerAPI to replace: the one that ended, and after a start that failed, none.
+    let mut ours = Some(Arc::downgrade(api));
     async move {
         ended.await;
-        let Some(shared) = shared.upgrade() else {
-            return;
-        };
-        if *shared.stopping.borrow() {
-            return;
-        }
-        let _changing = shared.changing_peerapi.lock().await;
-        let gone = {
-            let mut running = lock(&shared.peerapi);
-            let still = running
-                .as_ref()
-                .is_some_and(|running| std::sync::Weak::ptr_eq(&Arc::downgrade(running), &api));
-            if still { running.take() } else { None }
-        };
-        let Some(gone) = gone else {
-            return;
-        };
-        let port = gone.port();
-        drop(gone);
-        tracing::warn!(port, "the PeerAPI's stack ended by itself: it starts again");
-        // Boxed, as starting it again starts this again.
-        let again: std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>> =
-            Box::pin(start_taildrop(&shared, port));
-        if let Err(message) = again.await {
-            tracing::error!(%message, "the PeerAPI did not start again");
+        loop {
+            let pause = {
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
+                lock(&shared.restarts).next(std::time::Instant::now())
+            };
+            tracing::warn!(
+                port,
+                pause_ms = pause.as_millis() as u64,
+                "the PeerAPI ended by itself: it starts again"
+            );
+            tokio::time::sleep(pause).await;
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            if *shared.stopping.borrow() {
+                return;
+            }
+            let _changing = shared.changing_peerapi.lock().await;
+            if !shared.taildrop_on.load(Ordering::Relaxed) {
+                return;
+            }
+            {
+                let mut running = lock(&shared.peerapi);
+                let still = match (running.as_ref(), &ours) {
+                    (Some(running), Some(ours)) => {
+                        std::sync::Weak::ptr_eq(&Arc::downgrade(running), ours)
+                    }
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !still {
+                    return;
+                }
+                running.take();
+            }
+            // Boxed, as starting it again starts this again.
+            let again: std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>> =
+                Box::pin(start_taildrop(&shared, port));
+            match again.await {
+                Ok(()) => return,
+                Err(message) => {
+                    tracing::error!(%message, "the PeerAPI did not start again: it is tried again");
+                    ours = None;
+                }
+            }
         }
     }
 }

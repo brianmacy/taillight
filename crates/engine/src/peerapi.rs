@@ -521,6 +521,42 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The first pause before the PeerAPI starts again by itself; each later one in [`RESTART_SPAN`] is twice the last,
+/// up to [`RESTART_PAUSE_MOST`] (#45).
+const RESTART_PAUSE: Duration = Duration::from_secs(1);
+/// The longest pause between two restarts.
+const RESTART_PAUSE_MOST: Duration = Duration::from_secs(60);
+/// The most restarts in any [`RESTART_SPAN`]: past them, the next waits until the first has aged out.
+const RESTARTS_MOST: usize = 6;
+/// The span over which restarts count.
+const RESTART_SPAN: Duration = Duration::from_secs(10 * 60);
+
+/// When the PeerAPI was started again by itself, or will be, in the last [`RESTART_SPAN`]: so that a fault that ends it
+/// again and again, or a start that keeps failing, doesn't have it started again and again at once (#45).
+#[derive(Debug, Default)]
+pub(crate) struct Restarts(Vec<Instant>);
+
+impl Restarts {
+    /// The pause before a restart asked for at `now`, which is then counted.
+    pub(crate) fn next(&mut self, now: Instant) -> Duration {
+        self.0.retain(|&at| at + RESTART_SPAN > now);
+        let mut pause = RESTART_PAUSE
+            .saturating_mul(1 << self.0.len().min(16))
+            .min(RESTART_PAUSE_MOST);
+        if self.0.len() >= RESTARTS_MOST {
+            let first = self.0[self.0.len() - RESTARTS_MOST];
+            pause = pause.max((first + RESTART_SPAN).saturating_duration_since(now));
+        }
+        // Not before the last one that is still to come.
+        let at = self
+            .0
+            .last()
+            .map_or(now + pause, |&last| (now + pause).max(last));
+        self.0.push(at);
+        at.duration_since(now)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -534,6 +570,31 @@ mod tests {
     use taillight_taildrop::Sender;
 
     use super::*;
+
+    /// #45: the pause before each restart doubles, and no more than [`RESTARTS_MOST`] come in any [`RESTART_SPAN`].
+    #[test]
+    fn restarts_pause_longer_each_time_and_are_limited() {
+        let start = Instant::now();
+        let mut restarts = Restarts::default();
+        let mut now = start;
+        let mut pauses = Vec::new();
+        for _ in 0..8 {
+            let pause = restarts.next(now);
+            pauses.push(pause.as_secs());
+            now += pause;
+        }
+        assert_eq!(&pauses[..6], [1, 2, 4, 8, 16, 32]);
+        let seventh = start + RESTART_SPAN + Duration::from_secs(1);
+        assert_eq!(now - Duration::from_secs(pauses[7]), seventh, "{pauses:?}");
+        let in_span = restarts
+            .0
+            .iter()
+            .filter(|&&at| at + RESTART_SPAN > now)
+            .count();
+        assert!(in_span <= RESTARTS_MOST, "{pauses:?}");
+        // After a quiet span, the first pause again.
+        assert_eq!(restarts.next(now + RESTART_SPAN * 2), RESTART_PAUSE);
+    }
 
     const ME: [u8; 4] = [100, 64, 0, 1];
     const PHONE: [u8; 4] = [100, 64, 0, 2];

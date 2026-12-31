@@ -993,10 +993,17 @@ fn full_path_with_taildrop() {
 /// tunnel reconnects: the PeerAPI starts again on its port by itself, and a file sent then arrives (#45).
 #[test]
 fn taildrop_comes_back_after_its_stack_ended() {
-    with_watchdog(taildrop_after_its_stack_ended);
+    with_watchdog(|| taildrop_after_its_stack_ended(0));
 }
 
-fn taildrop_after_its_stack_ended() {
+/// #45: a restart that fails is tried again by itself, after a longer pause.
+#[test]
+fn taildrop_comes_back_after_a_restart_failed() {
+    with_watchdog(|| taildrop_after_its_stack_ended(1));
+}
+
+/// Ends the PeerAPI's stack, with the next `failing` starts of it failing, and checks that it serves files again.
+fn taildrop_after_its_stack_ended(failing: u64) {
     let Tailnet { engine, net, .. } = tailnet();
     let Net {
         runtime: peer_runtime,
@@ -1010,6 +1017,10 @@ fn taildrop_after_its_stack_ended() {
     .peerapi_port
     .unwrap();
     let ended = lock(&engine.shared.peerapi).clone().unwrap();
+    engine
+        .shared
+        .fail_peerapi_starts
+        .store(failing, std::sync::atomic::Ordering::Relaxed);
     ended.end_stack_for_test();
     // Started again by itself: no request for Taildrop comes meanwhile.
     let start = Instant::now();
@@ -1025,6 +1036,14 @@ fn taildrop_after_its_stack_ended() {
     }
     drop(ended);
     assert_eq!(engine.status().peerapi_port, Some(port));
+    assert_eq!(
+        engine
+            .shared
+            .fail_peerapi_starts
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "every failing start was tried"
+    );
 
     let answer = peer_runtime.block_on(async {
         let to = SocketAddr::new(MAC.into(), port);
