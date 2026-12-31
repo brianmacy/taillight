@@ -2,8 +2,14 @@
 
 What changed for users, newest first. Earlier versions are described in their release commits.
 
-## Unreleased
+## 0.1.11
 
+- A device of your tailnet could stop part of the tunnel with one packet: receiving files and answering DNS queries over
+  TCP. It took a TCP connection to this Mac's Taillight, in versions 0.1.8 to 0.1.10 (fork #72).
+- A device of your tailnet can no longer have this machine send large packets to addresses of its choice (fork #73).
+- When the system refuses to send on a direct route, as without a route or behind a firewall, the traffic takes another
+  way at once, no longer only after 6.5 s (fork #68).
+- The fork's 0.8.0+brianmacy.40.
 - When the app says that updates don't install by themselves, as it does when it quits, and the tunnel can't pass that on
   to control at once, the tunnel tries again at its next refresh. Before, control could keep hearing yes (#44).
 - Control is told that this Mac's keys are kept encrypted only where they are in the data protection keychain. The tunnel
