@@ -1058,6 +1058,45 @@ mod tests {
         reply.get(2).is_some_and(|flags| flags & 0x02 != 0)
     }
 
+    /// How many ports [`tcp_and_udp`] tries.
+    const PORT_TRIES: usize = 20;
+
+    /// A TCP listener and a UDP socket on the same port of 127.0.0.1. The system chooses the TCP port, and another
+    /// program may already have that number for UDP: then another port is taken, up to [`PORT_TRIES`] times (#47).
+    async fn tcp_and_udp() -> (tokio::net::TcpListener, UdpSocket) {
+        tcp_and_udp_from(std::iter::repeat_n(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            PORT_TRIES,
+        ))
+        .await
+    }
+
+    /// [`tcp_and_udp`], trying the TCP addresses `tries` in turn.
+    async fn tcp_and_udp_from(
+        tries: impl IntoIterator<Item = SocketAddr>,
+    ) -> (tokio::net::TcpListener, UdpSocket) {
+        for at in tries {
+            let tcp = tokio::net::TcpListener::bind(at).await.unwrap();
+            match UdpSocket::bind(tcp.local_addr().unwrap()).await {
+                Ok(udp) => return (tcp, udp),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(e) => panic!("the resolver's UDP socket: {e}"),
+            }
+        }
+        panic!("no port of 127.0.0.1 was free for both TCP and UDP");
+    }
+
+    /// #47: a port whose number another program has for UDP is given up for another.
+    #[tokio::test]
+    async fn a_port_taken_for_udp_is_given_up_for_another() {
+        let taken = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = taken.local_addr().unwrap();
+        let (tcp, udp) = tcp_and_udp_from([at, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]).await;
+        let port = tcp.local_addr().unwrap().port();
+        assert_ne!(port, at.port());
+        assert_eq!(udp.local_addr().unwrap().port(), port);
+    }
+
     /// A resolver on 127.0.0.1 that answers with `addresses` addresses in 192.0.2.0/24: over UDP cut off with TC if
     /// `cuts`, and over TCP in full if `over_tcp`. Returns its address and how many queries came over UDP.
     async fn resolver(
@@ -1065,9 +1104,8 @@ mod tests {
         cuts: bool,
         over_tcp: bool,
     ) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
-        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tcp, udp) = tcp_and_udp().await;
         let at = tcp.local_addr().unwrap();
-        let udp = UdpSocket::bind(at).await.unwrap();
         // Without `over_tcp` nothing listens on TCP: a connection is refused.
         let tcp = over_tcp.then_some(tcp);
         let over_udp = Arc::new(std::sync::atomic::AtomicUsize::new(0));
