@@ -23,7 +23,7 @@ use tokio::{
 };
 use ts_netstack_smoltcp::netsock::{CreateSocket, TcpStream};
 
-use crate::stack::{FIN, RST, SYN_ACK, Stack, is_reset, tcp_ends, tcp_flags};
+use crate::stack::{EndsWith, FIN, RST, SYN_ACK, Stack, is_reset, tcp_ends, tcp_flags};
 
 /// How much of a file one [`PeerApi::chunk`] gives: its base64 must fit in a message.
 pub const CHUNK: usize = 256 * 1024;
@@ -74,6 +74,8 @@ pub struct PeerApi {
     stopping: watch::Sender<bool>,
     /// The senders of the connections that the stack has answered and not ended ([`track`]).
     live: Arc<watch::Sender<Live>>,
+    /// True once the server of files ended, as it does when its listeners fail with the stack.
+    served: watch::Receiver<bool>,
 }
 
 /// The senders' ends of connections to the PeerAPI, as its stack's packets tell them: one that the stack has taken
@@ -280,9 +282,12 @@ impl PeerApi {
                 Ok(room(sizes))
             }
         });
+        let (serves, served) = watch::channel(false);
+        let serves = EndsWith(Arc::new(serves));
         tasks.push(tokio::spawn({
             let folder = folder.clone();
             async move {
+                let _serves = serves;
                 if let Err(e) =
                     taillight_taildrop::serve_from(accept, folder, senders, received, room).await
                 {
@@ -301,7 +306,27 @@ impl PeerApi {
             on_arrival,
             stopping,
             live,
+            served,
         })
+    }
+
+    /// Ready once it no longer takes files by itself: its stack or its server of files ended, as when a fault ended the
+    /// stack's task (#45), or it was stopped. It doesn't hold the PeerAPI.
+    pub fn ended(&self) -> impl Future<Output = ()> + Send + 'static {
+        let stack = self.stack.ended();
+        let mut served = self.served.clone();
+        async move {
+            tokio::select! {
+                () = stack => {}
+                _ = served.wait_for(|served| *served) => {}
+            }
+        }
+    }
+
+    /// Ends its stack's task as a fault would.
+    #[cfg(test)]
+    pub(crate) fn end_stack_for_test(&self) {
+        self.stack.end_for_test();
     }
 
     /// Stops taking files: each connection is ended with a reset, also one that waits to be taken or is still being

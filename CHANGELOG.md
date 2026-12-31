@@ -11,6 +11,8 @@ What changed for users, newest first. Earlier versions are described in their re
   `node:tsStateEncrypted` no longer lets this Mac in for it (#44).
 - Control's messages reach the menu and `taillight status` without the invisible characters that change how text reads,
   such as a right-to-left override, and a link with one is not shown (#44).
+- Taildrop comes back by itself when a fault ends the tunnel's own TCP/IP stack for it, as one crafted packet from a
+  peer could (fork #72), on the same port. Before, files were no longer taken until the tunnel reconnected (#45).
 
 ## 0.1.10
 

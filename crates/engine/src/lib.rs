@@ -1333,13 +1333,18 @@ async fn set_taildrop(shared: &Arc<Shared>, on: bool) -> Result<(), String> {
             .await
             .map_err(|e| format!("the PeerAPI can't be withdrawn: {e}"));
     }
+    start_taildrop(shared, peerapi_port()).await
+}
+
+/// Starts the PeerAPI on `port`, and has it started again on the same port whenever it ends by itself. Called with
+/// [`Shared::changing_peerapi`] held, with none running.
+async fn start_taildrop(shared: &Arc<Shared>, port: u16) -> Result<(), String> {
     shared.sender()?;
     let text = |e: tailscale::Error| e.to_string();
     let ips = vec![
         IpAddr::V4(shared.device.ipv4_addr().await.map_err(text)?),
         IpAddr::V6(shared.device.ipv6_addr().await.map_err(text)?),
     ];
-    let port = peerapi_port();
     let weak = Arc::downgrade(shared);
     let senders: Arc<taillight_taildrop::Senders> = Arc::new({
         let weak = weak.clone();
@@ -1367,13 +1372,55 @@ async fn set_taildrop(shared: &Arc<Shared>, on: bool) -> Result<(), String> {
             shared.touched.notify_one();
         }
     });
-    *lock(&shared.peerapi) = Some(Arc::new(api));
+    let api = Arc::new(api);
+    *lock(&shared.peerapi) = Some(api.clone());
     let advertised = shared.device.set_peerapi_port(Some(port)).await;
     if advertised.is_err() {
         // So that the next request tries again.
         lock(&shared.peerapi).take();
+    } else {
+        tokio::spawn(heal_taildrop(Arc::downgrade(shared), &api));
     }
     advertised.map_err(|e| format!("the PeerAPI can't be advertised: {e}"))
+}
+
+/// Waits for `api` to end, and if it ended by itself while it is still the one running, as when a fault ended its
+/// stack's task (#45), starts it again on the same port. One that was stopped, or replaced, is left as it is.
+fn heal_taildrop(
+    shared: std::sync::Weak<Shared>,
+    api: &Arc<peerapi::PeerApi>,
+) -> impl Future<Output = ()> + Send + 'static {
+    let ended = api.ended();
+    let api = Arc::downgrade(api);
+    async move {
+        ended.await;
+        let Some(shared) = shared.upgrade() else {
+            return;
+        };
+        if *shared.stopping.borrow() {
+            return;
+        }
+        let _changing = shared.changing_peerapi.lock().await;
+        let gone = {
+            let mut running = lock(&shared.peerapi);
+            let still = running
+                .as_ref()
+                .is_some_and(|running| std::sync::Weak::ptr_eq(&Arc::downgrade(running), &api));
+            if still { running.take() } else { None }
+        };
+        let Some(gone) = gone else {
+            return;
+        };
+        let port = gone.port();
+        drop(gone);
+        tracing::warn!(port, "the PeerAPI's stack ended by itself: it starts again");
+        // Boxed, as starting it again starts this again.
+        let again: std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>> =
+            Box::pin(start_taildrop(&shared, port));
+        if let Err(message) = again.await {
+            tracing::error!(%message, "the PeerAPI did not start again");
+        }
+    }
 }
 
 /// Stops taking files if the app no longer asks for them.

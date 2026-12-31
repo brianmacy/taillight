@@ -1,9 +1,12 @@
 //! A userspace TCP/IP stack inside the tunnel, the fork's smoltcp one, for the engine's own
 //! connections: their packets never reach macOS.
 
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
-use tokio::task::JoinHandle;
+use tokio::{sync::watch, task::JoinHandle};
 use ts_netstack_smoltcp::{
     WakingPipe, WakingPipeSender,
     netcore::{self, Channel, HasChannel, NetstackControl},
@@ -15,6 +18,18 @@ pub struct Stack {
     pub channel: Channel,
     to_stack: WakingPipeSender,
     tasks: [JoinHandle<()>; 2],
+    /// True once one of its tasks ended, however: it failed, panicked or was stopped.
+    ended: watch::Receiver<bool>,
+}
+
+/// Held by a task of the stack: says that it ended when it is dropped, as it is when the task returns, panics or is
+/// aborted.
+pub(crate) struct EndsWith(pub(crate) Arc<watch::Sender<bool>>);
+
+impl Drop for EndsWith {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
 }
 
 impl Stack {
@@ -34,9 +49,16 @@ impl Stack {
             rx: mut from_stack,
             tx: to_stack,
         } = pipe;
+        let (ends, ended) = watch::channel(false);
+        let ends = Arc::new(ends);
+        let (first, second) = (EndsWith(ends.clone()), EndsWith(ends));
         let tasks = [
-            tokio::spawn(async move { stack.run_tokio().await }),
             tokio::spawn(async move {
+                let _ends = first;
+                stack.run_tokio().await
+            }),
+            tokio::spawn(async move {
+                let _ends = second;
                 while let Some(packet) = from_stack.recv_async().await {
                     out(packet.to_vec());
                 }
@@ -46,6 +68,7 @@ impl Stack {
             channel,
             to_stack,
             tasks,
+            ended,
         };
         stack
             .channel
@@ -58,6 +81,21 @@ impl Stack {
     /// Whether it still runs: its tasks end only if they fail.
     pub fn runs(&self) -> bool {
         self.tasks.iter().all(|task| !task.is_finished())
+    }
+
+    /// Ready once it no longer runs, as [`Stack::runs`] would then say; it doesn't hold the stack.
+    pub fn ended(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut ended = self.ended.clone();
+        async move {
+            // The senders go only with the tasks, so an error means they all ended.
+            let _ = ended.wait_for(|ended| *ended).await;
+        }
+    }
+
+    /// The stack's own task, the one a panic in its TCP would end, ended as if it had panicked.
+    #[cfg(test)]
+    pub(crate) fn end_for_test(&self) {
+        self.tasks[0].abort();
     }
 
     /// Gives the stack a packet. A full stack drops it, as the network would: TCP sends it again.

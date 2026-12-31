@@ -989,6 +989,69 @@ fn full_path_with_taildrop() {
     engine.stop();
 }
 
+/// A fault that ends the PeerAPI's stack, as one crafted packet could (fork #72), doesn't stop Taildrop until the
+/// tunnel reconnects: the PeerAPI starts again on its port by itself, and a file sent then arrives (#45).
+#[test]
+fn taildrop_comes_back_after_its_stack_ended() {
+    with_watchdog(taildrop_after_its_stack_ended);
+}
+
+fn taildrop_after_its_stack_ended() {
+    let Tailnet { engine, net, .. } = tailnet();
+    let Net {
+        runtime: peer_runtime,
+        peer,
+        ..
+    } = &net;
+    assert_eq!(engine.answer(Request::Taildrop { on: true }), Response::Ok);
+    let port = wait_for_status(&engine, "the PeerAPI in the status", |s| {
+        s.peerapi_port.is_some()
+    })
+    .peerapi_port
+    .unwrap();
+    let ended = lock(&engine.shared.peerapi).clone().unwrap();
+    ended.end_stack_for_test();
+    // Started again by itself: no request for Taildrop comes meanwhile.
+    let start = Instant::now();
+    while lock(&engine.shared.peerapi)
+        .as_ref()
+        .is_none_or(|api| Arc::ptr_eq(api, &ended))
+    {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "the PeerAPI was not started again"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(ended);
+    assert_eq!(engine.status().peerapi_port, Some(port));
+
+    let answer = peer_runtime.block_on(async {
+        let to = SocketAddr::new(MAC.into(), port);
+        let mut stream = tokio::time::timeout(PATIENCE, peer.tcp_connect(PEER_PORT + 2, to))
+            .await
+            .expect("the PeerAPI answered the connection")
+            .expect("the PeerAPI took the connection");
+        let body = b"after the fault";
+        let head = format!(
+            "PUT /v0/put/again.txt HTTP/1.1\r\nHost: peer\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(body).await.unwrap();
+        let mut answer = vec![0; 1024];
+        let n = tokio::time::timeout(PATIENCE, stream.read(&mut answer))
+            .await
+            .expect("the PeerAPI answered the file")
+            .unwrap();
+        String::from_utf8_lossy(&answer[..n]).into_owned()
+    });
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let with_file = wait_for_status(&engine, "the file in the inbox", |s| !s.inbox.is_empty());
+    assert_eq!(with_file.inbox[0].name, "again.txt");
+    engine.stop();
+}
+
 /// A query macOS asks MagicDNS over TCP, as it does after a cut-off answer, is answered by the engine through its
 /// packet path, and nothing of it goes into the tailnet.
 #[test]
