@@ -2449,15 +2449,23 @@ fn tailnet_dns(shared: &Shared, config: Option<DnsConfig>) -> TailnetDns {
 }
 
 /// Takes the app's word, given `at`, on whether it installs updates by itself, and tells control: a yes holds until
-/// [`ipc::ALLOWS_UPDATE_LAPSES`] after `at`.
+/// [`ipc::ALLOWS_UPDATE_LAPSES`] after `at`. A no holds as one that has already lapsed until the fork took it, so that
+/// the next refresh tells it again if the fork didn't (#44).
 async fn told_allows_update(
     shared: &Shared,
     allows_update: bool,
     at: std::time::Instant,
 ) -> Result<(), String> {
     let mut until = shared.allows_update_until.lock().await;
-    *until = allows_update.then(|| at + ipc::ALLOWS_UPDATE_LAPSES);
+    *until = Some(if allows_update {
+        at + ipc::ALLOWS_UPDATE_LAPSES
+    } else {
+        at
+    });
     tell_allows_update(shared, allows_update).await?;
+    if !allows_update {
+        *until = None;
+    }
     shared.allows_update_heard.store(true, Ordering::Relaxed);
     Ok(())
 }

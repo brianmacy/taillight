@@ -513,6 +513,47 @@ fn the_apps_word_on_updates_lapses_unless_given_again() {
     engine.stop();
 }
 
+/// A no on updates that the fork didn't take, as when the app quits while the library is stopping, is not given up:
+/// it stays due, and the next refresh tells it again (#44). One that was taken is done with.
+#[test]
+fn a_no_on_updates_that_was_not_taken_is_told_again() {
+    let Tailnet { engine, .. } = tailnet();
+    let shared = &engine.shared;
+    let until = || *engine.runtime.block_on(shared.allows_update_until.lock());
+    let t0 = Instant::now();
+    engine
+        .runtime
+        .block_on(crate::told_allows_update(shared, false, t0))
+        .unwrap();
+    assert_eq!(until(), None, "a no that was taken is still due");
+
+    engine
+        .runtime
+        .block_on(crate::told_allows_update(shared, true, t0))
+        .unwrap();
+    // The library stops taking anything, as when the engine stops, and the app says no as it quits.
+    engine.let_go();
+    engine
+        .runtime
+        .block_on(shared.device.force_shutdown(Some(Duration::from_secs(5))));
+    let t1 = Instant::now();
+    let no = engine
+        .runtime
+        .block_on(crate::told_allows_update(shared, false, t1));
+    assert!(no.is_err(), "the stopped library took the no");
+    assert_eq!(until(), Some(t1), "a no that wasn't taken was given up");
+    // The refresh tries again at once, and keeps it due while it still isn't taken.
+    engine
+        .runtime
+        .block_on(crate::lapse_allows_update(shared, t1));
+    assert_eq!(
+        until(),
+        Some(t1),
+        "a no that still wasn't taken was given up"
+    );
+    engine.stop();
+}
+
 /// How long control stays cut off: past a minute, the longest that control's keep-alives leave a stream quiet.
 const CONTROL_CUT_OFF: Duration = Duration::from_secs(70);
 

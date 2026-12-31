@@ -2,6 +2,11 @@
 
 What changed for users, newest first. Earlier versions are described in their release commits.
 
+## Unreleased
+
+- When the app says that updates don't install by themselves, as it does when it quits, and the tunnel can't pass that on
+  to control at once, the tunnel tries again at its next refresh. Before, control could keep hearing yes (#44).
+
 ## 0.1.10
 
 - On a direct route that drops large packets without saying so, as behind PPPoE, another VPN or a tunnel that lowers
