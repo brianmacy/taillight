@@ -676,12 +676,17 @@ fn window_goes_direct() {
         std::thread::sleep(Duration::from_millis(200));
     }
     assert_eq!(setup.status().portal_window_left, None);
-    // No portal was found, so no second window opens yet.
-    assert!(matches!(
+    // No portal was found, but the window took only seconds of the 10 min such windows may take: another opens, for
+    // what is left of them at most (#44).
+    assert_eq!(
         setup.ask(&Request::PortalWindow { open: true }),
-        Response::Error { .. }
-    ));
-    assert_eq!(setup.status().portal_window_left, None);
+        Response::Ok
+    );
+    let second = setup.status().portal_window_left.unwrap();
+    assert!(
+        second <= taillight_core::portal::WINDOW.as_secs(),
+        "{second} s"
+    );
     setup.engine.wake();
     setup.engine.stop();
 }

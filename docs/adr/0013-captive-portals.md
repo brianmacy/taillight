@@ -112,12 +112,15 @@ The last sentence goes once the live test below shows that macOS ends them.
   tunnel starts without one.
 - **No extension:** another 5 minutes needs a new window, with a new confirmation. Asking while one is open leaves
   its end where it is.
-- **Without a portal found:** a window still opens, as the check can miss a portal, but only once every 30 minutes
-  (`UNCONFIRMED_EVERY`), so that asking again and again can't keep `block` off. A portal that the last check found
-  gets a window whenever it is asked for (#38). A portal that the check sees while a window is open counts as found.
-  Both are for one network: when the Mac's networks change, what was found and the 30 minutes start again, so a
-  window on the next network's portal isn't refused because of the last one (#40). Changing networks is not something
-  that asking can do, so it doesn't let asking keep `block` off. A check by itself that was still running when the
+- **Without a portal found:** a window still opens, as the check can miss a portal, but such windows take at most 10
+  minutes of any 30 together (`UNCONFIRMED_TIME`, `UNCONFIRMED_SPAN`), so that asking again and again can't keep
+  `block` off (#38). A window gets only what is left of the 10 minutes, and opens only with a minute left at least. A
+  portal that the last check found gets a window whenever it is asked for. A portal that the check sees while a
+  window is open counts as found. What was found is for one network: when the Mac's networks change, it starts again,
+  so a window on the next network's portal isn't refused for want of the last one's (#40). The 10 minutes count across
+  networks (#44): changing networks again and again, which code running as the user can do, doesn't keep `block` off
+  either. A window that a change of networks cut short takes only the time it was open, so a flaky network at a
+  portal, as on a train whose Wi-Fi drops every minute, still gets the next one. A check by itself that was still running when the
   networks changed, or when its window opened or ended, counts for nothing. The check the user asks for counts while
   the network is the same, whatever the window did meanwhile, as a user at a portal asks for one and then signs in; a
   change of networks clears its answer, and its result from before is dropped.

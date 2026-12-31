@@ -27,9 +27,15 @@ use taillight_core::Settings;
 
 use crate::{Phase, Shared, failover::Choice, lock};
 
-/// How long after a window that opened with no portal found another may: a portal the check misses still gets one,
-/// but asking again and again doesn't keep `block` off (#38).
-pub(crate) const UNCONFIRMED_EVERY: Duration = Duration::from_secs(30 * 60);
+/// How much of any [`UNCONFIRMED_SPAN`] windows opened with no portal found may take together, across networks: a
+/// portal the check misses still gets windows, but asking again and again doesn't keep `block` off (#38), nor does
+/// changing networks in between (#44). Windows that a change of network cut short take only the time they were open,
+/// so a flaky network at a portal, as on a train, still gets the next one.
+pub(crate) const UNCONFIRMED_TIME: Duration = Duration::from_secs(10 * 60);
+/// The span over which [`UNCONFIRMED_TIME`] counts.
+pub(crate) const UNCONFIRMED_SPAN: Duration = Duration::from_secs(30 * 60);
+/// The least a window with no portal found opens for: less is no time to sign in.
+const UNCONFIRMED_LEAST: Duration = Duration::from_secs(60);
 
 /// What is known of a portal on this network, and the user's window to sign in to it.
 #[derive(Debug, Default)]
@@ -38,8 +44,9 @@ pub(crate) struct Portal {
     pub(crate) found: Option<CaptivePortal>,
     /// Until when the window is open.
     window_until: Option<Instant>,
-    /// When the last window opened with no portal found.
-    unconfirmed_at: Option<Instant>,
+    /// The windows opened with no portal found in the last [`UNCONFIRMED_SPAN`], as when each opened and ended, or
+    /// will end if it is still open.
+    unconfirmed: Vec<(Instant, Instant)>,
     /// When the check last ran by itself.
     checked_at: Option<Instant>,
     /// How the last check the user asked for went.
@@ -73,31 +80,51 @@ impl Portal {
         if self.window_open(now) {
             return Ok(false);
         }
-        if self.found != Some(CaptivePortal::Found) {
-            if let Some(next) = self
-                .unconfirmed_at
-                .map(|at| at + UNCONFIRMED_EVERY)
-                .filter(|&next| now < next)
-            {
-                let minutes = next.duration_since(now).as_secs().div_ceil(60);
-                return Err(format!(
-                    "no captive portal was found on this network; another window can open in {minutes} min"
-                ));
-            }
-            self.unconfirmed_at = Some(now);
+        if self.found == Some(CaptivePortal::Found) {
+            self.window_until = Some(now + portal::WINDOW);
+            return Ok(true);
         }
-        self.window_until = Some(now + portal::WINDOW);
+        self.unconfirmed
+            .retain(|&(_, ended)| ended + UNCONFIRMED_SPAN > now);
+        let left = self.unconfirmed_left(now);
+        if left < UNCONFIRMED_LEAST {
+            let mut next = now;
+            while self.unconfirmed_left(next) < UNCONFIRMED_LEAST {
+                next += Duration::from_secs(10);
+            }
+            let minutes = next.duration_since(now).as_secs().div_ceil(60);
+            return Err(format!(
+                "no captive portal was found on this network; another window can open in {minutes} min"
+            ));
+        }
+        let until = now + portal::WINDOW.min(left);
+        self.unconfirmed.push((now, until));
+        self.window_until = Some(until);
         Ok(true)
     }
 
-    /// The Mac's networks changed: what was known of the last one's portal no longer counts, nor does its window's
-    /// cool-down, which is for asking again and again on one network (#40). Returns whether a window was open.
-    pub(crate) fn network_changed(&mut self) -> bool {
+    /// How much more of [`UNCONFIRMED_TIME`] windows with no portal found may take at `at`, from those already open
+    /// in the [`UNCONFIRMED_SPAN`] before it.
+    fn unconfirmed_left(&self, at: Instant) -> Duration {
+        let from = at.checked_sub(UNCONFIRMED_SPAN);
+        let taken: Duration = self
+            .unconfirmed
+            .iter()
+            .map(|&(opened, ended)| {
+                let opened = from.map_or(opened, |from| opened.max(from));
+                ended.min(at).saturating_duration_since(opened)
+            })
+            .sum();
+        UNCONFIRMED_TIME.saturating_sub(taken)
+    }
+
+    /// The Mac's networks changed at `now`: what was known of the last one's portal no longer counts (#40). The time
+    /// windows with no portal found took still counts (#44). Returns whether a window was open.
+    pub(crate) fn network_changed(&mut self, now: Instant) -> bool {
         self.network += 1;
         self.found = None;
-        self.unconfirmed_at = None;
         self.asked = None;
-        self.end_window("the Mac's networks changed")
+        self.end_window(now, "the Mac's networks changed")
     }
 
     /// What a check that begins now begins on.
@@ -177,8 +204,15 @@ impl Portal {
     }
 
     /// Ends the window, if one is open; returns whether one was.
-    pub(crate) fn end_window(&mut self, why: &str) -> bool {
-        let open = self.window_until.take().is_some();
+    pub(crate) fn end_window(&mut self, now: Instant, why: &str) -> bool {
+        let until = self.window_until.take();
+        // A window with no portal found takes only the time it was open.
+        if let Some(last) = self.unconfirmed.last_mut()
+            && until == Some(last.1)
+        {
+            last.1 = last.1.min(now);
+        }
+        let open = until.is_some();
         if open {
             tracing::warn!(
                 why,
@@ -210,11 +244,16 @@ pub(crate) fn open_window(shared: &Shared) -> Result<(), String> {
     if *shared.phase.borrow() != Phase::Running {
         return Err("Taillight hasn't connected yet".into());
     }
-    if !lock(&shared.portal).open(Instant::now())? {
-        return Ok(());
-    }
+    let now = Instant::now();
+    let seconds = {
+        let mut portal = lock(&shared.portal);
+        if !portal.open(now)? {
+            return Ok(());
+        }
+        portal.window_left(now)
+    };
     tracing::warn!(
-        minutes = portal::WINDOW.as_secs() / 60,
+        seconds,
         "the user opened a window to sign in to this network: traffic goes directly meanwhile"
     );
     shared.refresh.notify_one();
@@ -228,14 +267,14 @@ pub(crate) fn window_allowed(settings: &Settings) -> bool {
 
 /// Ends the window and puts `block` back, if one is open.
 pub(crate) fn end_window(shared: &Shared, why: &str) {
-    if lock(&shared.portal).end_window(why) {
+    if lock(&shared.portal).end_window(Instant::now(), why) {
         shared.refresh.notify_one();
     }
 }
 
 /// The Mac's networks changed: see [`Portal::network_changed`]; `block` comes back if a window was open.
 pub(crate) fn network_changed(shared: &Shared) {
-    if lock(&shared.portal).network_changed() {
+    if lock(&shared.portal).network_changed(Instant::now()) {
         shared.refresh.notify_one();
     }
 }
@@ -507,62 +546,105 @@ pub(crate) fn start_check(
 mod tests {
     use super::*;
 
-    /// A window opens once with no portal found, not again until the cool-down is over, and always with one found;
-    /// asking again while it is open never moves its end.
+    /// Windows with no portal found take at most [`UNCONFIRMED_TIME`] of any [`UNCONFIRMED_SPAN`]: two whole ones, then
+    /// none until the first has aged out. One with a portal found always opens; asking again while one is open never
+    /// moves its end.
     #[test]
-    fn a_window_without_a_portal_found_opens_once_per_cool_down_and_none_is_extended() {
+    fn windows_without_a_portal_found_take_at_most_their_time_and_none_is_extended() {
         let start = Instant::now();
+        let min = |m: u64| Duration::from_secs(m * 60);
         let mut portal = Portal::default();
         assert_eq!(portal.open(start), Ok(true));
         let ends = portal.window_left(start);
-        let later = start + Duration::from_secs(4 * 60);
-        assert_eq!(portal.open(later), Ok(false));
+        assert_eq!(ends, Some(portal::WINDOW.as_secs()));
+        assert_eq!(portal.open(start + min(4)), Ok(false));
         assert_eq!(
             portal.window_left(start),
             ends,
             "asking again moved the window's end"
         );
 
-        let after = start + portal::WINDOW + Duration::from_secs(1);
-        assert!(!portal.window_open(after));
-        let refused = portal.open(after).unwrap_err();
+        // The second takes the rest of the time; then there is none.
+        let second = start + portal::WINDOW + Duration::from_secs(1);
+        assert_eq!(portal.open(second), Ok(true));
+        let third = second + portal::WINDOW + Duration::from_secs(1);
+        assert!(!portal.window_open(third));
+        let refused = portal.open(third).unwrap_err();
         assert!(refused.contains("no captive portal was found"), "{refused}");
-        assert!(!portal.window_open(after));
+        assert!(!portal.window_open(third));
 
         portal.found = Some(CaptivePortal::Found);
-        assert_eq!(portal.open(after), Ok(true), "a portal found gets a window");
-        portal.end_window("signed in");
+        assert_eq!(portal.open(third), Ok(true), "a portal found gets a window");
+        portal.end_window(third, "signed in");
         portal.found = None;
-        assert!(
-            portal
-                .open(start + UNCONFIRMED_EVERY - Duration::from_secs(1))
-                .is_err()
-        );
-        assert_eq!(
-            portal.open(start + UNCONFIRMED_EVERY),
-            Ok(true),
-            "the cool-down is over"
-        );
+        // The first window ages out from 30 min on: a minute of it is back a minute later.
+        assert!(portal.open(start + UNCONFIRMED_SPAN).is_err());
+        let back = start + UNCONFIRMED_SPAN + UNCONFIRMED_LEAST;
+        assert_eq!(portal.open(back), Ok(true), "the first window aged out");
+        assert_eq!(portal.window_left(back), Some(UNCONFIRMED_LEAST.as_secs()));
     }
 
     /// #40: a window opened with no portal found on one network doesn't hold back the next network's: once the
-    /// networks change, the window opens at once. On the same network it stays refused.
+    /// networks change, the window opens at once. #44: what the windows took still counts there, so changing networks
+    /// again and again doesn't keep `block` off.
     #[test]
-    fn a_change_of_network_lets_the_next_window_open() {
+    fn a_change_of_network_lets_the_next_window_open_within_the_time() {
         let start = Instant::now();
         let mut portal = Portal::default();
         assert_eq!(portal.open(start), Ok(true));
         let soon = start + Duration::from_secs(60);
-        assert!(portal.network_changed(), "the window was open");
+        assert!(portal.network_changed(soon), "the window was open");
         assert!(!portal.window_open(soon));
         assert_eq!(portal.open(soon), Ok(true), "the next network's window");
-        // On that network, asking again after the window is still refused.
-        let after = soon + portal::WINDOW + Duration::from_secs(1);
-        assert!(portal.open(after).is_err());
         // A portal known on the network before doesn't count on the next one.
         portal.found = Some(CaptivePortal::Found);
-        portal.network_changed();
+        let mut now = soon;
+        portal.network_changed(now);
         assert_eq!(portal.found, None);
+
+        // Opening a window and changing networks at once, again and again: at most 10 min of any 30 go direct.
+        let mut direct = Duration::from_secs(60);
+        while now < start + UNCONFIRMED_SPAN {
+            if portal.open(now).is_ok() {
+                let open = Duration::from_secs(portal.window_left(now).unwrap());
+                let ended = (now + open).min(start + UNCONFIRMED_SPAN);
+                direct += ended - now;
+                now = ended;
+                portal.network_changed(now);
+            } else {
+                now += Duration::from_secs(10);
+            }
+        }
+        assert!(direct <= UNCONFIRMED_TIME, "{direct:?}");
+    }
+
+    /// #44: on a flaky network at a portal, as on a train, the Wi-Fi drops every minute or so, which ends the window
+    /// each time, twice (the networks go, then come back): each new window the user opens takes only the minute it
+    /// was open, so they keep getting windows, here 11 tries in a row.
+    #[test]
+    fn a_flaky_network_keeps_getting_windows() {
+        let start = Instant::now();
+        let mut portal = Portal::default();
+        let mut now = start;
+        for attempt in 1..=10 {
+            assert_eq!(portal.open(now), Ok(true), "try {attempt}");
+            let left = UNCONFIRMED_TIME - Duration::from_secs(50) * (attempt - 1);
+            assert_eq!(
+                portal.window_left(now),
+                Some(portal::WINDOW.min(left).as_secs())
+            );
+            // Signing in takes longer than the Wi-Fi stays up.
+            now += Duration::from_secs(50);
+            assert!(portal.network_changed(now), "the Wi-Fi went");
+            now += Duration::from_secs(5);
+            assert!(!portal.network_changed(now), "and came back");
+            now += Duration::from_secs(5);
+        }
+        // The 11th gets what is left of the 10 min; then less than a minute is.
+        assert_eq!(portal.open(now), Ok(true), "try 11");
+        now += Duration::from_secs(50);
+        portal.network_changed(now);
+        assert!(portal.open(now).is_err(), "past 10 min of windows");
     }
 
     /// #40: a check that outlived its network changes nothing on the next one: an old portal isn't recorded there, and
@@ -573,7 +655,7 @@ mod tests {
         let mut portal = Portal::default();
         assert_eq!(portal.open(start), Ok(true));
         let in_window = portal.began();
-        portal.network_changed();
+        portal.network_changed(start);
         assert_eq!(
             portal.checked_in_window(in_window, Outcome::Checked(Verdict::Portal)),
             None
@@ -591,9 +673,9 @@ mod tests {
         );
 
         // Outside a window.
-        portal.end_window("signed in");
+        portal.end_window(start, "signed in");
         let outside = portal.began();
-        portal.network_changed();
+        portal.network_changed(start);
         assert_eq!(portal.found_by(outside, Some(CaptivePortal::Found)), None);
         assert_eq!(portal.found, None);
         // A check of this network counts.
@@ -622,7 +704,7 @@ mod tests {
 
         // The window ends while it runs.
         let began = asked(&mut portal);
-        portal.end_window("signed in");
+        portal.end_window(start, "signed in");
         assert!(portal.answered(began, Outcome::Checked(Verdict::Open)));
         assert_eq!(portal.asked, Some(PortalCheck::Open));
         assert_eq!(portal.found, None);
@@ -637,7 +719,7 @@ mod tests {
 
         // Another network meanwhile: it says nothing there.
         let began = asked(&mut portal);
-        portal.network_changed();
+        portal.network_changed(start);
         assert_eq!(
             portal.asked, None,
             "the user's check was of the network before"
@@ -663,8 +745,8 @@ mod tests {
             None
         );
         assert_eq!(portal.found, Some(CaptivePortal::Found));
-        portal.end_window("its time was up");
         let after = start + portal::WINDOW + Duration::from_secs(1);
+        portal.end_window(after, "its time was up");
         assert_eq!(
             portal.open(after),
             Ok(true),
@@ -694,8 +776,8 @@ mod tests {
         let later = now + portal::WINDOW;
         assert!(!portal.window_open(later));
         assert_eq!(portal.window_left(later), None);
-        assert!(portal.end_window("its time was up"));
-        assert!(!portal.end_window("again"), "only once");
+        assert!(portal.end_window(later, "its time was up"));
+        assert!(!portal.end_window(later, "again"), "only once");
     }
 
     /// A server on this machine that accepts, sends `reply`, and keeps the connection open.

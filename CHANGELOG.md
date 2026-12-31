@@ -18,6 +18,9 @@ What changed for users, newest first. Earlier versions are described in their re
   is left out (#46).
 - When an exit node is turned on, the `ts.net` route to the Mac's resolvers is gone before macOS gets the exit node's
   routes, so that no such name leaves outside the tunnel meanwhile (#46).
+- Windows to sign in to a network's portal that the check didn't find may take 10 minutes of any 30 together, across
+  changes of network, rather than one window per 30 minutes on each network. Changing networks again and again no
+  longer keeps blocking off, and a window cut short by a flaky network takes only the time it was open (#44).
 
 ## 0.1.10
 
