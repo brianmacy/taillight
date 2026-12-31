@@ -52,7 +52,11 @@ use tokio::{
     sync::{Notify, watch},
 };
 
-pub use crate::{changes::Changes, keeper::Keeper, keys::Secrets};
+pub use crate::{
+    changes::Changes,
+    keeper::Keeper,
+    keys::{Kept, Secrets},
+};
 use crate::{
     faults::{Faults, OnBroken},
     held::Held,
@@ -430,7 +434,7 @@ impl Engine {
             package: None,
             // Until the app says it does.
             allows_update: false,
-            state_encrypted: Some(keys.in_store()),
+            state_encrypted: Some(keys.encrypted()),
         };
         let old_node_key = old_node_key(state_dir);
         let device = runtime

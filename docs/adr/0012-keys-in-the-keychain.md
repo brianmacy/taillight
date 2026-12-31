@@ -37,6 +37,9 @@ state in the Keychain, and so do Apple's guidelines for secrets.
 7. **Control is told** whether the keys are kept encrypted (`HostInfo.StateEncrypted`, fork `.36`): yes only while every
    private key of the node (machine, node and Tailnet Lock keys) is read from the Keychain, no while `keys.json` is there,
    whether from `encrypt_state: false` or because the Keychain can't take or give them. An encrypted disk doesn't count.
+   Since 0.1.11 the keychain counts too (brianmacy/taillight#44): yes only for the data protection keychain, tied to this
+   Mac, as the fork's `docs/device-posture.md` defines it. The System keychain, which the tunnel gets (2.), is unlocked by
+   a key on the same disk, so control is told no there.
 
 ## What it does not do
 

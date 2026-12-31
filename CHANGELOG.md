@@ -6,6 +6,9 @@ What changed for users, newest first. Earlier versions are described in their re
 
 - When the app says that updates don't install by themselves, as it does when it quits, and the tunnel can't pass that on
   to control at once, the tunnel tries again at its next refresh. Before, control could keep hearing yes (#44).
+- Control is told that this Mac's keys are kept encrypted only where they are in the data protection keychain. The tunnel
+  gets the System keychain, which a key on the same disk unlocks, so control is now told no: a posture rule on
+  `node:tsStateEncrypted` no longer lets this Mac in for it (#44).
 
 ## 0.1.10
 

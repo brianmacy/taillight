@@ -2,19 +2,32 @@
 //! folder (docs/adr/0012-keys-in-the-keychain.md). The keys move between the two when the tunnel starts, so a device
 //! keeps who it is.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 use tailscale::keys::PersistState;
 
 /// The node's keys, in the state folder, where no store of secrets is used.
 pub(crate) const KEY_FILE: &str = "keys.json";
 
+/// What kind of store holds a secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// One that is tied to this device, as the data protection keychain: what the fork's `docs/device-posture.md` counts
+    /// as encrypted.
+    Protected,
+    /// One that a key on the same disk opens, as the System keychain.
+    FileBased,
+}
+
 /// A place for one secret, kept apart from files.
 pub trait Secrets: Send + Sync {
-    /// The secret; `None` if there is none.
-    fn read(&self) -> Result<Option<Vec<u8>>, String>;
-    /// Keeps `secret`, in place of any before.
-    fn write(&self, secret: &[u8]) -> Result<(), String>;
+    /// The secret and what holds it; `None` if there is none.
+    fn read(&self) -> Result<Option<(Vec<u8>, Kept)>, String>;
+    /// Keeps `secret`, in place of any before, and says what holds it.
+    fn write(&self, secret: &[u8]) -> Result<Kept, String>;
     /// Removes the secret, if there is one.
     fn delete(&self) -> Result<(), String>;
 }
@@ -30,6 +43,8 @@ pub(crate) struct Keys {
     file: PathBuf,
     /// The store of secrets, if they are kept there.
     secrets: Option<Box<dyn Secrets>>,
+    /// What in the store holds the keys, once they were read from it or kept in it.
+    kept: Mutex<Option<Kept>>,
 }
 
 impl Keys {
@@ -38,6 +53,7 @@ impl Keys {
         Keys {
             file: state_dir.join(KEY_FILE),
             secrets,
+            kept: Mutex::new(None),
         }
     }
 
@@ -57,7 +73,8 @@ impl Keys {
                 return self.load_file().await;
             }
         };
-        if let Some(kept) = kept {
+        if let Some((kept, by)) = kept {
+            *self.kept.lock().unwrap_or_else(|e| e.into_inner()) = Some(by);
             let keys = parse(&kept)?;
             if file {
                 self.remove_file("they are in the Keychain");
@@ -91,6 +108,14 @@ impl Keys {
         self.secrets.is_some() && !self.file.exists()
     }
 
+    /// Whether the keys count as kept encrypted for control: all of them in the store of secrets ([`Keys::in_store`]),
+    /// and held there by what is tied to this device. The System keychain, which a key on the same disk opens, is not
+    /// (brianmacy/taillight#44).
+    pub(crate) fn encrypted(&self) -> bool {
+        self.in_store()
+            && *self.kept.lock().unwrap_or_else(|e| e.into_inner()) == Some(Kept::Protected)
+    }
+
     /// Whether `keys.json` is there.
     pub(crate) fn file_exists(&self) -> bool {
         self.file.exists()
@@ -106,7 +131,7 @@ impl Keys {
 
     /// Moves keys that are in `secrets` back into their file, for a tunnel that no longer keeps them there.
     pub(crate) async fn take_out_of(&self, secrets: &dyn Secrets) -> Result<(), String> {
-        let Some(kept) = secrets.read()? else {
+        let Some((kept, _)) = secrets.read()? else {
             return Ok(());
         };
         if !self.file.exists() {
@@ -123,9 +148,12 @@ impl Keys {
             key_state: keys.clone(),
         })
         .map_err(|e| e.to_string())?;
-        secrets.write(&written)?;
+        let by = secrets.write(&written)?;
         match secrets.read()? {
-            Some(read) if read == written => Ok(()),
+            Some((read, _)) if read == written => {
+                *self.kept.lock().unwrap_or_else(|e| e.into_inner()) = Some(by);
+                Ok(())
+            }
             _ => Err("the Keychain did not give the keys back as they were kept".into()),
         }
     }
@@ -162,17 +190,28 @@ mod tests {
 
     use super::*;
 
-    /// A store of secrets in memory: the Keychain itself is tested in taillight-mac-sys.
+    /// A store of secrets in memory, which says it is the data protection keychain or, with the second field, a
+    /// file-based one: the Keychain itself is tested in taillight-mac-sys.
     #[derive(Clone, Default)]
-    struct Memory(Arc<Mutex<Option<Vec<u8>>>>);
+    struct Memory(Arc<Mutex<Option<Vec<u8>>>>, bool);
+
+    impl Memory {
+        fn kept(&self) -> Kept {
+            if self.1 {
+                Kept::FileBased
+            } else {
+                Kept::Protected
+            }
+        }
+    }
 
     impl Secrets for Memory {
-        fn read(&self) -> Result<Option<Vec<u8>>, String> {
-            Ok(self.0.lock().unwrap().clone())
+        fn read(&self) -> Result<Option<(Vec<u8>, Kept)>, String> {
+            Ok(self.0.lock().unwrap().clone().map(|s| (s, self.kept())))
         }
-        fn write(&self, secret: &[u8]) -> Result<(), String> {
+        fn write(&self, secret: &[u8]) -> Result<Kept, String> {
             *self.0.lock().unwrap() = Some(secret.to_vec());
-            Ok(())
+            Ok(self.kept())
         }
         fn delete(&self) -> Result<(), String> {
             *self.0.lock().unwrap() = None;
@@ -184,10 +223,10 @@ mod tests {
     struct Broken;
 
     impl Secrets for Broken {
-        fn read(&self) -> Result<Option<Vec<u8>>, String> {
+        fn read(&self) -> Result<Option<(Vec<u8>, Kept)>, String> {
             Err("locked".into())
         }
-        fn write(&self, _: &[u8]) -> Result<(), String> {
+        fn write(&self, _: &[u8]) -> Result<Kept, String> {
             Err("locked".into())
         }
         fn delete(&self) -> Result<(), String> {
@@ -268,5 +307,32 @@ mod tests {
         let stored = Keys::new(dir.path(), Some(Box::new(Memory::default())));
         stored.load().await.unwrap();
         assert!(stored.in_store(), "moved into the store");
+    }
+
+    /// The keys count as encrypted only in a store tied to this device: in a file-based one, as the System keychain that
+    /// the tunnel gets, they don't, whether they moved there just now or were read from it (#44).
+    #[tokio::test]
+    async fn keys_in_a_file_based_keychain_are_not_encrypted() {
+        let dir = tempfile::tempdir().unwrap();
+        Keys::new(dir.path(), None).load().await.unwrap();
+        let file_based = Memory(Arc::default(), true);
+        let moved = Keys::new(dir.path(), Some(Box::new(file_based.clone())));
+        moved.load().await.unwrap();
+        assert!(moved.in_store());
+        assert!(!moved.encrypted(), "moved into a file-based keychain");
+        let read = Keys::new(dir.path(), Some(Box::new(file_based)));
+        read.load().await.unwrap();
+        assert!(!read.encrypted(), "read from a file-based keychain");
+
+        let dir = tempfile::tempdir().unwrap();
+        let protected = Memory::default();
+        let new = Keys::new(dir.path(), Some(Box::new(protected.clone())));
+        new.load().await.unwrap();
+        assert!(new.encrypted(), "kept in the data protection keychain");
+        let read = Keys::new(dir.path(), Some(Box::new(protected)));
+        read.load().await.unwrap();
+        assert!(read.encrypted(), "read from the data protection keychain");
+        let plain = Keys::new(dir.path(), None);
+        assert!(!plain.encrypted(), "no store");
     }
 }

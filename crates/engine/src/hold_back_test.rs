@@ -13,10 +13,10 @@ struct Mac(Mutex<Vec<TunnelSettings>>, AtomicBool, bool);
 struct Locked;
 
 impl Secrets for Locked {
-    fn read(&self) -> Result<Option<Vec<u8>>, String> {
+    fn read(&self) -> Result<Option<(Vec<u8>, Kept)>, String> {
         Err("locked".into())
     }
-    fn write(&self, _: &[u8]) -> Result<(), String> {
+    fn write(&self, _: &[u8]) -> Result<Kept, String> {
         Err("locked".into())
     }
     fn delete(&self) -> Result<(), String> {

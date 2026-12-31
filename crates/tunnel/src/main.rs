@@ -17,7 +17,7 @@ use taillight_core::{
     traffic::Counters,
     tunnel_settings::TunnelSettings,
 };
-use taillight_engine::{Keeper, Os, Secrets};
+use taillight_engine::{Keeper, Kept, Os, Secrets};
 use taillight_mac_sys::{
     backups, host, interfaces, keychain, network_dns,
     tunnel::{self, StartOptions, Tunnel, TunnelHandler},
@@ -34,19 +34,27 @@ const KEYCHAIN_ACCOUNT: &str = "node-keys";
 struct Keychain(keychain::Item);
 
 impl Secrets for Keychain {
-    fn read(&self) -> Result<Option<Vec<u8>>, String> {
+    fn read(&self) -> Result<Option<(Vec<u8>, Kept)>, String> {
         let read = self.0.read().map_err(|e| e.to_string())?;
-        Ok(read.map(|(secret, _)| secret))
+        Ok(read.map(|(secret, keychain)| (secret, kept(keychain))))
     }
 
-    fn write(&self, secret: &[u8]) -> Result<(), String> {
-        let kept = self.0.write(secret).map_err(|e| e.to_string())?;
-        tracing::info!(?kept, "the node's keys are in the Keychain");
-        Ok(())
+    fn write(&self, secret: &[u8]) -> Result<Kept, String> {
+        let keychain = self.0.write(secret).map_err(|e| e.to_string())?;
+        tracing::info!(?keychain, "the node's keys are in the Keychain");
+        Ok(kept(keychain))
     }
 
     fn delete(&self) -> Result<(), String> {
         self.0.delete().map_err(|e| e.to_string())
+    }
+}
+
+/// What the engine is told of `keychain`: only the data protection keychain is tied to this Mac.
+fn kept(keychain: keychain::Keychain) -> Kept {
+    match keychain {
+        keychain::Keychain::DataProtection => Kept::Protected,
+        keychain::Keychain::File => Kept::FileBased,
     }
 }
 
