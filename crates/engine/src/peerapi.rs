@@ -523,11 +523,11 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// The first pause before the PeerAPI starts again by itself; each later one in [`RESTART_SPAN`] is twice the last,
 /// up to [`RESTART_PAUSE_MOST`] (#45).
-const RESTART_PAUSE: Duration = Duration::from_secs(1);
+pub(crate) const RESTART_PAUSE: Duration = Duration::from_secs(1);
 /// The longest pause between two restarts.
 const RESTART_PAUSE_MOST: Duration = Duration::from_secs(60);
 /// The most restarts in any [`RESTART_SPAN`]: past them, the next waits until the first has aged out.
-const RESTARTS_MOST: usize = 6;
+pub(crate) const RESTARTS_MOST: usize = 6;
 /// The span over which restarts count.
 const RESTART_SPAN: Duration = Duration::from_secs(10 * 60);
 

@@ -1418,7 +1418,7 @@ async fn start_taildrop(shared: &Arc<Shared>, port: u16) -> Result<(), String> {
 /// Waits for `api` to end, and if it ended by itself while it is still the one running, as when a fault ended its
 /// stack's task (#45), starts it again on the same port, after a pause that grows with each restart and within a limit
 /// ([`peerapi::Restarts`]). A start that fails is tried again in the same way. One that was stopped or replaced, or that
-/// the app no longer wants, is left as it is.
+/// the app no longer wants, is left as it is, and isn't counted.
 fn heal_taildrop(
     shared: std::sync::Weak<Shared>,
     api: &Arc<peerapi::PeerApi>,
@@ -1434,38 +1434,31 @@ fn heal_taildrop(
                 let Some(shared) = shared.upgrade() else {
                     return;
                 };
+                let _changing = shared.changing_peerapi.lock().await;
+                if !still_to_heal(&shared, ours.as_ref()) {
+                    return;
+                }
                 lock(&shared.restarts).next(std::time::Instant::now())
             };
-            tracing::warn!(
-                port,
-                pause_ms = pause.as_millis() as u64,
-                "the PeerAPI ended by itself: it starts again"
-            );
+            let pause_ms = pause.as_millis() as u64;
+            if ours.is_some() {
+                tracing::warn!(
+                    port,
+                    pause_ms,
+                    "the PeerAPI ended by itself: it starts again"
+                );
+            } else {
+                tracing::warn!(port, pause_ms, "the PeerAPI is tried again");
+            }
             tokio::time::sleep(pause).await;
             let Some(shared) = shared.upgrade() else {
                 return;
             };
-            if *shared.stopping.borrow() {
-                return;
-            }
             let _changing = shared.changing_peerapi.lock().await;
-            if !shared.taildrop_on.load(Ordering::Relaxed) {
+            if !still_to_heal(&shared, ours.as_ref()) {
                 return;
             }
-            {
-                let mut running = lock(&shared.peerapi);
-                let still = match (running.as_ref(), &ours) {
-                    (Some(running), Some(ours)) => {
-                        std::sync::Weak::ptr_eq(&Arc::downgrade(running), ours)
-                    }
-                    (None, None) => true,
-                    _ => false,
-                };
-                if !still {
-                    return;
-                }
-                running.take();
-            }
+            lock(&shared.peerapi).take();
             // Boxed, as starting it again starts this again.
             let again: std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>> =
                 Box::pin(start_taildrop(&shared, port));
@@ -1477,6 +1470,20 @@ fn heal_taildrop(
                 }
             }
         }
+    }
+}
+
+/// Whether the PeerAPI is still to be started again by [`heal_taildrop`]: the engine isn't stopping, the app still
+/// wants files taken, and what runs is still `ours`, the one that ended, or none after a start that failed. Called with
+/// [`Shared::changing_peerapi`] held.
+fn still_to_heal(shared: &Shared, ours: Option<&std::sync::Weak<peerapi::PeerApi>>) -> bool {
+    if *shared.stopping.borrow() || !shared.taildrop_on.load(Ordering::Relaxed) {
+        return false;
+    }
+    match (lock(&shared.peerapi).as_ref(), ours) {
+        (Some(running), Some(ours)) => std::sync::Weak::ptr_eq(&Arc::downgrade(running), ours),
+        (None, None) => true,
+        _ => false,
     }
 }
 

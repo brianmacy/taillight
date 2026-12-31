@@ -993,17 +993,25 @@ fn full_path_with_taildrop() {
 /// tunnel reconnects: the PeerAPI starts again on its port by itself, and a file sent then arrives (#45).
 #[test]
 fn taildrop_comes_back_after_its_stack_ended() {
-    with_watchdog(|| taildrop_after_its_stack_ended(0));
+    with_watchdog(|| taildrop_after_its_stack_ended(0, 0));
 }
 
 /// #45: a restart that fails is tried again by itself, after a longer pause.
 #[test]
 fn taildrop_comes_back_after_a_restart_failed() {
-    with_watchdog(|| taildrop_after_its_stack_ended(1));
+    with_watchdog(|| taildrop_after_its_stack_ended(1, 0));
 }
 
-/// Ends the PeerAPI's stack, with the next `failing` starts of it failing, and checks that it serves files again.
-fn taildrop_after_its_stack_ended(failing: u64) {
+/// #45: Taildrop turned off and on, more often than restarts may come, is no restart: the stack's end after it is
+/// healed after the first pause.
+#[test]
+fn turning_taildrop_off_and_on_is_no_restart() {
+    with_watchdog(|| taildrop_after_its_stack_ended(0, peerapi::RESTARTS_MOST + 1));
+}
+
+/// Turns Taildrop off and on `toggles` times, ends the PeerAPI's stack with the next `failing` starts of it failing,
+/// and checks that it serves files again; without a failing start, after the first pause.
+fn taildrop_after_its_stack_ended(failing: u64, toggles: usize) {
     let Tailnet { engine, net, .. } = tailnet();
     let Net {
         runtime: peer_runtime,
@@ -1011,6 +1019,10 @@ fn taildrop_after_its_stack_ended(failing: u64) {
         ..
     } = &net;
     assert_eq!(engine.answer(Request::Taildrop { on: true }), Response::Ok);
+    for _ in 0..toggles {
+        assert_eq!(engine.answer(Request::Taildrop { on: false }), Response::Ok);
+        assert_eq!(engine.answer(Request::Taildrop { on: true }), Response::Ok);
+    }
     let port = wait_for_status(&engine, "the PeerAPI in the status", |s| {
         s.peerapi_port.is_some()
     })
@@ -1033,6 +1045,13 @@ fn taildrop_after_its_stack_ended(failing: u64) {
             "the PeerAPI was not started again"
         );
         std::thread::sleep(Duration::from_millis(50));
+    }
+    if failing == 0 {
+        let back = start.elapsed();
+        assert!(
+            back < peerapi::RESTART_PAUSE + Duration::from_secs(5),
+            "back after {back:?}"
+        );
     }
     drop(ended);
     assert_eq!(engine.status().peerapi_port, Some(port));
