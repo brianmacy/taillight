@@ -103,6 +103,15 @@ impl Os for MacOs {
         with_port(network_dns::default_resolvers())
     }
 
+    fn encrypted_dns(&self) -> bool {
+        network_dns::encrypted_dns().unwrap_or_else(|e| {
+            // Taken as encrypted: names under ts.net that MagicDNS doesn't know are then answered as unknown, rather
+            // than asked in the clear.
+            tracing::error!("can't tell whether the Mac's DNS is encrypted: {e}");
+            true
+        })
+    }
+
     fn watch_networks(
         &self,
         changed: Box<dyn Fn() + Send + Sync>,

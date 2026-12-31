@@ -180,6 +180,16 @@ impl TailnetDns {
         self
     }
 
+    /// With `ts.net` answered here alone, where [`Self::needs_ts_net_route`]: the names MagicDNS knows, a shared
+    /// device's too, and the rest unknown. For a Mac whose own resolving is encrypted, where the network's resolvers
+    /// would be asked in the clear (#46).
+    pub fn with_ts_net_answered_here(mut self) -> Self {
+        if self.needs_ts_net_route() {
+            self.routes.insert(TS_NET.into(), Vec::new());
+        }
+        self
+    }
+
     /// Whether `name` is that of a resolver asked over HTTPS whose address is not known: it can't be asked
     /// for that itself.
     pub fn is_resolvers_name(&self, name: &str) -> bool {

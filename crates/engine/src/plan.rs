@@ -104,17 +104,21 @@ pub fn magic_dns_records(tailnet_dns: &TailnetDns, me: &Device, peers: &[Peer]) 
 /// route for it (#43, [`TailnetDns::with_ts_net_route`]), but only while Taillight's DNS is in use and no exit node takes
 /// the default routes. Through an exit node every name goes to its resolvers, `*.ts.net` too, and none to the
 /// network's outside the tunnel. `default_resolvers`, another VPN's where it has the Mac's default (#46), is read only
-/// when it is needed.
+/// when it is needed; `None` where the Mac's own resolving is encrypted, and then those names are answered here alone
+/// rather than asked in the clear ([`TailnetDns::with_ts_net_answered_here`]).
 pub fn tailnet_dns_in_use(
     tailnet_dns: TailnetDns,
     settings: &Settings,
     choice: &Choice,
-    default_resolvers: impl FnOnce() -> Vec<SocketAddr>,
+    default_resolvers: impl FnOnce() -> Option<Vec<SocketAddr>>,
 ) -> TailnetDns {
     if !settings.accept_dns || choice.default_routes || !tailnet_dns.needs_ts_net_route() {
         return tailnet_dns;
     }
-    tailnet_dns.with_ts_net_route(&default_resolvers())
+    match default_resolvers() {
+        Some(resolvers) => tailnet_dns.with_ts_net_route(&resolvers),
+        None => tailnet_dns.with_ts_net_answered_here(),
+    }
 }
 
 /// Works out the route preferences and the tunnel's settings.
@@ -591,6 +595,15 @@ pub(crate) mod tests {
 
     /// What a refresh does with `ts.net` (#43): the tailnet's DNS as it is used, and the match domains macOS is told.
     fn ts_net(settings: &Settings, network: &[SocketAddr]) -> (TailnetDns, Option<Vec<String>>) {
+        ts_net_with(settings, Some(network.to_vec()))
+    }
+
+    /// [`ts_net`], with the Mac's resolvers as [`tailnet_dns_in_use`] is given them: `None` where its resolving is
+    /// encrypted.
+    fn ts_net_with(
+        settings: &Settings,
+        resolvers: Option<Vec<SocketAddr>>,
+    ) -> (TailnetDns, Option<Vec<String>>) {
         let tailnet = TailnetDns {
             magic_dns: true,
             search_domains: vec!["example.ts.net".into()],
@@ -602,9 +615,22 @@ pub(crate) mod tests {
             true,
             std::time::Instant::now(),
         );
-        let dns = tailnet_dns_in_use(tailnet, settings, &choice, || network.to_vec());
+        let dns = tailnet_dns_in_use(tailnet, settings, &choice, || resolvers);
         let plan = super::plan(settings, &choice, ME, &peers(), &[], &dns);
         (dns, plan.tunnel.dns.map(|d| d.match_domains))
+    }
+
+    /// #46: where the Mac asks over HTTPS or TLS, `ts.net` still comes to MagicDNS, but the names it doesn't know are
+    /// answered as unknown and never asked of anyone in the clear.
+    #[test]
+    fn with_encrypted_dns_ts_net_is_answered_here_alone() {
+        let (dns, match_domains) = ts_net_with(&settings("", true), None);
+        assert_eq!(dns.routes.get("ts.net"), Some(&Vec::new()));
+        assert!(match_domains.unwrap().contains(&"ts.net".to_string()));
+        assert!(matches!(
+            dns.upstream("missing.other.ts.net", false, &[]),
+            taillight_core::dns::Upstream::Nowhere
+        ));
     }
 
     fn lan() -> Vec<SocketAddr> {

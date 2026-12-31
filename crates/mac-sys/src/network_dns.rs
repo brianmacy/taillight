@@ -7,7 +7,9 @@
 //! taken.
 //!
 //! Names that leave MagicDNS, those under `ts.net` that it doesn't know (#43), go instead where the Mac's own resolving
-//! sends them: [`default_resolvers`], the primary service's, also another VPN's, but never this tunnel's (#46).
+//! sends them: [`default_resolvers`], the primary service's, also another VPN's, but never this tunnel's (#46). A
+//! profile or app may have the Mac ask over HTTPS or TLS instead; those settings aren't in the store, only in the Network
+//! Extension framework's preferences, and [`encrypted_dns`] looks for them there.
 //!
 //! [`watch`] tells of changes to the Mac's networks as SystemConfiguration has them, so that nothing has to look
 //! again and again.
@@ -213,6 +215,32 @@ pub fn default_resolvers() -> Vec<IpAddr> {
     })
 }
 
+/// Where the Network Extension framework keeps its configurations, those that profiles install among them. A keyed
+/// archive that anyone may read.
+const EXTENSION_PREFERENCES: &str = "/Library/Preferences/com.apple.networkextension.plist";
+
+/// The classes of DNS settings over HTTPS and over TLS, as their archives name them.
+const ENCRYPTED_DNS_CLASSES: [&[u8]; 2] = [b"NEDNSOverHTTPSSettings", b"NEDNSOverTLSSettings"];
+
+/// Whether a configuration of the Mac's has its DNS asked over HTTPS or TLS, as a profile or an app sets it up (#46).
+/// Such a configuration counts whether or not it is turned on. Without the framework's preferences there is none; an
+/// error if they can't be read.
+pub fn encrypted_dns() -> Result<bool, String> {
+    match std::fs::read(EXTENSION_PREFERENCES) {
+        Ok(preferences) => Ok(names_encrypted_dns(&preferences)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{EXTENSION_PREFERENCES}: {e}")),
+    }
+}
+
+/// Whether an archive of the framework's names one of [`ENCRYPTED_DNS_CLASSES`]. A binary property list keeps an ASCII
+/// string as its bytes, so the names are looked for as they are, also in archives within the archive.
+fn names_encrypted_dns(archive: &[u8]) -> bool {
+    ENCRYPTED_DNS_CLASSES
+        .iter()
+        .any(|class| archive.windows(class.len()).any(|bytes| bytes == *class))
+}
+
 /// The primary service and the services in the user's order, as the store has them now; `None` without a store.
 fn services() -> Option<(Option<Service>, Vec<Service>)> {
     let store = store()?;
@@ -295,6 +323,26 @@ fn strings(dictionary: &CFDictionary<CFString, CFType>, key: &'static str) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Settings archived by the Network Extension framework, made by `testdata/encrypted-dns.swift`.
+    #[test]
+    fn dns_settings_over_https_or_tls_are_told_from_plain_ones() {
+        assert!(names_encrypted_dns(include_bytes!(
+            "../testdata/encrypted-dns-https.plist"
+        )));
+        assert!(names_encrypted_dns(include_bytes!(
+            "../testdata/encrypted-dns-tls.plist"
+        )));
+        assert!(!names_encrypted_dns(include_bytes!(
+            "../testdata/encrypted-dns-plain.plist"
+        )));
+    }
+
+    /// Reads this Mac's preferences as they are, without telling what they hold.
+    #[test]
+    fn the_extension_preferences_can_be_read() {
+        encrypted_dns().unwrap();
+    }
 
     fn service(id: &str, interface: Option<&str>, resolvers: &[&str]) -> Service {
         Service {

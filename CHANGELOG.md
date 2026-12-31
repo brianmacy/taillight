@@ -2,6 +2,11 @@
 
 What changed for users, newest first. Earlier versions are described in their release commits.
 
+## Unreleased
+
+- Where a profile or app has this Mac ask DNS over HTTPS or TLS, names under `ts.net` that MagicDNS doesn't know are
+  answered as unknown, no longer asked of the network's DNS servers in the clear (#46).
+
 ## 0.1.11
 
 - A device of your tailnet could stop part of the tunnel with one packet: receiving files and answering DNS queries over

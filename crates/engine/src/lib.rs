@@ -160,6 +160,12 @@ pub trait Os: Send + Sync + 'static {
     fn default_resolvers(&self) -> Vec<SocketAddr> {
         Vec::new()
     }
+    /// Whether the Mac's own resolving is encrypted, over HTTPS or TLS, as a profile or app sets it up: then names under
+    /// `ts.net` that MagicDNS doesn't know are answered as unknown, not asked of [`Os::default_resolvers`] in the clear
+    /// (#46). It should say yes if it can't tell.
+    fn encrypted_dns(&self) -> bool {
+        false
+    }
     /// Calls `changed` when the Mac's networks change, until what it returns is dropped; `None` if they can't be
     /// watched, and then they are read again at each `REFRESH`.
     fn watch_networks(&self, changed: Box<dyn Fn() + Send + Sync>) -> Option<NetworkWatch> {
@@ -2362,7 +2368,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
     };
     *lock(&shared.subnet_routes) = Arc::new(plan::used_subnet_routes(&peers));
     let tailnet_dns = plan::tailnet_dns_in_use(tailnet_dns, &settings, &choice, || {
-        shared.os.default_resolvers()
+        (!shared.os.encrypted_dns()).then(|| shared.os.default_resolvers())
     });
     let plan = plan::plan(
         &settings,

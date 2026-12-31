@@ -1532,6 +1532,28 @@ mod tests {
         assert_eq!(Packet::parse(&missing).unwrap().rcode(), RCODE::NameError);
     }
 
+    /// #46: with `ts.net` answered here alone, as where the Mac's resolving is encrypted, a shared device's name is
+    /// still MagicDNS's, and a name it doesn't know is answered as unknown without being asked of anyone.
+    #[tokio::test]
+    async fn answered_here_alone_ts_net_names_go_nowhere() {
+        let (_, sent) = network_resolver().await;
+        let mut view = view(magic().with_ts_net_answered_here(), Routes::default());
+        view.records
+            .add("device.other.ts.net", "100.64.0.9".parse().unwrap());
+        let dns = Dns::default();
+        dns.set_view(view);
+        let ask = |name: &str| {
+            let query = query(name);
+            let dns = &dns;
+            async move { dns.answer(&no_tunnel, &query, false).await.unwrap() }
+        };
+        let shared = ask("device.other.ts.net").await;
+        assert_eq!(Packet::parse(&shared).unwrap().answers.len(), 1);
+        let missing = ask("missing.other.ts.net").await;
+        assert_eq!(Packet::parse(&missing).unwrap().rcode(), RCODE::NameError);
+        assert!(lock(&sent).is_empty());
+    }
+
     /// Once the tailnet's DNS without the `ts.net` route is set, as before an exit node's default routes are applied, a
     /// name under `ts.net` that MagicDNS doesn't know no longer goes to the Mac's resolver; the rest still answers (#46).
     #[tokio::test]

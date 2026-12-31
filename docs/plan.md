@@ -393,7 +393,11 @@ hysteresis from fixed series of pings (a brief better score never moves it; 30 a
   default routes, and the Mac's default resolvers are others than MagicDNS's own: names under it that MagicDNS doesn't
   know go to those, read again when the network or its DNS servers change. The default resolvers are the primary service's,
   also another VPN's, as the Mac itself would ask them, never this tunnel's: while it is primary, the network's (#46). Another
-  VPN that is primary without resolvers, or no resolvers at all, leaves `ts.net` out. Control
+  VPN that is primary without resolvers, or no resolvers at all, leaves `ts.net` out. Where a configuration of the Mac's
+  (a profile's or an app's) asks over HTTPS or TLS, those names would leave in the clear instead: `ts.net` is then answered
+  by MagicDNS alone, and names it doesn't know are unknown (#46). Such configurations aren't in SystemConfiguration's store;
+  they are found by their classes' names in `/Library/Preferences/com.apple.networkextension.plist`, turned on or not, and
+  if that can't be read it counts as encrypted. Control
   may stop sending that route to nodes of capability version 154. All names (`""`) only when the tailnet sets global resolvers
   ("override local DNS") or an exit node is on, so DNS goes where the traffic goes. Search domains: the tailnet's `Domains`.
   They are match domains too, also next to `""`: macOS searches only those for ordinary queries, so short names need them.
