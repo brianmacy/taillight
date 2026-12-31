@@ -62,7 +62,7 @@ pub(crate) const PORTS: RangeInclusive<u16> = 40000..=49151;
 pub(crate) const MAX_MESSAGE: usize = 65535;
 
 /// What DNS answers with; the engine replaces it at each refresh.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct View {
     /// MagicDNS's names.
     pub records: Records,
@@ -198,6 +198,15 @@ impl Dns {
     /// Replaces what DNS answers with.
     pub fn set_view(&self, view: View) {
         *lock(&self.view) = Arc::new(view);
+    }
+
+    /// Answers with `tailnet` from now on, the rest of the view as it is: before macOS is given an exit node's
+    /// default routes, so that the `ts.net` route to the Mac's resolvers is gone first (#46).
+    pub fn set_tailnet(&self, tailnet: TailnetDns) {
+        let mut view = lock(&self.view);
+        let mut next = View::clone(&view);
+        next.tailnet = tailnet;
+        *view = Arc::new(next);
     }
 
     /// Takes a resolver's answer to a query sent through the tunnel out of the packets for macOS.
@@ -1483,6 +1492,29 @@ mod tests {
         );
         assert_eq!(Packet::parse(&found).unwrap().answers.len(), 2);
         assert_eq!(Packet::parse(&missing).unwrap().rcode(), RCODE::NameError);
+    }
+
+    /// Once the tailnet's DNS without the `ts.net` route is set, as before an exit node's default routes are applied, a
+    /// name under `ts.net` that MagicDNS doesn't know no longer goes to the Mac's resolver; the rest still answers (#46).
+    #[tokio::test]
+    async fn without_its_route_ts_net_no_longer_goes_to_the_network() {
+        let (at, sent) = network_resolver().await;
+        let mut view = view(magic().with_ts_net_route(&[at]), Routes::default());
+        view.records
+            .add("device.other.ts.net", "100.64.0.9".parse().unwrap());
+        let dns = Dns::default();
+        dns.set_view(view);
+        dns.set_tailnet(magic());
+        let ask = |name: &str| {
+            let query = query(name);
+            let dns = &dns;
+            async move { dns.answer(&no_tunnel, &query, false).await.unwrap() }
+        };
+        let missing = ask("missing.other.ts.net").await;
+        assert!(lock(&sent).is_empty(), "the name went to the network");
+        assert_ne!(Packet::parse(&missing).unwrap().rcode(), RCODE::NoError);
+        let shared = ask("device.other.ts.net").await;
+        assert_eq!(Packet::parse(&shared).unwrap().answers.len(), 1);
     }
 
     /// A network resolver for `ts.net` that doesn't answer gives SERVFAIL, in the time any other route's resolver

@@ -2374,6 +2374,11 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
     );
 
     let routes = plan.tunnel.routes.clone();
+    if choice.default_routes {
+        // Until the view below, names would still go by the last one, with `ts.net` to the Mac's resolvers, while
+        // macOS already sends everything to the exit node (#46).
+        shared.dns.set_tailnet(tailnet_dns.clone());
+    }
     let applying = apply(shared, &plan).await;
     // Whether or not all of it was applied: the icon must not say an exit node or blocking that is not so.
     let leaving = leaving(shared);

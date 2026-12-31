@@ -16,6 +16,8 @@ What changed for users, newest first. Earlier versions are described in their re
 - Names under `ts.net` that MagicDNS doesn't know go where this Mac's own resolving sends them: with another VPN that
   has the Mac's default, to its resolvers, rather than past it to the local network's. If that VPN has none, `ts.net`
   is left out (#46).
+- When an exit node is turned on, the `ts.net` route to the Mac's resolvers is gone before macOS gets the exit node's
+  routes, so that no such name leaves outside the tunnel meanwhile (#46).
 
 ## 0.1.10
 
