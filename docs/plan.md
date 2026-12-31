@@ -386,8 +386,10 @@ hysteresis from fixed series of pings (a brief better score never moves it; 30 a
   domain, the split-DNS domains (`Routes`) and the reverse zones `64.100.in-addr.arpa` … and `0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa`;
   everything else stays with the Mac's own resolvers. `ts.net` too (#43, as Go's af91a8820) where MagicDNS is on, a domain it
   answers for alone lies under `ts.net`, control sends no `ts.net` route, the tailnet takes no other names, no exit node takes the
-  default routes, and the network the Mac is on has resolvers other than MagicDNS's own: names under it that MagicDNS doesn't
-  know go to those, read again when the network or its DNS servers change. Without such resolvers `ts.net` is left out. Control
+  default routes, and the Mac's default resolvers are others than MagicDNS's own: names under it that MagicDNS doesn't
+  know go to those, read again when the network or its DNS servers change. The default resolvers are the primary service's,
+  also another VPN's, as the Mac itself would ask them, never this tunnel's: while it is primary, the network's (#46). Another
+  VPN that is primary without resolvers, or no resolvers at all, leaves `ts.net` out. Control
   may stop sending that route to nodes of capability version 154. All names (`""`) only when the tailnet sets global resolvers
   ("override local DNS") or an exit node is on, so DNS goes where the traffic goes. Search domains: the tailnet's `Domains`.
   They are match domains too, also next to `""`: macOS searches only those for ordinary queries, so short names need them.

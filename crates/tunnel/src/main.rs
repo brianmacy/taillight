@@ -58,6 +58,15 @@ fn kept(keychain: keychain::Keychain) -> Kept {
     }
 }
 
+/// DNS servers, on DNS's port.
+fn with_port(servers: Vec<std::net::IpAddr>) -> Vec<std::net::SocketAddr> {
+    let dns = 53;
+    servers
+        .into_iter()
+        .map(|ip| std::net::SocketAddr::new(ip, dns))
+        .collect()
+}
+
 /// The tunnel, as the engine sees macOS.
 struct MacOs(Tunnel);
 
@@ -87,11 +96,11 @@ impl Os for MacOs {
     }
 
     fn network_resolvers(&self) -> Vec<std::net::SocketAddr> {
-        let dns = 53;
-        network_dns::network_resolvers()
-            .into_iter()
-            .map(|ip| std::net::SocketAddr::new(ip, dns))
-            .collect()
+        with_port(network_dns::network_resolvers())
+    }
+
+    fn default_resolvers(&self) -> Vec<std::net::SocketAddr> {
+        with_port(network_dns::default_resolvers())
     }
 
     fn watch_networks(

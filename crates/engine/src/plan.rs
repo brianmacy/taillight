@@ -100,20 +100,21 @@ pub fn magic_dns_records(tailnet_dns: &TailnetDns, me: &Device, peers: &[Peer]) 
     records
 }
 
-/// The tailnet's DNS as Taillight uses it: with `ts.net` routed to the network's own resolvers where control sends no
+/// The tailnet's DNS as Taillight uses it: with `ts.net` routed to the Mac's default resolvers where control sends no
 /// route for it (#43, [`TailnetDns::with_ts_net_route`]), but only while Taillight's DNS is in use and no exit node takes
 /// the default routes. Through an exit node every name goes to its resolvers, `*.ts.net` too, and none to the
-/// network's outside the tunnel. `network_resolvers` is read only when it is needed.
+/// network's outside the tunnel. `default_resolvers`, another VPN's where it has the Mac's default (#46), is read only
+/// when it is needed.
 pub fn tailnet_dns_in_use(
     tailnet_dns: TailnetDns,
     settings: &Settings,
     choice: &Choice,
-    network_resolvers: impl FnOnce() -> Vec<SocketAddr>,
+    default_resolvers: impl FnOnce() -> Vec<SocketAddr>,
 ) -> TailnetDns {
     if !settings.accept_dns || choice.default_routes || !tailnet_dns.needs_ts_net_route() {
         return tailnet_dns;
     }
-    tailnet_dns.with_ts_net_route(&network_resolvers())
+    tailnet_dns.with_ts_net_route(&default_resolvers())
 }
 
 /// Works out the route preferences and the tunnel's settings.

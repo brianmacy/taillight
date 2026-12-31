@@ -6,6 +6,9 @@
 //! (`Setup:/Network/Global/IPv4`'s `ServiceOrder`) that is up on an interface other than a tunnel and has DNS servers is
 //! taken.
 //!
+//! Names that leave MagicDNS, those under `ts.net` that it doesn't know (#43), go instead where the Mac's own resolving
+//! sends them: [`default_resolvers`], the primary service's, also another VPN's, but never this tunnel's (#46).
+//!
 //! [`watch`] tells of changes to the Mac's networks as SystemConfiguration has them, so that nothing has to look
 //! again and again.
 
@@ -158,6 +161,34 @@ fn is_vpn(interface: &str) -> bool {
         .any(|prefix| interface.starts_with(prefix))
 }
 
+impl Service {
+    /// Whether it is this tunnel's own: its DNS servers are MagicDNS's.
+    fn is_ours(&self) -> bool {
+        self.resolvers
+            .iter()
+            .any(|ip| taillight_core::dns::is_magic_dns_address(*ip))
+    }
+}
+
+/// The DNS servers that the Mac's own resolving asks: the primary service's, also when it is another VPN's, whose
+/// tunnel would carry the query, rather than the network's beneath it (#46). While the primary is this tunnel, or
+/// there is none, the network's, as [`choose`] finds them. Another VPN that is primary with none gives none: `ts.net`
+/// is then left out rather than sent past it.
+pub fn choose_default(primary: Option<&Service>, order: &[Service]) -> Vec<IpAddr> {
+    match primary {
+        Some(primary)
+            if !primary.is_ours()
+                && primary
+                    .interface
+                    .as_deref()
+                    .is_some_and(|interface| !interface.is_empty()) =>
+        {
+            primary.resolvers.clone()
+        }
+        _ => choose(primary, order),
+    }
+}
+
 /// The network's DNS servers: the primary service's if it is usable, else those of the first usable service in `order`.
 pub fn choose(primary: Option<&Service>, order: &[Service]) -> Vec<IpAddr> {
     primary
@@ -170,9 +201,21 @@ pub fn choose(primary: Option<&Service>, order: &[Service]) -> Vec<IpAddr> {
 
 /// The network's DNS servers, in its order; empty if there is no network of the Mac's own with any.
 pub fn network_resolvers() -> Vec<IpAddr> {
-    let Some(store) = store() else {
-        return Vec::new();
-    };
+    services().map_or_else(Vec::new, |(primary, order)| {
+        choose(primary.as_ref(), &order)
+    })
+}
+
+/// The DNS servers that the Mac's own resolving asks, in their order, as [`choose_default`] finds them; empty if none.
+pub fn default_resolvers() -> Vec<IpAddr> {
+    services().map_or_else(Vec::new, |(primary, order)| {
+        choose_default(primary.as_ref(), &order)
+    })
+}
+
+/// The primary service and the services in the user's order, as the store has them now; `None` without a store.
+fn services() -> Option<(Option<Service>, Vec<Service>)> {
+    let store = store()?;
     let primary = ["State:/Network/Global/IPv4", "State:/Network/Global/IPv6"]
         .into_iter()
         .find_map(|key| {
@@ -185,7 +228,7 @@ pub fn network_resolvers() -> Vec<IpAddr> {
         .iter()
         .map(|id| service(&store, id))
         .collect();
-    choose(primary.as_ref(), &order)
+    Some((primary, order))
 }
 
 /// A service's interface and DNS servers, as the store has them now.
@@ -308,6 +351,29 @@ mod tests {
         assert!(choose(None, &[]).is_empty());
     }
 
+    /// For names that leave MagicDNS, another VPN that is primary keeps its resolvers, as the Mac would ask them: the
+    /// network's beneath it would see the name (#46). This tunnel as primary gives the network's; another VPN with none
+    /// gives none.
+    #[test]
+    fn the_default_resolvers_are_another_vpns_but_never_ours() {
+        let ours = service(
+            "taillight",
+            Some("utun4"),
+            &["100.100.100.100", "fd7a:115c:a1e0::53"],
+        );
+        let other = service("other-vpn", Some("utun7"), &["10.66.0.1"]);
+        let silent = service("silent-vpn", Some("ipsec0"), &[]);
+        let wifi = service("wifi", Some("en0"), &["10.0.6.1"]);
+        let order = [ours.clone(), other.clone(), wifi.clone()];
+        assert_eq!(choose_default(Some(&other), &order), other.resolvers);
+        assert_eq!(choose_default(Some(&ours), &order), wifi.resolvers);
+        assert_eq!(choose_default(None, &order), wifi.resolvers);
+        assert_eq!(choose_default(Some(&wifi), &order), wifi.resolvers);
+        assert!(choose_default(Some(&silent), &order).is_empty());
+        // The captive portal check still asks the network itself.
+        assert_eq!(choose(Some(&other), &order), wifi.resolvers);
+    }
+
     /// The watch starts on this Mac and stops when dropped. A change can't be made here, so none is waited for.
     #[test]
     fn the_networks_can_be_watched() {
@@ -318,7 +384,7 @@ mod tests {
     /// Reads this Mac's own settings: it may have no network, but what it finds are addresses.
     #[test]
     fn the_networks_resolvers_are_read_without_failing() {
-        for server in network_resolvers() {
+        for server in network_resolvers().into_iter().chain(default_resolvers()) {
             assert!(!server.is_unspecified(), "{server}");
         }
     }

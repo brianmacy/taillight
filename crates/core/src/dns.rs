@@ -76,7 +76,8 @@ pub fn reverse_zones() -> Vec<String> {
     zones
 }
 
-fn is_magic_dns_address(address: IpAddr) -> bool {
+/// Whether `address` is one of MagicDNS's own.
+pub fn is_magic_dns_address(address: IpAddr) -> bool {
     address == IpAddr::V4(MAGIC_DNS_V4) || address == IpAddr::V6(MAGIC_DNS_V6)
 }
 

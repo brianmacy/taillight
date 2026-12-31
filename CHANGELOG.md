@@ -13,6 +13,9 @@ What changed for users, newest first. Earlier versions are described in their re
   such as a right-to-left override, and a link with one is not shown (#44).
 - Taildrop comes back by itself when a fault ends the tunnel's own TCP/IP stack for it, as one crafted packet from a
   peer could (fork #72), on the same port. Before, files were no longer taken until the tunnel reconnected (#45).
+- Names under `ts.net` that MagicDNS doesn't know go where this Mac's own resolving sends them: with another VPN that
+  has the Mac's default, to its resolvers, rather than past it to the local network's. If that VPN has none, `ts.net`
+  is left out (#46).
 
 ## 0.1.10
 

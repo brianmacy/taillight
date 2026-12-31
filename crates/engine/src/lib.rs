@@ -149,10 +149,15 @@ pub trait Os: Send + Sync + 'static {
     fn secrets(&self) -> Option<Box<dyn Secrets>> {
         None
     }
-    /// The DNS servers of the network the Mac is on, not the tunnel's, with their port: for the captive portal check
-    /// (ADR 0013), and for names under `ts.net` that MagicDNS doesn't know (#43). Empty if they can't be told, and then
-    /// nothing is checked, and `ts.net` is left to control's routes.
+    /// The DNS servers of the network the Mac is on, not the tunnel's or another VPN's, with their port: for the
+    /// captive portal check (ADR 0013). Empty if they can't be told, and then nothing is checked.
     fn network_resolvers(&self) -> Vec<SocketAddr> {
+        Vec::new()
+    }
+    /// The DNS servers that the Mac's own resolving asks, with their port: those of another VPN that has the Mac's
+    /// default, never this tunnel's (#46). For names under `ts.net` that MagicDNS doesn't know (#43). Empty if they
+    /// can't be told, and then `ts.net` is left to control's routes.
+    fn default_resolvers(&self) -> Vec<SocketAddr> {
         Vec::new()
     }
     /// Calls `changed` when the Mac's networks change, until what it returns is dropped; `None` if they can't be
@@ -2357,7 +2362,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
     };
     *lock(&shared.subnet_routes) = Arc::new(plan::used_subnet_routes(&peers));
     let tailnet_dns = plan::tailnet_dns_in_use(tailnet_dns, &settings, &choice, || {
-        shared.os.network_resolvers()
+        shared.os.default_resolvers()
     });
     let plan = plan::plan(
         &settings,
