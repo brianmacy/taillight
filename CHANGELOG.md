@@ -4,8 +4,9 @@ What changed for users, newest first. Earlier versions are described in their re
 
 ## Unreleased
 
-- Where a profile or app has this Mac ask DNS over HTTPS or TLS, names under `ts.net` that MagicDNS doesn't know are
-  answered as unknown, no longer asked of the network's DNS servers in the clear (#46).
+- Where a profile or app has this Mac ask DNS over HTTPS or TLS, names under `ts.net` that MagicDNS doesn't know, such
+  as Funnel addresses, go to that resolver, no longer to the network's DNS servers in the clear; devices shared from
+  other tailnets still resolve here (#46).
 - Windows to sign in to a network found to be a captive portal take at most 30 minutes of any hour, and every window
   takes at least 30 seconds of its limit (#44).
 - When receiving files stops by itself, it starts again after a pause that grows each time, at most 6 times in 10

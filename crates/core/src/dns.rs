@@ -19,6 +19,11 @@ pub const PORT: u16 = 53;
 /// of capability version 154 or later (#43), and then Taillight routes it itself: [`TailnetDns::with_ts_net_route`].
 pub const TS_NET: &str = "ts.net";
 
+/// The most names under `ts.net` that [`TailnetDns::with_names_under_ts_net`] gives macOS as match domains of their own.
+/// macOS documents no limit, but Tailscale routes all of `ts.net` rather than each peer's name to avoid such limits
+/// (af91a8820); a tailnet's own domains and routes never count against it.
+pub const MOST_TS_NET_NAMES: usize = 64;
+
 /// A DNS resolver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolver {
@@ -180,14 +185,40 @@ impl TailnetDns {
         self
     }
 
-    /// With `ts.net` answered here alone, where [`Self::needs_ts_net_route`]: the names MagicDNS knows, a shared
-    /// device's too, and the rest unknown. For a Mac whose own resolving is encrypted, where the network's resolvers
-    /// would be asked in the clear (#46).
-    pub fn with_ts_net_answered_here(mut self) -> Self {
-        if self.needs_ts_net_route() {
-            self.routes.insert(TS_NET.into(), Vec::new());
+    /// With `names` that MagicDNS knows under `ts.net`, but outside the tailnet's routes and domains, such as shared
+    /// devices', as domains it answers for alone, where [`Self::needs_ts_net_route`], and without `ts.net` itself: for a
+    /// Mac whose own resolving is encrypted, where the network's resolvers would be asked in the clear (#46). Every other
+    /// name under `ts.net`, such as a Funnel's, stays with that resolving. At most [`MOST_TS_NET_NAMES`] are added, in
+    /// their order; returns how many were left out.
+    pub fn with_names_under_ts_net<'a>(
+        mut self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> (Self, usize) {
+        if !self.needs_ts_net_route() {
+            return (self, 0);
         }
-        self
+        let covered: Vec<String> = self
+            .routes
+            .keys()
+            .map(|domain| normalize(domain))
+            .chain(self.magic_domains())
+            .collect();
+        let mut wanted: Vec<String> = names
+            .into_iter()
+            .map(normalize)
+            .filter(|name| {
+                name != TS_NET
+                    && in_domain(name, TS_NET)
+                    && !covered.iter().any(|domain| in_domain(name, domain))
+            })
+            .collect();
+        wanted.sort();
+        wanted.dedup();
+        let left_out = wanted.len().saturating_sub(MOST_TS_NET_NAMES);
+        for name in wanted.into_iter().take(MOST_TS_NET_NAMES) {
+            self.routes.insert(name, Vec::new());
+        }
+        (self, left_out)
     }
 
     /// Whether `name` is that of a resolver asked over HTTPS whose address is not known: it can't be asked
@@ -380,6 +411,43 @@ mod tests {
             ..tailnet()
         };
         assert_eq!(off.magic_domains(), ["example.ts.net"]);
+    }
+
+    /// #46: shared devices' names, outside the tailnet's domains and routes, become domains of their own, at most
+    /// [`MOST_TS_NET_NAMES`]; the tailnet's own domains stay whatever their number.
+    #[test]
+    fn names_under_ts_net_are_added_up_to_their_most() {
+        let names: Vec<String> = (0..MOST_TS_NET_NAMES + 3)
+            .map(|i| format!("device{i:03}.other.ts.net"))
+            .chain([
+                "mac.example.ts.net".into(),
+                "host.lab.corp.example".into(),
+                TS_NET.into(),
+            ])
+            .collect();
+        let (dns, left_out) = tailnet().with_names_under_ts_net(names.iter().map(String::as_str));
+        assert_eq!(left_out, 3);
+        let added: Vec<&String> = dns
+            .routes
+            .keys()
+            .filter(|d| d.ends_with("other.ts.net"))
+            .collect();
+        assert_eq!(added.len(), MOST_TS_NET_NAMES);
+        assert_eq!(added[0], "device000.other.ts.net");
+        assert!(!dns.routes.contains_key(TS_NET));
+        for kept in tailnet().routes.keys() {
+            assert_eq!(dns.routes.get(kept), tailnet().routes.get(kept), "{kept}");
+        }
+        assert!(dns.magic_domains().contains(&"example.ts.net".into()));
+        // Not where control routes ts.net itself.
+        let mut routed = tailnet();
+        routed.routes.insert("ts.net".into(), vec![]);
+        assert_eq!(
+            routed
+                .clone()
+                .with_names_under_ts_net(["device.other.ts.net"]),
+            (routed, 0)
+        );
     }
 
     fn lan() -> [SocketAddr; 2] {

@@ -394,11 +394,19 @@ hysteresis from fixed series of pings (a brief better score never moves it; 30 a
   know go to those, read again when the network or its DNS servers change. The default resolvers are the primary service's,
   also another VPN's, as the Mac itself would ask them, never this tunnel's: while it is primary, the network's (#46). Another
   VPN that is primary without resolvers, or no resolvers at all, leaves `ts.net` out. Where a configuration of the Mac's
-  (a profile's or an app's) asks over HTTPS or TLS, those names would leave in the clear instead: `ts.net` is then answered
-  by MagicDNS alone, and names it doesn't know are unknown (#46). Such configurations aren't in SystemConfiguration's store;
-  they are found by their classes' names in `/Library/Preferences/com.apple.networkextension.plist`, turned on or not, and
-  if that can't be read it counts as encrypted. Control
-  may stop sending that route to nodes of capability version 154. All names (`""`) only when the tailnet sets global resolvers
+  (a profile's or an app's) asks over HTTPS or TLS, those names would leave in the clear instead (#46). There, unlike Go,
+  `ts.net` isn't a match domain: the exact names MagicDNS knows under it outside the tailnet's domains and routes, such as
+  shared devices' (none for a peer that Tailnet Lock lets reach only the PeerAPI), are, answered by MagicDNS alone and
+  following the netmap, and every other name under `ts.net`, such as a Funnel's, goes to that encrypted resolver as macOS
+  sends it. Go routes all of `ts.net` instead, "avoiding per-peer OS split-DNS limits" (af91a8820), which is why this is
+  only for the encrypted case. macOS documents no limit on match domains; at most 64 such names are given
+  (`MOST_TS_NET_NAMES`), the first by name, and more are logged. The tailnet's own domains and routes never count against
+  it. A match domain also takes the names under it (resolver(5): the longest match by labels), which MagicDNS answers as
+  unknown. Such configurations aren't in SystemConfiguration's store; they are found by their classes' names in
+  `/Library/Preferences/com.apple.networkextension.plist`, turned on or not, as the archive's encoding of that isn't
+  known without one installed, and if that file can't be read it counts as encrypted. All of this is for a tailnet whose
+  control sends no `ts.net` route of its own: control may stop sending that route to nodes of capability version 154, so
+  only from then on. All names (`""`) only when the tailnet sets global resolvers
   ("override local DNS") or an exit node is on, so DNS goes where the traffic goes. Search domains: the tailnet's `Domains`.
   They are match domains too, also next to `""`: macOS searches only those for ordinary queries, so short names need them.
 - **Answers.** Names of the tailnet (self, peers, `ExtraRecords`): A, AAAA, and PTR for their addresses; NXDOMAIN for other names

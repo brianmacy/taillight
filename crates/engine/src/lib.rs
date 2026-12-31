@@ -1487,6 +1487,22 @@ fn still_to_heal(shared: &Shared, ours: Option<&std::sync::Weak<peerapi::PeerApi
     }
 }
 
+/// MagicDNS's names, as [`plan::magic_dns_records`] has them, with control's extra records.
+fn magic_dns_records(
+    shared: &Shared,
+    tailnet_dns: &TailnetDns,
+    me: &ipc::Device,
+    peers: &[Peer],
+) -> taillight_core::magic_dns::Records {
+    let mut records = plan::magic_dns_records(tailnet_dns, me, peers);
+    if let Some((config, _)) = &lock(&shared.applied).dns {
+        for extra in &config.extra_records {
+            records.add(&extra.name, extra.address);
+        }
+    }
+    records
+}
+
 /// Stops taking files if the app no longer asks for them.
 async fn stop_unwanted_taildrop(shared: &Arc<Shared>) -> Result<(), String> {
     if lock(&shared.peerapi)
@@ -2420,9 +2436,17 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         )
     };
     *lock(&shared.subnet_routes) = Arc::new(plan::used_subnet_routes(&peers));
-    let tailnet_dns = plan::tailnet_dns_in_use(tailnet_dns, &settings, &choice, || {
-        (!shared.os.encrypted_dns()).then(|| shared.os.default_resolvers())
-    });
+    let version = lock(&shared.app_info).version.clone();
+    let me = this_mac(peer(&me), version.as_deref());
+    let mut records = magic_dns_records(shared, &tailnet_dns, &me.device, &peers);
+    let tailnet_dns = plan::tailnet_dns_in_use(
+        tailnet_dns,
+        &settings,
+        &choice,
+        || (!shared.os.encrypted_dns()).then(|| shared.os.default_resolvers()),
+        records.names(),
+    );
+    records.set_domains(&tailnet_dns.magic_domains());
     let plan = plan::plan(
         &settings,
         &choice,
@@ -2447,14 +2471,6 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         status.blocking = leaving.blocking;
     }
     applying?;
-    let version = lock(&shared.app_info).version.clone();
-    let me = this_mac(peer(&me), version.as_deref());
-    let mut records = plan::magic_dns_records(&tailnet_dns, &me.device, &peers);
-    if let Some((config, _)) = &lock(&shared.applied).dns {
-        for extra in &config.extra_records {
-            records.add(&extra.name, extra.address);
-        }
-    }
     let dns_unusable = settings.accept_dns && tailnet_dns.unusable;
     shared.dns.set_view(dns::View {
         records,

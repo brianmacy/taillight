@@ -1532,12 +1532,14 @@ mod tests {
         assert_eq!(Packet::parse(&missing).unwrap().rcode(), RCODE::NameError);
     }
 
-    /// #46: with `ts.net` answered here alone, as where the Mac's resolving is encrypted, a shared device's name is
-    /// still MagicDNS's, and a name it doesn't know is answered as unknown without being asked of anyone.
+    /// #46: with only a shared device's name under `ts.net` given to macOS, as where the Mac's resolving is
+    /// encrypted, that name is MagicDNS's, and a name under it, which macOS sends here too, is unknown without being
+    /// asked of anyone.
     #[tokio::test]
-    async fn answered_here_alone_ts_net_names_go_nowhere() {
+    async fn a_shared_devices_name_is_answered_here_alone() {
         let (_, sent) = network_resolver().await;
-        let mut view = view(magic().with_ts_net_answered_here(), Routes::default());
+        let (tailnet, _) = magic().with_names_under_ts_net(["device.other.ts.net"]);
+        let mut view = view(tailnet, Routes::default());
         view.records
             .add("device.other.ts.net", "100.64.0.9".parse().unwrap());
         let dns = Dns::default();
@@ -1549,8 +1551,14 @@ mod tests {
         };
         let shared = ask("device.other.ts.net").await;
         assert_eq!(Packet::parse(&shared).unwrap().answers.len(), 1);
-        let missing = ask("missing.other.ts.net").await;
-        assert_eq!(Packet::parse(&missing).unwrap().rcode(), RCODE::NameError);
+        for unknown in ["www.device.other.ts.net", "nobody.example.ts.net"] {
+            let reply = ask(unknown).await;
+            assert_eq!(
+                Packet::parse(&reply).unwrap().rcode(),
+                RCODE::NameError,
+                "{unknown}"
+            );
+        }
         assert!(lock(&sent).is_empty());
     }
 

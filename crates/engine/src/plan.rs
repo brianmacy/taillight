@@ -104,20 +104,32 @@ pub fn magic_dns_records(tailnet_dns: &TailnetDns, me: &Device, peers: &[Peer]) 
 /// route for it (#43, [`TailnetDns::with_ts_net_route`]), but only while Taillight's DNS is in use and no exit node takes
 /// the default routes. Through an exit node every name goes to its resolvers, `*.ts.net` too, and none to the
 /// network's outside the tunnel. `default_resolvers`, another VPN's where it has the Mac's default (#46), is read only
-/// when it is needed; `None` where the Mac's own resolving is encrypted, and then those names are answered here alone
-/// rather than asked in the clear ([`TailnetDns::with_ts_net_answered_here`]).
-pub fn tailnet_dns_in_use(
+/// when it is needed; `None` where the Mac's own resolving is encrypted, and then only the `names` MagicDNS knows under
+/// `ts.net`, such as shared devices', come here, and the rest of it stays with that resolving
+/// ([`TailnetDns::with_names_under_ts_net`]).
+pub fn tailnet_dns_in_use<'a>(
     tailnet_dns: TailnetDns,
     settings: &Settings,
     choice: &Choice,
     default_resolvers: impl FnOnce() -> Option<Vec<SocketAddr>>,
+    names: impl IntoIterator<Item = &'a str>,
 ) -> TailnetDns {
     if !settings.accept_dns || choice.default_routes || !tailnet_dns.needs_ts_net_route() {
         return tailnet_dns;
     }
     match default_resolvers() {
         Some(resolvers) => tailnet_dns.with_ts_net_route(&resolvers),
-        None => tailnet_dns.with_ts_net_answered_here(),
+        None => {
+            let (tailnet_dns, left_out) = tailnet_dns.with_names_under_ts_net(names);
+            if left_out > 0 {
+                tracing::warn!(
+                    left_out,
+                    most = taillight_core::dns::MOST_TS_NET_NAMES,
+                    "more names under ts.net than macOS is told: those left out don't resolve"
+                );
+            }
+            tailnet_dns
+        }
     }
 }
 
@@ -595,14 +607,15 @@ pub(crate) mod tests {
 
     /// What a refresh does with `ts.net` (#43): the tailnet's DNS as it is used, and the match domains macOS is told.
     fn ts_net(settings: &Settings, network: &[SocketAddr]) -> (TailnetDns, Option<Vec<String>>) {
-        ts_net_with(settings, Some(network.to_vec()))
+        ts_net_with(settings, Some(network.to_vec()), &peers())
     }
 
-    /// [`ts_net`], with the Mac's resolvers as [`tailnet_dns_in_use`] is given them: `None` where its resolving is
-    /// encrypted.
+    /// [`ts_net`], with `peers` and the Mac's resolvers as [`tailnet_dns_in_use`] is given them: `None` where its
+    /// resolving is encrypted.
     fn ts_net_with(
         settings: &Settings,
         resolvers: Option<Vec<SocketAddr>>,
+        peers: &[Peer],
     ) -> (TailnetDns, Option<Vec<String>>) {
         let tailnet = TailnetDns {
             magic_dns: true,
@@ -611,26 +624,58 @@ pub(crate) mod tests {
         };
         let choice = Failover::default().choose(
             &settings.wanted_exit_nodes(),
-            &exit_peers(&peers()),
+            &exit_peers(peers),
             true,
             std::time::Instant::now(),
         );
-        let dns = tailnet_dns_in_use(tailnet, settings, &choice, || resolvers);
-        let plan = super::plan(settings, &choice, ME, &peers(), &[], &dns);
+        let me = peer("mac", 1, false, &[]).device;
+        let records = magic_dns_records(&tailnet, &me, peers);
+        let dns = tailnet_dns_in_use(tailnet, settings, &choice, || resolvers, records.names());
+        let plan = super::plan(settings, &choice, ME, peers, &[], &dns);
         (dns, plan.tunnel.dns.map(|d| d.match_domains))
     }
 
-    /// #46: where the Mac asks over HTTPS or TLS, `ts.net` still comes to MagicDNS, but the names it doesn't know are
-    /// answered as unknown and never asked of anyone in the clear.
+    /// The peers, with a device shared from another tailnet and an unsigned peer under Tailnet Lock that claims a
+    /// name there too.
+    fn with_shared() -> Vec<Peer> {
+        let mut shared = peer("device", 7, false, &[]);
+        shared.device.dns_name = "device.other.ts.net".into();
+        let mut impostor = peer("printer", 8, false, &[]);
+        impostor.device.dns_name = "printer.other.ts.net".into();
+        impostor.device.unsigned_peer_api_only = true;
+        let mut peers = peers();
+        peers.extend([shared, impostor]);
+        peers
+    }
+
+    /// #46: where the Mac asks over HTTPS or TLS, `ts.net` is left to it, and only the shared device's exact name comes
+    /// to MagicDNS: not the impostor's, nor the tailnet's own names again.
     #[test]
-    fn with_encrypted_dns_ts_net_is_answered_here_alone() {
-        let (dns, match_domains) = ts_net_with(&settings("", true), None);
-        assert_eq!(dns.routes.get("ts.net"), Some(&Vec::new()));
-        assert!(match_domains.unwrap().contains(&"ts.net".to_string()));
-        assert!(matches!(
-            dns.upstream("missing.other.ts.net", false, &[]),
-            taillight_core::dns::Upstream::Nowhere
-        ));
+    fn with_encrypted_dns_only_shared_devices_names_come_here() {
+        let (dns, domains) = ts_net_with(&settings("", true), None, &with_shared());
+        let domains = domains.unwrap();
+        assert!(
+            domains.contains(&"device.other.ts.net".into()),
+            "{domains:?}"
+        );
+        assert!(domains.contains(&"example.ts.net".into()));
+        assert!(!domains.contains(&"ts.net".into()));
+        assert!(!domains.contains(&"printer.other.ts.net".into()));
+        assert!(!domains.contains(&"mini.example.ts.net".into()));
+        assert_eq!(dns.routes.get("device.other.ts.net"), Some(&vec![]));
+        // Without encryption, all of ts.net, as before.
+        let (_, plain) = ts_net_with(&settings("", true), Some(lan()), &with_shared());
+        let plain = plain.unwrap();
+        assert!(plain.contains(&"ts.net".into()));
+        assert!(!plain.contains(&"device.other.ts.net".into()));
+    }
+
+    /// The names follow the netmap: a shared device that is gone is no longer a match domain.
+    #[test]
+    fn with_encrypted_dns_shared_devices_names_follow_the_peers() {
+        let (dns, domains) = ts_net_with(&settings("", true), None, &peers());
+        assert!(!domains.unwrap().iter().any(|d| d.ends_with("other.ts.net")));
+        assert!(!dns.routes.keys().any(|d| d.ends_with("other.ts.net")));
     }
 
     fn lan() -> Vec<SocketAddr> {

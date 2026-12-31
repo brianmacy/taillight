@@ -64,6 +64,16 @@ impl Records {
         }
     }
 
+    /// Answers names under `domains` here alone from now on, in place of those it was made with.
+    pub fn set_domains<S: AsRef<str>>(&mut self, domains: &[S]) {
+        self.domains = domains.iter().map(|d| normalize(d.as_ref())).collect();
+    }
+
+    /// The names it has.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.names.keys().map(String::as_str)
+    }
+
     /// Adds an address for a name. The first name given for an address is the one its reverse
     /// lookup answers.
     pub fn add(&mut self, name: &str, address: IpAddr) {
