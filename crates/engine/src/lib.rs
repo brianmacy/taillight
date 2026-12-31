@@ -1842,28 +1842,64 @@ fn control_messages(
 }
 
 /// Control's text as it may be shown: each control character, such as a line break or the start of a terminal's
-/// escape sequence, becomes a space, and past `most` characters it is cut, with "…" in their place.
+/// escape sequence, becomes a space, each format character that could change how it reads ([`unseen`]) is left out, and
+/// past `most` characters it is cut, with "…" in their place.
 fn shown(text: &str, most: usize) -> String {
     let clean: String = text
-        .trim()
         .chars()
+        .filter(|c| !unseen(*c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
+    let clean = clean.trim();
     if clean.chars().count() <= most {
-        return clean;
+        return clean.to_string();
     }
     let mut cut: String = clean.chars().take(most - 1).collect();
     cut.push('…');
     cut
 }
 
-/// Control's link, whole, or none: one that has a space or a control character in it, or is longer than 2048
-/// characters, is dropped rather than cut.
+/// Control's link, whole, or none: one that has a space, a control character or a format character ([`unseen`]) in it,
+/// or is longer than 2048 characters, is dropped rather than cut.
 fn link(url: &str) -> Option<String> {
     let fine = url.len() <= 2048
         && !url.is_empty()
-        && !url.chars().any(|c| c.is_control() || c.is_whitespace());
+        && !url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || unseen(c));
     fine.then(|| url.to_string())
+}
+
+/// Whether `c` is a format character (Unicode's category Cf) that isn't drawn but changes how what's around it reads: the
+/// marks and overrides of direction, such as U+202E, which reverses the text after it, and the isolates U+2066 to
+/// U+2069; zero-width spaces, the byte order mark and the invisible operators; the tags; and the rest of Cf (#44). The
+/// zero-width non-joiner and joiner, U+200C and U+200D, stay: some scripts and emoji need them, and they move nothing.
+fn unseen(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
+            | '\u{180e}'
+            | '\u{200b}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
 }
 
 /// The DERP regions as this Mac measured them last, for the exit nodes' tie-breaker (#34).
@@ -2619,6 +2655,41 @@ mod keeper_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Control's text reaches the menu and the terminal without the format characters that would change how it reads,
+    /// such as a right-to-left override, and a link with one is dropped (#44). The joiners some scripts and emoji need
+    /// stay.
+    #[test]
+    fn controls_text_loses_the_characters_that_reorder_it() {
+        let message = |url: &str| {
+            tailscale::DisplayMessage {
+            title: "Pay \u{202e}gpj.exe\u{202c} now".into(),
+            text: "\u{200b} \u{2066}isolated\u{2069} zero\u{200b}width\u{feff} 👩\u{200d}💻 \u{200e}mark".into(),
+            severity: "high\u{2067}".into(),
+            impacts_connectivity: false,
+            primary_action: Some(tailscale::DisplayMessageAction {
+                url: url.into(),
+                label: "Open\u{202d}".into(),
+            }),
+        }
+        };
+        let all = std::collections::BTreeMap::from([
+            ("a".to_string(), message("https://login.example.com/a")),
+            (
+                "b".to_string(),
+                message("https://login.example.com/\u{202e}moc.elpmaxe"),
+            ),
+        ]);
+        let shown = control_messages(&all);
+        let first = &shown[0];
+        assert_eq!(first.title, "Pay gpj.exe now");
+        assert_eq!(first.text, "isolated zerowidth 👩\u{200d}💻 mark");
+        assert_eq!(first.severity, "high");
+        assert_eq!(first.action_label, "Open");
+        assert_eq!(first.action_url, "https://login.example.com/a");
+        assert_eq!(shown[1].action_url, "", "{:?}", shown[1]);
+        assert!(super::unseen('\u{202e}') && !super::unseen('\u{200d}') && !super::unseen('a'));
+    }
 
     /// What control says reaches the menu and the terminal without line breaks or escape sequences, its text cut to a
     /// length that can be shown, and its link whole or not at all.

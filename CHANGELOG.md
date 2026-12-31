@@ -9,6 +9,8 @@ What changed for users, newest first. Earlier versions are described in their re
 - Control is told that this Mac's keys are kept encrypted only where they are in the data protection keychain. The tunnel
   gets the System keychain, which a key on the same disk unlocks, so control is now told no: a posture rule on
   `node:tsStateEncrypted` no longer lets this Mac in for it (#44).
+- Control's messages reach the menu and `taillight status` without the invisible characters that change how text reads,
+  such as a right-to-left override, and a link with one is not shown (#44).
 
 ## 0.1.10
 
