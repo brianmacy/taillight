@@ -1897,3 +1897,233 @@ fn taildrop_connection_memory() {
     drop(streams);
     engine.stop();
 }
+
+/// macOS for the `ts.net` path (#43, #46): the settings it took are kept, and its default resolvers and whether its DNS
+/// is encrypted can be changed, as a change of network would.
+struct DnsMac {
+    to_mac: Mutex<mpsc::Sender<Vec<u8>>>,
+    settings: Mutex<Option<TunnelSettings>>,
+    default_resolvers: Mutex<Vec<SocketAddr>>,
+    encrypted: std::sync::atomic::AtomicBool,
+}
+
+impl Os for DnsMac {
+    fn set_settings(&self, settings: &TunnelSettings) -> Result<(), String> {
+        *lock(&self.settings) = Some(settings.clone());
+        Ok(())
+    }
+
+    fn write_packets(&self, packets: Vec<PacketMut>) -> Result<(), String> {
+        let to_mac = lock(&self.to_mac);
+        for packet in packets {
+            to_mac.send(packet.to_vec()).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn local_networks(&self) -> Result<Vec<IpNet>, String> {
+        Ok(Vec::new())
+    }
+
+    fn counters(&self) -> Result<taillight_core::traffic::Counters, String> {
+        Ok(Default::default())
+    }
+
+    fn host_name(&self) -> Option<String> {
+        Some("test-mac".into())
+    }
+
+    fn default_resolvers(&self) -> Vec<SocketAddr> {
+        lock(&self.default_resolvers).clone()
+    }
+
+    fn encrypted_dns(&self) -> bool {
+        self.encrypted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl DnsMac {
+    /// The match domains macOS was last told.
+    fn match_domains(&self) -> Vec<String> {
+        lock(&self.settings)
+            .as_ref()
+            .and_then(|s| s.dns.as_ref())
+            .map(|dns| dns.match_domains.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// A resolver of the Mac's on this machine: `found.ts.net` gets an address, any other name NXDOMAIN. Returns its address
+/// and how many queries it had.
+fn ts_net_resolver(
+    runtime: &tokio::runtime::Runtime,
+) -> (SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use simple_dns::{CLASS, Packet, RCODE, ResourceRecord, rdata::RData};
+    let socket = runtime
+        .block_on(tokio::net::UdpSocket::bind("127.0.0.1:0"))
+        .unwrap();
+    let at = socket.local_addr().unwrap();
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = asked.clone();
+    runtime.spawn(async move {
+        let mut buffer = vec![0; 512];
+        loop {
+            let (length, from) = socket.recv_from(&mut buffer).await.unwrap();
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let query = Packet::parse(&buffer[..length]).unwrap();
+            let mut reply = Packet::new_reply(query.id());
+            reply.questions = query.questions.clone();
+            let name = query.questions[0].qname.clone();
+            if name.to_string() == "found.ts.net" {
+                reply.answers.push(ResourceRecord::new(
+                    name,
+                    CLASS::IN,
+                    60,
+                    RData::A(Ipv4Addr::new(192, 0, 2, 7).into()),
+                ));
+            } else {
+                *reply.rcode_mut() = RCODE::NameError;
+            }
+            socket
+                .send_to(&reply.build_bytes_vec().unwrap(), from)
+                .await
+                .unwrap();
+        }
+    });
+    (at, asked)
+}
+
+/// Asks the engine's MagicDNS for `name`, as macOS would: the answer's code and how many addresses it has.
+fn ask_magic_dns(
+    engine: &Engine,
+    runtime: &tokio::runtime::Runtime,
+    name: &str,
+) -> (simple_dns::RCODE, usize) {
+    use simple_dns::{CLASS, Name, Packet, QCLASS, QTYPE, Question, TYPE};
+    let mut query = Packet::new_query(0x4646);
+    query.questions.push(Question::new(
+        Name::new_unchecked(name),
+        QTYPE::TYPE(TYPE::A),
+        QCLASS::CLASS(CLASS::IN),
+        false,
+    ));
+    let query = query.build_bytes_vec().unwrap();
+    let no_tunnel = |_: Vec<u8>| -> Result<(), String> { Err("not through the tunnel".into()) };
+    let reply = runtime
+        .block_on(engine.shared.dns.answer(&no_tunnel, &query, false))
+        .expect("an answer");
+    let reply = Packet::parse(&reply).unwrap();
+    (reply.rcode(), reply.answers.len())
+}
+
+/// #43, #46, from capability version 154 on, where control sends no route for `ts.net`: the engine routes it itself,
+/// through a refresh as it runs. With the Mac's default resolvers, all of `ts.net` comes to MagicDNS, which answers a
+/// shared device's name and forwards an unknown one; once a change of network leaves none, `ts.net` is left out; where
+/// the Mac's DNS is encrypted, only the shared device's exact name comes, and nothing is asked of those resolvers; and
+/// control's own route for `ts.net` wins over all of it.
+#[test]
+fn ts_net_is_routed_by_the_engine_without_controls_route() {
+    with_watchdog(ts_net_without_controls_route);
+}
+
+fn ts_net_without_controls_route() {
+    let net = Net::start();
+    let dns_runtime = runtime();
+    let (resolver, asked) = ts_net_resolver(&dns_runtime);
+    let (to_mac, _from_tailnet) = mpsc::channel();
+    let mac = Arc::new(DnsMac {
+        to_mac: Mutex::new(to_mac),
+        settings: Mutex::default(),
+        default_resolvers: Mutex::new(vec![resolver]),
+        encrypted: std::sync::atomic::AtomicBool::new(false),
+    });
+    let engine = Engine::start_with(
+        mac.clone(),
+        None,
+        net.state_dir.path(),
+        net.config(),
+        Box::new(|what| panic!("{what} broke")),
+        Arc::default(),
+    )
+    .unwrap();
+    net.control_runtime
+        .block_on(net.control.wait_for(|requests| requests.streams == 1));
+    // The peer is a device shared from another tailnet.
+    let mut shared = net.peer.describe();
+    shared["Name"] = json!("device.other.ts.net.");
+    let netmap = |routes: Value| {
+        json!({
+            "Node": describe_mac(&net.keys, net.control.disco_key(), net.mac_port),
+            "Peers": [shared.clone()],
+            "UserProfiles": [{"ID": 1, "LoginName": "someone@example.com", "DisplayName": "Someone"}],
+            "DNSConfig": {"Proxied": true, "Domains": ["example.ts.net."], "Routes": routes},
+        })
+    };
+    net.control.send(&netmap(json!({})));
+    wait_for_status(&engine, "running", |s| {
+        s.state == State::Running && !s.peers.is_empty()
+    });
+    let told = |what: &str, done: &dyn Fn(&[String]) -> bool| {
+        let start = Instant::now();
+        loop {
+            let domains = mac.match_domains();
+            if done(&domains) {
+                return domains;
+            }
+            assert!(start.elapsed() < PATIENCE, "{what}: {domains:?}");
+            engine.shared.refresh.notify_one();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let has = |domains: &[String], domain: &str| domains.iter().any(|d| d == domain);
+
+    let domains = told("ts.net to MagicDNS", &|d| has(d, "ts.net"));
+    assert!(has(&domains, "example.ts.net"));
+    assert_eq!(
+        ask_magic_dns(&engine, &dns_runtime, "device.other.ts.net"),
+        (simple_dns::RCODE::NoError, 1),
+        "the shared device"
+    );
+    assert_eq!(
+        ask_magic_dns(&engine, &dns_runtime, "found.ts.net"),
+        (simple_dns::RCODE::NoError, 1),
+        "the Mac's resolver's answer"
+    );
+    assert_eq!(
+        ask_magic_dns(&engine, &dns_runtime, "missing.ts.net").0,
+        simple_dns::RCODE::NameError
+    );
+    let forwarded = asked.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(forwarded, 2, "only the names MagicDNS doesn't know");
+
+    // A change of network leaves the Mac without resolvers: ts.net is left out.
+    lock(&mac.default_resolvers).clear();
+    told("ts.net left out", &|d| !has(d, "ts.net"));
+
+    // Encrypted DNS, with resolvers again: only the shared device's name comes here.
+    *lock(&mac.default_resolvers) = vec![resolver];
+    mac.encrypted
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let domains = told("the shared device's name", &|d| {
+        has(d, "device.other.ts.net")
+    });
+    assert!(!has(&domains, "ts.net"), "{domains:?}");
+    assert!(has(&domains, "example.ts.net"));
+    assert_eq!(
+        ask_magic_dns(&engine, &dns_runtime, "device.other.ts.net"),
+        (simple_dns::RCODE::NoError, 1)
+    );
+    assert_eq!(
+        asked.load(std::sync::atomic::Ordering::Relaxed),
+        forwarded,
+        "nothing asked in the clear"
+    );
+
+    // Control's own route for ts.net: as control sends it, and no name of ours.
+    net.control.send(&netmap(json!({"ts.net.": []})));
+    let domains = told("control's route", &|d| {
+        has(d, "ts.net") && !has(d, "device.other.ts.net")
+    });
+    assert!(has(&domains, "example.ts.net"));
+    engine.stop();
+}
