@@ -124,7 +124,8 @@ shows, what has been seen live, and what only a live run can show. **Shown by a 
 
 The builds:
 - **Taillight** 0.1.10, on the fork's `.39` (dc003117): all 467 of Taillight's tests passed, 2026-12-30.
-- **Fork** dc003117, the commit `.39` is tagged on: GitHub's run with the tag is to follow.
+- **Fork** `.39` (dc003117): GitHub ran the whole suite on it, on macOS, Linux amd64 and Linux arm64, and it passed,
+  2026-12-30.
 
 Every test named below is in those builds and not ignored, so the runs above ran it.
 
