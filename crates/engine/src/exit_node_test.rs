@@ -691,6 +691,53 @@ fn window_goes_direct() {
     setup.engine.stop();
 }
 
+/// #48 item 2: `block` comes back at a window's end even while every refresh fails, as when a library call fails or
+/// hangs: the end of the window doesn't wait for one.
+#[test]
+fn block_comes_back_at_a_windows_end_without_a_refresh() {
+    with_watchdog(block_back_without_a_refresh);
+}
+
+fn block_back_without_a_refresh() {
+    let setup = setup("block");
+    setup.until("through the first node", PATIENCE, |s, reached| {
+        reached && s.carried(0) > 0
+    });
+    for node in &setup.nodes {
+        node.forwarding.store(false, Ordering::Relaxed);
+    }
+    setup.until("blocking", PATIENCE, |s, reached| {
+        !reached && s.status().blocking
+    });
+    assert_eq!(
+        setup.ask(&Request::PortalWindow { open: true }),
+        Response::Ok
+    );
+    let start = Instant::now();
+    while setup.mac.default_routes_in_tunnel() {
+        assert!(start.elapsed() < PATIENCE, "the window didn't go direct");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    setup.engine.fail_refreshes(true);
+    setup.engine.sleep();
+    let start = Instant::now();
+    while !setup.mac.default_routes_in_tunnel() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "block didn't come back while refreshes fail"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(setup.status().blocking, "the status says so too");
+    // Once refreshes work again, the window stays ended.
+    setup.engine.fail_refreshes(false);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(setup.mac.default_routes_in_tunnel());
+    setup.engine.wake();
+    setup.engine.stop();
+}
+
 /// The network watch also fires when only a network's DNS servers change (#43). That is no change of network: with the
 /// same networks and another DNS server, refreshes neither restart the time to settle nor touch the portal's state, so
 /// an open window stays as it was.

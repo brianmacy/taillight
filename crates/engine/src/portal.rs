@@ -334,8 +334,73 @@ pub(crate) fn window_allowed(settings: &Settings) -> bool {
 /// Ends the window and puts `block` back, if one is open.
 pub(crate) fn end_window(shared: &Shared, why: &str) {
     if lock(&shared.portal).end_window(Instant::now(), why) {
+        shared.window_ended.notify_one();
         shared.refresh.notify_one();
     }
+}
+
+/// Puts `block` back at each window's end, without waiting for a refresh: one may fail, or wait on the library or
+/// control, which have no time limit, and the window is the one direct state that is meant to end (#48). Never returns.
+pub(crate) async fn block_after_windows(shared: Arc<Shared>) {
+    loop {
+        shared.window_ended.notified().await;
+        if let Err(message) = block_after_window(&shared).await {
+            tracing::error!(%message, "block was not put back at the window's end: the next refresh tries again");
+        }
+    }
+}
+
+/// The settings a refresh makes with `block` and no exit node healthy, from what is known without the library: the
+/// tunnel's addresses and the tailnet's DNS as last applied. The next refresh adds the rest.
+async fn block_after_window(shared: &Shared) -> Result<(), String> {
+    let settings = lock(&shared.settings).clone();
+    if !crate::held::blocks(&settings) || lock(&shared.portal).window_open(Instant::now()) {
+        return Ok(());
+    }
+    let _changing = shared.changing_tunnel.lock().await;
+    let (last, tailnet_dns) = {
+        let applied = lock(&shared.applied);
+        let tailnet_dns = applied.dns.as_ref().map(|(_, made)| made.clone());
+        (applied.tunnel.clone(), tailnet_dns.unwrap_or_default())
+    };
+    // Nothing applied yet is held back by `hold_back`; default routes in the tunnel already block.
+    let Some(last) = last else { return Ok(()) };
+    if crate::plan::leaving(None, Some(&last)).blocking {
+        return Ok(());
+    }
+    let local_networks = shared.os.local_networks().unwrap_or_else(|message| {
+        tracing::warn!(%message, "the Mac's own networks are unknown");
+        Vec::new()
+    });
+    let choice = Choice {
+        node: None,
+        default_routes: true,
+        label: None,
+    };
+    let plan = crate::plan::plan(
+        &settings,
+        &choice,
+        (last.ipv4, last.ipv6),
+        &[],
+        &local_networks,
+        &tailnet_dns,
+    );
+    // Through the default routes, no name goes to the network's resolvers any more.
+    shared.dns.set_tailnet(tailnet_dns);
+    let (os, tunnel) = (shared.os.clone(), plan.tunnel.clone());
+    tokio::task::spawn_blocking(move || os.set_settings(&tunnel))
+        .await
+        .map_err(|e| e.to_string())??;
+    lock(&shared.applied).tunnel = Some(plan.tunnel);
+    tracing::info!("block is back at the window's end");
+    let leaving = crate::leaving(shared);
+    {
+        let mut status = lock(&shared.status);
+        status.exit_node_id = leaving.exit_node_id;
+        status.blocking = leaving.blocking;
+    }
+    shared.touched.notify_one();
+    Ok(())
 }
 
 /// The Mac's networks changed: see [`Portal::network_changed`]; `block` comes back if a window was open.

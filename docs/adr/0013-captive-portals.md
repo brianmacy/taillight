@@ -107,7 +107,8 @@ The last sentence goes once the live test below shows that macOS ends them.
   6. the Mac goes to sleep;
   7. the Mac's networks change.
 
-  Then `block` and the exit node come back at once. **Block always wins.**
+  Then `block` and the exit node come back at once: `block` is applied as the window ends, without waiting for the
+  routes' refresh, which may fail or wait on control (#48). **Block always wins.**
 - **Never remembered:** a window lives only in the running tunnel's memory. It isn't saved anywhere, so a restarted
   tunnel starts without one.
 - **No extension:** another 5 minutes needs a new window, with a new confirmation. Asking while one is open leaves

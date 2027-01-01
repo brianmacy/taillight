@@ -214,6 +214,11 @@ struct Shared {
     status: Mutex<Status>,
     applied: Mutex<Applied>,
     refresh: Notify,
+    /// A window to sign in to a portal ended: `block` comes back without waiting for a refresh (#48).
+    window_ended: Notify,
+    /// Held while the tunnel's settings are changed after the engine connected, so that a refresh begun during a
+    /// window never puts it back once it has ended.
+    changing_tunnel: tokio::sync::Mutex<()>,
     /// Counts the refreshes: whatever follows the exit node's choice or the status waits for its change.
     refreshed: watch::Sender<u64>,
     /// Something in the status changed outside a refresh.
@@ -485,6 +490,8 @@ impl Engine {
                 ..Applied::default()
             }),
             refresh: Notify::new(),
+            window_ended: Notify::new(),
+            changing_tunnel: tokio::sync::Mutex::default(),
             refreshed: watch::Sender::new(0),
             touched: Notify::new(),
             refreshed_at: Mutex::new(std::time::Instant::now()),
@@ -527,6 +534,7 @@ impl Engine {
         hold_back(&shared, &Phase::Starting)?;
         runtime.spawn(bring_up(shared.clone()));
         runtime.spawn(report_changes(shared.clone()));
+        runtime.spawn(portal::block_after_windows(shared.clone()));
         let weak = Arc::downgrade(&shared);
         let networks = shared.os.watch_networks(Box::new(move || {
             if let Some(shared) = weak.upgrade() {
@@ -2417,7 +2425,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         .await
         .ok()
         .map(|r| regions_of(&r));
-    let (choice, exit_candidates) = {
+    let (choice, exit_candidates, windowed) = {
         let mut failover = lock(&shared.failover);
         if let Some(regions) = regions {
             failover.note_regions(regions);
@@ -2425,7 +2433,8 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         let (wanted, exit_peers) = (settings.wanted_exit_nodes(), plan::exit_peers(&peers));
         let choice = failover.choose(&wanted, &exit_peers, quiet, now.into_std());
         // The user's window to sign in to a captive portal: direct, until it ends (ADR 0013).
-        let choice = if portal::window_allowed(&settings) && lock(&shared.portal).window_open(now) {
+        let windowed = portal::window_allowed(&settings) && lock(&shared.portal).window_open(now);
+        let choice = if windowed {
             portal::window_choice()
         } else {
             choice
@@ -2433,6 +2442,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         (
             choice,
             failover.status(&wanted, &exit_peers, now.into_std()),
+            windowed,
         )
     };
     *lock(&shared.subnet_routes) = Arc::new(plan::used_subnet_routes(&peers));
@@ -2462,7 +2472,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         // macOS already sends everything to the exit node (#46).
         shared.dns.set_tailnet(tailnet_dns.clone());
     }
-    let applying = apply(shared, &plan).await;
+    let applying = apply(shared, &plan, windowed).await;
     // Whether or not all of it was applied: the icon must not say an exit node or blocking that is not so.
     let leaving = leaving(shared);
     {
@@ -2529,7 +2539,8 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
 
 /// Gives the fork the plan's exit node and macOS the plan's tunnel settings, each only if it changed, and notes what
 /// was applied.
-async fn apply(shared: &Shared, plan: &plan::Plan) -> Result<(), String> {
+/// `windowed`: the plan is a window's, to sign in to a portal; it is not applied once the window has ended.
+async fn apply(shared: &Shared, plan: &plan::Plan, windowed: bool) -> Result<(), String> {
     let text = |e: tailscale::Error| e.to_string();
     let prefs = (plan.exit_node_id.clone(), plan.accept_subnet_routes);
     if lock(&shared.applied).prefs.as_ref() != Some(&prefs) {
@@ -2545,6 +2556,10 @@ async fn apply(shared: &Shared, plan: &plan::Plan) -> Result<(), String> {
         // The new exit node does not know the connections made through the old one.
         shared.dns.doh.forget();
         lock(&shared.applied).prefs = Some(prefs);
+    }
+    let _changing = shared.changing_tunnel.lock().await;
+    if windowed && !lock(&shared.portal).window_open(tokio::time::Instant::now()) {
+        return Err("the window to sign in ended meanwhile".into());
     }
     if lock(&shared.applied).tunnel.as_ref() != Some(&plan.tunnel) {
         let (os, tunnel) = (shared.os.clone(), plan.tunnel.clone());

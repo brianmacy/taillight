@@ -138,6 +138,18 @@ impl Keeper {
         &self.0.changes
     }
 
+    /// Makes the engine's refreshes fail after the peers, or work again, for tests.
+    #[cfg(test)]
+    pub(crate) fn fail_refreshes(&self, fail: bool) {
+        self.with_engine(|engine| {
+            engine
+                .shared
+                .fail_after_peers
+                .store(fail, std::sync::atomic::Ordering::Relaxed);
+            engine.shared.refresh.notify_one();
+        });
+    }
+
     /// Stops what runs.
     pub fn stop(&self) {
         self.0.end(&mut lock(&self.0.current));

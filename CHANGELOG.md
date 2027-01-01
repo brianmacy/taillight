@@ -2,6 +2,11 @@
 
 What changed for users, newest first. Earlier versions are described in their release commits.
 
+## Unreleased
+
+- At the end of a window to sign in to a portal, `block` comes back at once, also when the tunnel can't refresh its
+  routes then; before, traffic went on directly until a refresh succeeded (#48).
+
 ## 0.1.12
 
 - Where a profile or app has this Mac ask DNS over HTTPS or TLS, names under `ts.net` that MagicDNS doesn't know, such
