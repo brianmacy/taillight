@@ -8,6 +8,9 @@ What changed for users, newest first. Earlier versions are described in their re
   routes then; before, traffic went on directly until a refresh succeeded (#48).
 - Windows to sign in with no portal found count against the 30 minutes of any hour too, so `block` is off at most that
   long; before, a change of network could add another 10 minutes of every 30 (#48).
+- A file sent with a name that holds a character that isn't drawn but changes how the name reads, such as a right-to-left
+  override (U+202E) that makes an app's name look like a PDF's, is refused. Names in right-to-left scripts, and emoji made with
+  joiners, still arrive (#48).
 
 ## 0.1.12
 

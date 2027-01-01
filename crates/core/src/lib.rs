@@ -14,6 +14,7 @@ pub mod renew;
 pub mod routes;
 pub mod settings;
 pub mod taildrop;
+pub mod text;
 pub mod traffic;
 pub mod tunnel_settings;
 pub mod udp;

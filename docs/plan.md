@@ -592,7 +592,11 @@ Facts from Go (`feature/taildrop`, `ipn/ipnlocal/peerapi.go`, BSD-3) and from th
   devices, or that grant `file-sharing-target`. This Mac must have the node capability `https://tailscale.com/cap/file-sharing`.
 - **Received files** go to `~/Downloads`, as in Go's macOS app. They are written as `<name>.partial` and renamed when done,
   to `name (1).ext` if the name is taken. Names that are empty, start with `.`, hold `/`, `\` or control characters, or are
-  not valid UTF-8 are refused with `400` (Go's `validFilename`).
+  not valid UTF-8 are refused with `400` (Go's `validFilename`). Unlike Go, so are names with a format character that
+  isn't drawn but changes how the name reads, such as a right-to-left override, which makes `invoice\u{202E}fdp.app`
+  show as `invoiceppa.pdf` in the notification and in Finder (#48). The zero-width joiner and non-joiner stay, as some
+  scripts and emoji need them, and so do a flag's tags after U+1F3F4; names in right-to-left scripts need none of the
+  characters refused.
 - **The fork has:**
   - `ts_control_serde::Service` with `PeerApi4`/`PeerApi6`;
   - `ts_peercapability::{FILE_SHARING_SEND, FILE_SHARING_TARGET}`;
