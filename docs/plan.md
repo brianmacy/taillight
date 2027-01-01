@@ -379,6 +379,13 @@ through the tunnel (answered, unanswered, bypassed resolver); CLI and menu.
 rules in `failover.rs`, `auto_switch: when_idle|never`, scores in status, `exit-node list` and the menu. Tests: scoring and
 hysteresis from fixed series of pings (a brief better score never moves it; 30 against 60 ms moves after the hold; busy waits;
 `never` stays); the ping and ICMP packets. 37 engine, 52 core and 15 app tests pass.
+**Shared-in devices (#48):** `auto` never takes a device shared in from another tailnet unless control marks it with
+`suggest-exit-node` (Go's `nodecap.SuggestExitNode`, in the peer's capabilities); named in `exit_nodes`, it is used. Go's
+`suggestExitNodeUsingDERP` takes only marked peers, its own tailnet's too; Taillight asks the mark only of shared-in ones,
+as many tailnets never set it and `auto` would then stop working for them. The fork doesn't give Go's `Sharer`, so a peer
+counts as shared in when its MagicDNS name is outside this Mac's tailnet domain, as a shared-in node keeps its own
+tailnet's name (`plan::mark_shared_in`); without this Mac's domain, every peer does. With only such a device under `auto`,
+the status says none is healthy and that it is shared from another tailnet, with the way to use it: name it.
 **Still to do:** the live tests of ADR 0007 with two exit nodes; the fork's signals (handshake, path lost, disco ping).
 
 ## Phase 5: DNS

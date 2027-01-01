@@ -21,6 +21,19 @@ pub struct Peer {
     pub direct: bool,
     /// Its home DERP region's number, as in the DERP map: where it is, roughly.
     pub home_region: Option<u32>,
+    /// Whether it is shared in from another tailnet.
+    pub shared_in: bool,
+    /// Whether control marked it as a suggested exit node (`suggest-exit-node`).
+    pub suggested: bool,
+}
+
+impl Peer {
+    /// Whether `auto` may take it: one of the tailnet's own, or shared in and marked by control as a suggested exit node.
+    /// All traffic would go through it, and a device of somebody else's that the user never chose is not for that
+    /// (#48); named in the settings, it is used.
+    pub fn for_auto(&self) -> bool {
+        !self.shared_in || self.suggested
+    }
 }
 
 /// Why [`find`] found no exit node.
@@ -87,6 +100,8 @@ pub(crate) mod tests {
             online: true,
             direct: false,
             home_region: None,
+            shared_in: false,
+            suggested: false,
         }
     }
 

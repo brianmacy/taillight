@@ -22,6 +22,26 @@ pub struct Peer {
     pub subnet_routes: Vec<IpNet>,
     /// Its home DERP region's number, as in the DERP map: where it is, roughly.
     pub home_region: Option<u32>,
+    /// Whether it is shared in from another tailnet: see [`mark_shared_in`].
+    pub shared_in: bool,
+    /// Whether control marked it as a suggested exit node (`suggest-exit-node`).
+    pub suggested: bool,
+}
+
+/// Marks the peers shared in from another tailnet: those whose MagicDNS name isn't in `ours`, this Mac's tailnet's
+/// domain, as a shared-in node keeps its own tailnet's name. Without `ours`, all are: `auto` then takes none unchosen.
+/// The fork doesn't give Go's `Sharer` (#48).
+pub fn mark_shared_in(peers: &mut [Peer], ours: Option<&str>) {
+    for p in peers {
+        let own = ours.is_some_and(|tailnet| {
+            p.device
+                .dns_name
+                .strip_suffix(tailnet)
+                .and_then(|rest| rest.strip_suffix('.'))
+                == Some(p.device.name.as_str())
+        });
+        p.shared_in = !own;
+    }
 }
 
 /// What the engine applies.
@@ -56,6 +76,8 @@ fn exit_peer(peer: &Peer) -> taillight_exitnodes::Peer {
         online: d.online,
         direct: !d.cur_addr.is_empty(),
         home_region: peer.home_region,
+        shared_in: peer.shared_in,
+        suggested: peer.suggested,
     }
 }
 
@@ -250,7 +272,37 @@ pub(crate) mod tests {
             },
             subnet_routes: routes.iter().map(|r| r.parse().unwrap()).collect(),
             home_region: None,
+            shared_in: false,
+            suggested: false,
         }
+    }
+
+    /// #48: a peer whose MagicDNS name is in another tailnet's domain is shared in, and `auto` takes it only with
+    /// control's `suggest-exit-node`; this tailnet's own peers need no mark.
+    #[test]
+    fn peers_of_another_tailnet_are_shared_in_for_auto() {
+        let mut friend = peer("friend", 3, true, &[]);
+        friend.device.dns_name = "friend.other.ts.net".into();
+        let mut suggested = peer("suggested", 4, true, &[]);
+        suggested.device.dns_name = "suggested.other.ts.net".into();
+        suggested.suggested = true;
+        let mut peers = vec![peer("nas", 2, true, &[]), friend, suggested];
+        mark_shared_in(&mut peers, Some("example.ts.net"));
+        let auto: Vec<(String, bool)> = exit_peers(&peers)
+            .into_iter()
+            .map(|p| (p.name.clone(), p.for_auto()))
+            .collect();
+        assert_eq!(
+            auto,
+            [
+                ("nas".into(), true),
+                ("friend".into(), false),
+                ("suggested".into(), true)
+            ]
+        );
+        // Without this Mac's own domain, every peer counts as shared in: none is taken unchosen.
+        mark_shared_in(&mut peers, None);
+        assert!(peers.iter().all(|p| p.shared_in));
     }
 
     #[test]

@@ -2376,6 +2376,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
             std::collections::HashSet::new()
         });
     let mut peers = peers;
+    plan::mark_shared_in(&mut peers, me.tailnet.as_deref());
     add_paths(&mut peers, &paths, &small);
     let settings = lock(&shared.settings).clone();
     // Without them, `local` keeps nothing out of the tunnel: traffic stays in rather than leaking.
@@ -2729,6 +2730,9 @@ fn path_text(path: Option<&PeerPath>) -> (String, String, String) {
 }
 
 /// A node of the netmap, as the engine plans with it.
+/// The node capability with which control marks a suggested exit node, Go's `nodecap.SuggestExitNode`.
+const SUGGEST_EXIT_NODE: &str = "suggest-exit-node";
+
 fn peer(node: &NodeInfo) -> Peer {
     let dns_name = match &node.tailnet {
         Some(tailnet) => format!("{}.{tailnet}", node.hostname),
@@ -2772,6 +2776,9 @@ fn peer(node: &NodeInfo) -> Peer {
         },
         subnet_routes,
         home_region: node.derp_region.map(|region| region.0.get()),
+        // Set by `plan::mark_shared_in`, which needs this Mac's domain.
+        shared_in: false,
+        suggested: node.node_capabilities.contains_key(SUGGEST_EXIT_NODE),
     }
 }
 

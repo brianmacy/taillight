@@ -27,7 +27,8 @@ usage: taillight <command>
   logout             sign out: control expires this Mac's key, and Taillight disconnects
   exit-node NAME...  send everything through the first healthy one of NAME... (names, MagicDNS names,
                      addresses, or auto for any other); see docs/adr/0007-exit-node-failover.md
-  exit-node auto     any healthy exit node
+  exit-node auto     any healthy exit node of your tailnet's own (a shared-in one only if named,
+                     or if Tailscale suggests it)
   exit-node off      stop using an exit node
   exit-node list     the devices that offer themselves as exit nodes
   bypass list        what goes directly while an exit node is on

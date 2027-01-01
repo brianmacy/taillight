@@ -543,8 +543,21 @@ impl Failover {
                     .filter(|n| n.as_str() != AUTO && find(peers, n).is_err())
                     .map(|n| find(peers, n).unwrap_err().to_string());
                 let failures = self.failures(now);
+                let not_for_auto = wanted.list.iter().any(|n| n == AUTO).then(|| {
+                    peers
+                        .iter()
+                        .filter(|p| p.offers_exit_node && !p.for_auto())
+                        .filter(|p| !candidates.iter().any(|c| c.peer.id == p.id))
+                        .map(|p| {
+                            format!(
+                                "{} is shared from another tailnet, which auto doesn't take: name it to use it",
+                                p.name
+                            )
+                        })
+                });
                 let reasons: Vec<String> = missing
                     .chain((!failures.is_empty()).then_some(failures))
+                    .chain(not_for_auto.into_iter().flatten())
                     .collect();
                 let why = if reasons.is_empty() {
                     String::new()
@@ -720,7 +733,7 @@ impl Failover {
             if entry == AUTO {
                 let mut rest: Vec<&Peer> = peers
                     .iter()
-                    .filter(|p| p.offers_exit_node)
+                    .filter(|p| p.offers_exit_node && p.for_auto())
                     .filter(|p| !named.iter().any(|n| n.id == p.id))
                     .collect();
                 self.order_auto(&mut rest, now);
@@ -1048,6 +1061,59 @@ mod tests {
         assert_eq!(
             f.choose(&s, &peers, true, now).label.as_deref(),
             Some("mini (nas failed: no path)")
+        );
+    }
+
+    /// #48: `auto` would send all traffic through a device of somebody else that the user never chose: it never takes
+    /// one shared in from another tailnet, unless control marked it with `suggest-exit-node`. The tailnet's own devices
+    /// need no such mark, and a shared-in device the user names is used. With only such a device, the status says why
+    /// none is used.
+    #[test]
+    fn auto_takes_a_shared_in_device_only_where_control_suggests_it() {
+        let mut shared = exit("friend", 3, true);
+        shared.shared_in = true;
+        let now = Instant::now();
+        let auto = settings(&[AUTO], WhenNone::Block);
+
+        let mut f = Failover::default();
+        let none = f.choose(&auto, std::slice::from_ref(&shared), true, now);
+        assert_eq!((none.node.as_deref(), none.default_routes), (None, true));
+        let label = none.label.unwrap();
+        assert!(
+            label.starts_with("none healthy, blocking")
+                && label.contains("friend is shared from another tailnet"),
+            "{label}"
+        );
+        let status = f.status(&auto, std::slice::from_ref(&shared), now);
+        assert!(!status[0].automatic, "listed, but not auto's: {status:?}");
+
+        let named = Failover::default().choose(
+            &settings(&["friend"], WhenNone::Block),
+            std::slice::from_ref(&shared),
+            true,
+            now,
+        );
+        assert_eq!(
+            named.node.as_deref(),
+            Some("id-friend"),
+            "named, it is used"
+        );
+
+        let mut suggested = shared.clone();
+        suggested.suggested = true;
+        let taken = Failover::default().choose(&auto, &[suggested], true, now);
+        assert_eq!(
+            taken.node.as_deref(),
+            Some("id-friend"),
+            "control suggests it"
+        );
+
+        let own = exit("nas", 2, true);
+        let taken = Failover::default().choose(&auto, &[shared, own], true, now);
+        assert_eq!(
+            taken.node.as_deref(),
+            Some("id-nas"),
+            "the tailnet's own, unmarked"
         );
     }
 

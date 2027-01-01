@@ -14,6 +14,9 @@ What changed for users, newest first. Earlier versions are described in their re
 - Names under `ts.net` that MagicDNS doesn't know are asked of the Mac's DNS servers only on their own network
   interface, as Tailscale's own client does: beside another VPN they go into it or nowhere. A DNS proxy, as an app may
   set one up, counts as encrypted DNS, so those names are no longer asked past it in the clear (#48).
+- `auto` no longer takes a device shared in from another tailnet, unless Tailscale marks it as a suggested exit node:
+  all traffic would go through somebody else's device you never chose. Named, it is still used, and with only such a
+  device the menu says why none is used (#48).
 
 ## 0.1.12
 

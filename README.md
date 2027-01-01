@@ -110,7 +110,8 @@ login              sign in: opens the sign-in page in the browser (also after th
 logout             sign out: control expires this Mac's key, and Taillight disconnects
 exit-node NAME...  send everything through the first healthy one of NAME... (names, MagicDNS
                    names, addresses, or auto for any other); fails over and back by itself
-exit-node auto     any healthy exit node
+exit-node auto     any healthy exit node of your tailnet's own (a shared-in one only if named,
+                   or if Tailscale suggests it)
 exit-node off      stop using an exit node
 exit-node list     the devices that offer themselves as exit nodes, in order, with auto's scores
 bypass list        what goes directly while an exit node is on

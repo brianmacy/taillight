@@ -21,7 +21,10 @@ when_no_exit_node: block        # block | direct
 
 ### Choosing
 
-1. Candidates are peers that offer both default routes, in the list's order; `auto` stands for the rest.
+1. Candidates are peers that offer both default routes, in the list's order; `auto` stands for the rest of the tailnet's own.
+   A device shared in from another tailnet is `auto`'s only if control marks it with `suggest-exit-node`: all traffic would
+   go through somebody else's device that the user never chose (#48). Named in the list, it is used. With only such a
+   device, the status says why none is used.
 2. A candidate is **healthy** when its health checks pass (below). The first healthy one in the list's order is used.
 3. Within `auto`, the one with the best measured path is used: direct before DERP, then the lowest latency. A different one
    replaces the one in use only if it is clearly better, by Go's rule for DERP home regions: at least 10 ms and a third faster,
@@ -129,7 +132,9 @@ another tailnet shares one, names none of them, and status says so. The menu and
 Go's `--exit-node=auto:any` takes the node that control's suggestion or the nearest DERP region gives (`suggestExitNodeUsingDERP`
 in `ipn/ipnlocal/local.go`), picking among the peers that the netmap says are reachable. It looks again when the netmap or the
 network changes. It does not measure whether the node forwards traffic, so a node that is online in the netmap but not forwarding
-stays in use. It has no preference list and no direct fallback. Its blackhole without a node is the same as our `block`.
+stays in use. It has no preference list and no direct fallback. Its blackhole without a node is the same as our `block`. Go takes only
+peers that control marks with `suggest-exit-node`; Taillight requires that mark only of devices shared in from another
+tailnet, as many tailnets never set it and `auto` would then take nothing (#48).
 
 ## As built (build 49)
 
