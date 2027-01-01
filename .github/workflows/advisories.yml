@@ -1,0 +1,37 @@
+# Advisories published while the repository is quiet: the same checks as check.yml's, every week and on request (#48).
+# Nothing here has secrets, and the workflow can only read the repository.
+name: Advisories
+
+on:
+  schedule:
+    # Mondays, 09:17 UTC.
+    - cron: "17 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  advisories:
+    name: Advisories (dependencies and the copy of smoltcp)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tools
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-deny,cargo-audit
+      # Exceptions are in deny.toml.
+      - name: cargo deny
+        run: cargo deny check advisories
+      # The same exceptions as deny.toml, in .cargo/audit.toml. It also fetches the database the next step reads.
+      - name: cargo audit
+        run: cargo audit
+      - name: Advisories for the copy of smoltcp
+        run: package/check-upstream-advisories.sh
