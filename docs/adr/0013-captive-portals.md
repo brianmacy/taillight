@@ -115,10 +115,12 @@ The last sentence goes once the live test below shows that macOS ends them.
   its end where it is.
 - **Without a portal found:** a window still opens, as the check can miss a portal, but such windows take at most 10
   minutes of any 30 together (`UNCONFIRMED_TIME`, `UNCONFIRMED_SPAN`), so that asking again and again can't keep
-  `block` off (#38). A window gets only what is left of the 10 minutes, and opens only with a minute left at least. A
-  portal that the last check found gets windows on a limit of its own, a generous one: 30 minutes of any 60
+  `block` off (#38). A window gets only what is left of the 10 minutes, and opens only with a minute left at least. Every
+  window, with a portal found or not, also counts against a second limit, a generous one: 30 minutes of any 60
   (`FOUND_TIME`, `FOUND_SPAN`), for portals that ask again after a while and sign-ins that take a few tries, while a
-  network that only answers as a portal can't keep `block` off for good (#44). A portal that the check sees while a
+  network that only answers as a portal can't keep `block` off for good (#44). A window on a portal the last check
+  found counts against that limit only. The two limits don't add up: after 30 minutes of windows on a portal, a change
+  of networks, which forgets the portal, gets no more (#48). A portal that the check sees while a
   window is open counts as found. What was found is for one network: when the Mac's networks change, it starts again,
   so a window on the next network's portal isn't refused for want of the last one's (#40). The 10 minutes count across
   networks (#44): changing networks again and again, which code running as the user can do, doesn't keep `block` off
