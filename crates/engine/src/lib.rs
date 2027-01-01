@@ -2729,10 +2729,10 @@ fn path_text(path: Option<&PeerPath>) -> (String, String, String) {
     }
 }
 
-/// A node of the netmap, as the engine plans with it.
 /// The node capability with which control marks a suggested exit node, Go's `nodecap.SuggestExitNode`.
 const SUGGEST_EXIT_NODE: &str = "suggest-exit-node";
 
+/// A node of the netmap, as the engine plans with it.
 fn peer(node: &NodeInfo) -> Peer {
     let dns_name = match &node.tailnet {
         Some(tailnet) => format!("{}.{tailnet}", node.hostname),
