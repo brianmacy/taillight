@@ -738,6 +738,55 @@ fn block_back_without_a_refresh() {
     setup.engine.stop();
 }
 
+/// #48, the review of 1a8a882: a window ended by a change of the Mac's networks puts `block` back at once too, while
+/// every refresh fails, as at the window's other two ends.
+#[test]
+fn block_comes_back_when_a_change_of_networks_ends_a_window() {
+    with_watchdog(block_back_after_a_change_of_networks);
+}
+
+fn block_back_after_a_change_of_networks() {
+    let setup = setup("block");
+    setup.until("through the first node", PATIENCE, |s, reached| {
+        reached && s.carried(0) > 0
+    });
+    for node in &setup.nodes {
+        node.forwarding.store(false, Ordering::Relaxed);
+    }
+    setup.until("blocking", PATIENCE, |s, reached| {
+        !reached && s.status().blocking
+    });
+    assert_eq!(
+        setup.ask(&Request::PortalWindow { open: true }),
+        Response::Ok
+    );
+    let start = Instant::now();
+    while setup.mac.default_routes_in_tunnel() {
+        assert!(start.elapsed() < PATIENCE, "the window didn't go direct");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    setup.engine.fail_refreshes(true);
+    setup
+        .engine
+        .on_engine(|engine| crate::portal::network_changed(&engine.shared));
+    let start = Instant::now();
+    while !setup.mac.default_routes_in_tunnel() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "block didn't come back while refreshes fail"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(setup.status().blocking, "the status says so too");
+    assert!(
+        setup.status().portal_window_left.is_none(),
+        "the window ended"
+    );
+    setup.engine.fail_refreshes(false);
+    setup.engine.stop();
+}
+
 /// The network watch also fires when only a network's DNS servers change (#43). That is no change of network: with the
 /// same networks and another DNS server, refreshes neither restart the time to settle nor touch the portal's state, so
 /// an open window stays as it was.

@@ -337,9 +337,14 @@ pub(crate) fn window_allowed(settings: &Settings) -> bool {
 /// Ends the window and puts `block` back, if one is open.
 pub(crate) fn end_window(shared: &Shared, why: &str) {
     if lock(&shared.portal).end_window(Instant::now(), why) {
-        shared.window_ended.notify_one();
-        shared.refresh.notify_one();
+        window_ended(shared);
     }
+}
+
+/// A window ended: `block` comes back at once ([`block_after_windows`]), and the next refresh does the rest.
+fn window_ended(shared: &Shared) {
+    shared.window_ended.notify_one();
+    shared.refresh.notify_one();
 }
 
 /// Puts `block` back at each window's end, without waiting for a refresh: one may fail, or wait on the library or
@@ -409,7 +414,7 @@ async fn block_after_window(shared: &Shared) -> Result<(), String> {
 /// The Mac's networks changed: see [`Portal::network_changed`]; `block` comes back if a window was open.
 pub(crate) fn network_changed(shared: &Shared) {
     if lock(&shared.portal).network_changed(Instant::now()) {
-        shared.refresh.notify_one();
+        window_ended(shared);
     }
 }
 

@@ -4,8 +4,8 @@ What changed for users, newest first. Earlier versions are described in their re
 
 ## Unreleased
 
-- At the end of a window to sign in to a portal, `block` comes back at once, also when the tunnel can't refresh its
-  routes then; before, traffic went on directly until a refresh succeeded (#48).
+- At the end of a window to sign in to a portal, also one ended by a change of network, `block` comes back at once,
+  also when the tunnel can't refresh its routes then; before, traffic went on directly until a refresh succeeded (#48).
 - Windows to sign in with no portal found count against the 30 minutes of any hour too, so `block` is off at most that
   long; before, a change of network could add another 10 minutes of every 30 (#48).
 - A file sent with a name that holds a character that isn't drawn but changes how the name reads, such as a right-to-left
