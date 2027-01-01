@@ -14,7 +14,7 @@
 //! [`watch`] tells of changes to the Mac's networks as SystemConfiguration has them, so that nothing has to look
 //! again and again.
 
-use std::{ffi::c_void, net::IpAddr, ptr};
+use std::{ffi::c_void, net::IpAddr, num::NonZeroU32, ptr};
 
 use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2_core_foundation::{CFArray, CFDictionary, CFRetained, CFString, CFType};
@@ -177,6 +177,16 @@ impl Service {
 /// there is none, the network's, as [`choose`] finds them. Another VPN that is primary with none gives none: `ts.net`
 /// is then left out rather than sent past it.
 pub fn choose_default(primary: Option<&Service>, order: &[Service]) -> Vec<IpAddr> {
+    default_service(primary, order)
+        .map(|service| service.resolvers.clone())
+        .unwrap_or_default()
+}
+
+/// The service whose DNS servers [`choose_default`] gives.
+pub fn default_service<'a>(
+    primary: Option<&'a Service>,
+    order: &'a [Service],
+) -> Option<&'a Service> {
     match primary {
         Some(primary)
             if !primary.is_ours()
@@ -185,20 +195,25 @@ pub fn choose_default(primary: Option<&Service>, order: &[Service]) -> Vec<IpAdd
                     .as_deref()
                     .is_some_and(|interface| !interface.is_empty()) =>
         {
-            primary.resolvers.clone()
+            Some(primary)
         }
-        _ => choose(primary, order),
+        _ => network_service(primary, order),
     }
 }
 
 /// The network's DNS servers: the primary service's if it is usable, else those of the first usable service in `order`.
 pub fn choose(primary: Option<&Service>, order: &[Service]) -> Vec<IpAddr> {
+    network_service(primary, order)
+        .map(|service| service.resolvers.clone())
+        .unwrap_or_default()
+}
+
+/// The service whose DNS servers [`choose`] gives.
+fn network_service<'a>(primary: Option<&'a Service>, order: &'a [Service]) -> Option<&'a Service> {
     primary
         .into_iter()
         .chain(order)
         .find(|service| service.usable())
-        .map(|service| service.resolvers.clone())
-        .unwrap_or_default()
 }
 
 /// The network's DNS servers, in its order; empty if there is no network of the Mac's own with any.
@@ -208,21 +223,57 @@ pub fn network_resolvers() -> Vec<IpAddr> {
     })
 }
 
-/// The DNS servers that the Mac's own resolving asks, in their order, as [`choose_default`] finds them; empty if none.
-pub fn default_resolvers() -> Vec<IpAddr> {
-    services().map_or_else(Vec::new, |(primary, order)| {
-        choose_default(primary.as_ref(), &order)
+/// DNS servers and the interface of their service.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DefaultResolvers {
+    /// The servers, in their order.
+    pub resolvers: Vec<IpAddr>,
+    /// The index of their service's interface.
+    pub interface: Option<NonZeroU32>,
+}
+
+/// The DNS servers that the Mac's own resolving asks, in their order, as [`choose_default`] finds them, and the index of
+/// their service's interface, which a query to them is to be bound to (#48); none if there are none. An error if the
+/// service's interface has no index, as when it went away meanwhile.
+pub fn default_resolvers() -> Result<DefaultResolvers, String> {
+    let Some((primary, order)) = services() else {
+        return Ok(DefaultResolvers::default());
+    };
+    let Some(service) = default_service(primary.as_ref(), &order) else {
+        return Ok(DefaultResolvers::default());
+    };
+    let name = service.interface.as_deref().unwrap_or_default();
+    let interface =
+        interface_index(name).ok_or_else(|| format!("the interface {name:?} has no index"))?;
+    Ok(DefaultResolvers {
+        resolvers: service.resolvers.clone(),
+        interface: Some(interface),
     })
+}
+
+/// The index of the interface `name`, as `if_nametoindex(3)` gives it; `None` if there is none.
+pub fn interface_index(name: &str) -> Option<NonZeroU32> {
+    let name = std::ffi::CString::new(name).ok()?;
+    // SAFETY: `name` is a valid C string that outlives the call, which only reads it.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    NonZeroU32::new(index)
 }
 
 /// Where the Network Extension framework keeps its configurations, those that profiles install among them. A keyed
 /// archive that anyone may read.
 const EXTENSION_PREFERENCES: &str = "/Library/Preferences/com.apple.networkextension.plist";
 
-/// The classes of DNS settings over HTTPS and over TLS, as their archives name them.
-const ENCRYPTED_DNS_CLASSES: [&[u8]; 2] = [b"NEDNSOverHTTPSSettings", b"NEDNSOverTLSSettings"];
+/// The classes of DNS settings over HTTPS and over TLS, as their archives name them, and that of a DNS proxy's
+/// configuration (`NEDNSProxyProviderProtocol`): a proxy takes every query of the Mac and may send it encrypted, so
+/// it counts as encrypted DNS (#48).
+const ENCRYPTED_DNS_CLASSES: [&[u8]; 3] = [
+    b"NEDNSOverHTTPSSettings",
+    b"NEDNSOverTLSSettings",
+    b"NEDNSProxyProviderProtocol",
+];
 
-/// Whether a configuration of the Mac's has its DNS asked over HTTPS or TLS, as a profile or an app sets it up (#46).
+/// Whether a configuration of the Mac's has its DNS asked over HTTPS or TLS, as a profile or an app sets it up (#46),
+/// or through a DNS proxy (#48).
 /// Such a configuration counts whether or not it is turned on. Without the framework's preferences there is none; an
 /// error if they can't be read.
 pub fn encrypted_dns() -> Result<bool, String> {
@@ -338,6 +389,15 @@ mod tests {
         )));
     }
 
+    /// #48: a DNS proxy takes every query of the Mac, and may send them encrypted: it counts as encrypted DNS, so that
+    /// names under `ts.net` aren't asked past it in the clear.
+    #[test]
+    fn a_dns_proxy_counts_as_encrypted_dns() {
+        assert!(names_encrypted_dns(include_bytes!(
+            "../testdata/encrypted-dns-proxy.plist"
+        )));
+    }
+
     /// Reads this Mac's preferences as they are, without telling what they hold.
     #[test]
     fn the_extension_preferences_can_be_read() {
@@ -418,6 +478,12 @@ mod tests {
         assert_eq!(choose_default(None, &order), wifi.resolvers);
         assert_eq!(choose_default(Some(&wifi), &order), wifi.resolvers);
         assert!(choose_default(Some(&silent), &order).is_empty());
+        // A query to them is bound to their service's interface (#48).
+        let interface =
+            |primary| default_service(primary, &order).and_then(|s| s.interface.as_deref());
+        assert_eq!(interface(Some(&other)), Some("utun7"));
+        assert_eq!(interface(Some(&ours)), Some("en0"));
+        assert_eq!(interface(None), Some("en0"));
         // The captive portal check still asks the network itself.
         assert_eq!(choose(Some(&other), &order), wifi.resolvers);
     }
@@ -432,8 +498,23 @@ mod tests {
     /// Reads this Mac's own settings: it may have no network, but what it finds are addresses.
     #[test]
     fn the_networks_resolvers_are_read_without_failing() {
-        for server in network_resolvers().into_iter().chain(default_resolvers()) {
+        let default = default_resolvers().unwrap();
+        for server in network_resolvers()
+            .into_iter()
+            .chain(default.resolvers.clone())
+        {
             assert!(!server.is_unspecified(), "{server}");
         }
+        assert!(
+            default.resolvers.is_empty() || default.interface.is_some(),
+            "{default:?}"
+        );
+    }
+
+    #[test]
+    fn interfaces_have_their_index() {
+        assert_eq!(interface_index("lo0"), NonZeroU32::new(1));
+        assert_eq!(interface_index("nothing-here9"), None);
+        assert_eq!(interface_index("a\0b"), None);
     }
 }

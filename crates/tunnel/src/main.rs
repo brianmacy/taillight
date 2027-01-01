@@ -99,8 +99,18 @@ impl Os for MacOs {
         with_port(network_dns::network_resolvers())
     }
 
-    fn default_resolvers(&self) -> Vec<std::net::SocketAddr> {
-        with_port(network_dns::default_resolvers())
+    fn default_resolvers(&self) -> taillight_engine::DefaultResolvers {
+        match network_dns::default_resolvers() {
+            Ok(default) => taillight_engine::DefaultResolvers {
+                at: with_port(default.resolvers),
+                interface: default.interface,
+            },
+            // None: names under ts.net are then left to control's routes, rather than asked unbound.
+            Err(e) => {
+                tracing::error!("the Mac's default DNS servers can't be asked: {e}");
+                taillight_engine::DefaultResolvers::default()
+            }
+        }
     }
 
     fn encrypted_dns(&self) -> bool {

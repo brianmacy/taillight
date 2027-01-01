@@ -393,8 +393,12 @@ hysteresis from fixed series of pings (a brief better score never moves it; 30 a
   default routes, and the Mac's default resolvers are others than MagicDNS's own: names under it that MagicDNS doesn't
   know go to those, read again when the network or its DNS servers change. The default resolvers are the primary service's,
   also another VPN's, as the Mac itself would ask them, never this tunnel's: while it is primary, the network's (#46). Another
-  VPN that is primary without resolvers, or no resolvers at all, leaves `ts.net` out. Where a configuration of the Mac's
-  (a profile's or an app's) asks over HTTPS or TLS, those names would leave in the clear instead (#46). There, unlike Go,
+  VPN that is primary without resolvers, or no resolvers at all, leaves `ts.net` out. A query to them is sent from a
+  socket bound to their service's interface (`IP_BOUND_IF`), as Go binds its forwarder's to the default route's
+  (`netns_darwin.go`): beside another VPN it goes into that VPN or nowhere, not out on the network beneath it, whichever
+  way the extension's own routes go (#48); an interface without an index leaves `ts.net` out. Where a configuration of
+  the Mac's (a profile's or an app's) asks over HTTPS or TLS, or sends the Mac's queries to a DNS proxy, those names would
+  leave in the clear instead (#46, #48). There, unlike Go,
   `ts.net` isn't a match domain: the exact names MagicDNS knows under it outside the tailnet's domains and routes, such as
   shared devices' (none for a peer that Tailnet Lock lets reach only the PeerAPI), are, answered by MagicDNS alone and
   following the netmap, and every other name under `ts.net`, such as a Funnel's, goes to that encrypted resolver as macOS
@@ -402,8 +406,8 @@ hysteresis from fixed series of pings (a brief better score never moves it; 30 a
   only for the encrypted case. macOS documents no limit on match domains; at most 64 such names are given
   (`MOST_TS_NET_NAMES`), the first by name, and more are logged. The tailnet's own domains and routes never count against
   it. A match domain also takes the names under it (resolver(5): the longest match by labels), which MagicDNS answers as
-  unknown. Such configurations aren't in SystemConfiguration's store; they are found by their classes' names in
-  `/Library/Preferences/com.apple.networkextension.plist`, turned on or not, as the archive's encoding of that isn't
+  unknown. Such configurations aren't in SystemConfiguration's store; they are found by their classes' names (`NEDNSOverHTTPSSettings`,
+  `NEDNSOverTLSSettings`, `NEDNSProxyProviderProtocol`) in `/Library/Preferences/com.apple.networkextension.plist`, turned on or not, as the archive's encoding of that isn't
   known without one installed, and if that file can't be read it counts as encrypted. All of this is for a tailnet whose
   control sends no `ts.net` route of its own: control may stop sending that route to nodes of capability version 154, so
   only from then on. All names (`""`) only when the tailnet sets global resolvers

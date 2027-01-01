@@ -9,8 +9,11 @@ What changed for users, newest first. Earlier versions are described in their re
 - Windows to sign in with no portal found count against the 30 minutes of any hour too, so `block` is off at most that
   long; before, a change of network could add another 10 minutes of every 30 (#48).
 - A file sent with a name that holds a character that isn't drawn but changes how the name reads, such as a right-to-left
-  override (U+202E) that makes an app's name look like a PDF's, is refused. Names in right-to-left scripts, and emoji made with
-  joiners, still arrive (#48).
+  override (U+202E) that makes an app's name look like a PDF's, is refused. Names in right-to-left scripts, and emoji
+  made with joiners, still arrive (#48).
+- Names under `ts.net` that MagicDNS doesn't know are asked of the Mac's DNS servers only on their own network
+  interface, as Tailscale's own client does: beside another VPN they go into it or nowhere. A DNS proxy, as an app may
+  set one up, counts as encrypted DNS, so those names are no longer asked past it in the clear (#48).
 
 ## 0.1.12
 

@@ -19,6 +19,7 @@ ipnet.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+socket2.workspace = true
 tailscale.workspace = true
 taillight-core.workspace = true
 taillight-exitnodes.workspace = true

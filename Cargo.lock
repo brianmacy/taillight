@@ -2592,6 +2592,7 @@ dependencies = [
  "serde",
  "serde_json",
  "simple-dns",
+ "socket2",
  "taillight-core 0.1.12",
  "taillight-exitnodes",
  "taillight-mac-sys",

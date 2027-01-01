@@ -10,6 +10,7 @@ use std::{
     collections::HashMap,
     hash::{BuildHasher, RandomState},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::NonZeroU32,
     ops::RangeInclusive,
     sync::{
         Arc, Mutex,
@@ -28,7 +29,7 @@ use taillight_core::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpStream, UdpSocket},
+    net::UdpSocket,
     sync::{Semaphore, oneshot},
 };
 
@@ -79,6 +80,28 @@ pub struct View {
     /// The addresses of peers that Tailnet Lock lets reach only the PeerAPI: no resolver there is asked, as none of
     /// them is an exit node.
     pub peerapi_only: Vec<IpAddr>,
+    /// The Mac's default resolvers, as [`crate::Os::default_resolvers`] gave them, and their service's interface: they
+    /// are asked from a socket bound to it (#48).
+    pub bound: Option<Bound>,
+}
+
+impl View {
+    /// The interface `resolver` is asked on, if it is one of [`Self::bound`]'s.
+    fn interface_of(&self, resolver: SocketAddr) -> Option<NonZeroU32> {
+        self.bound
+            .as_ref()
+            .filter(|bound| bound.resolvers.contains(&resolver))
+            .map(|bound| bound.interface)
+    }
+}
+
+/// Resolvers asked only on one interface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bound {
+    /// The interface's index.
+    pub interface: NonZeroU32,
+    /// The resolvers.
+    pub resolvers: Vec<SocketAddr>,
 }
 
 /// The resolvers of `route` that aren't on a peer in `peerapi_only`; a DoH resolver keeps only its other bootstrap
@@ -470,7 +493,7 @@ impl Dns {
             self.ask_through_tunnel(view, resolver, query, send, wait)
                 .await
         } else {
-            ask_directly(resolver, query, wait).await
+            ask_directly(resolver, view.interface_of(resolver), query, wait).await
         }
     }
 
@@ -508,9 +531,14 @@ impl Dns {
             drop(flow);
             reply
         } else {
-            let stream = TcpStream::connect(resolver)
+            let text = |e: std::io::Error| e.to_string();
+            let socket =
+                direct_socket(resolver, view.interface_of(resolver), socket2::Type::STREAM)
+                    .map_err(text)?;
+            let stream = tokio::net::TcpSocket::from_std_stream(socket.into())
+                .connect(resolver)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(text)?;
             exchange_over_tcp(stream, query).await
         }
     }
@@ -651,9 +679,29 @@ async fn exchange_over_tcp(
     Ok(reply)
 }
 
-/// Asks a resolver from an ordinary socket, which macOS keeps out of the tunnel.
+/// An ordinary socket for `resolver`, which macOS keeps out of the tunnel, bound to `interface` if there is one, as Go
+/// binds its forwarder's to the default route's interface (`netns_darwin.go`): a query for another VPN's resolver then
+/// goes into that VPN, or nowhere, never out on the network beneath it (#48).
+fn direct_socket(
+    resolver: SocketAddr,
+    interface: Option<NonZeroU32>,
+    kind: socket2::Type,
+) -> std::io::Result<socket2::Socket> {
+    let socket = socket2::Socket::new(socket2::Domain::for_address(resolver), kind, None)?;
+    if interface.is_some() {
+        match resolver {
+            SocketAddr::V4(_) => socket.bind_device_by_index_v4(interface)?,
+            SocketAddr::V6(_) => socket.bind_device_by_index_v6(interface)?,
+        }
+    }
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+/// Asks a resolver from an ordinary socket, bound to `interface` if there is one ([`direct_socket`]).
 async fn ask_directly(
     resolver: SocketAddr,
+    interface: Option<NonZeroU32>,
     query: &[u8],
     wait: Duration,
 ) -> Result<Vec<u8>, String> {
@@ -662,7 +710,9 @@ async fn ask_directly(
         SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
     };
     let text = |e: std::io::Error| e.to_string();
-    let socket = UdpSocket::bind(local).await.map_err(text)?;
+    let socket = direct_socket(resolver, interface, socket2::Type::DGRAM).map_err(text)?;
+    socket.bind(&local.into()).map_err(text)?;
+    let socket = UdpSocket::from_std(socket.into()).map_err(text)?;
     socket.connect(resolver).await.map_err(text)?;
     socket.send(query).await.map_err(text)?;
     let mut buffer = vec![0; MAX_MESSAGE];
@@ -1530,6 +1580,39 @@ mod tests {
         );
         assert_eq!(Packet::parse(&found).unwrap().answers.len(), 2);
         assert_eq!(Packet::parse(&missing).unwrap().rcode(), RCODE::NameError);
+    }
+
+    /// #48 item 1: the Mac's default resolvers are asked from a socket bound to their service's interface, as Go binds
+    /// its forwarder's to the default route's: over UDP and TCP they answer on it, here the loopback interface, which
+    /// is always interface 1 on macOS; on an interface that isn't there, the query goes nowhere rather than out
+    /// whichever way the routes would send it.
+    #[tokio::test]
+    async fn the_default_resolvers_are_asked_on_their_interface() {
+        let (at, sent) = network_resolver().await;
+        let ask = |interface: u32, over_tcp: bool| {
+            let sent = sent.clone();
+            async move {
+                let mut view = view(magic().with_ts_net_route(&[at]), Routes::default());
+                view.bound = Some(Bound {
+                    interface: NonZeroU32::new(interface).unwrap(),
+                    resolvers: vec![at],
+                });
+                let dns = Dns::default();
+                dns.set_view(view);
+                let before = lock(&sent).len();
+                let reply = dns
+                    .answer(&no_tunnel, &query("found.ts.net"), over_tcp)
+                    .await
+                    .unwrap();
+                (
+                    Packet::parse(&reply).unwrap().answers.len(),
+                    lock(&sent).len() - before,
+                )
+            }
+        };
+        assert_eq!(ask(1, false).await, (2, 1), "on the loopback interface");
+        assert_eq!(ask(0xfff0, false).await, (0, 0), "no such interface");
+        assert_eq!(ask(0xfff0, true).await, (0, 0), "nor over TCP");
     }
 
     /// #46: with only a shared device's name under `ts.net` given to macOS, as where the Mac's resolving is

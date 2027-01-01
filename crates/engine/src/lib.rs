@@ -129,6 +129,15 @@ const QUIET_AFTER: Duration = Duration::from_secs(30);
 /// network may still be coming back.
 const SETTLE: Duration = Duration::from_secs(15);
 
+/// DNS servers, with their port, and the index of their service's interface, if it is known.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DefaultResolvers {
+    /// The servers, in their order.
+    pub at: Vec<SocketAddr>,
+    /// Their interface: queries to them are bound to it.
+    pub interface: Option<std::num::NonZeroU32>,
+}
+
 /// What the engine needs from macOS.
 pub trait Os: Send + Sync + 'static {
     /// Applies the tunnel's network settings; may block until macOS has.
@@ -156,10 +165,11 @@ pub trait Os: Send + Sync + 'static {
         Vec::new()
     }
     /// The DNS servers that the Mac's own resolving asks, with their port: those of another VPN that has the Mac's
-    /// default, never this tunnel's (#46). For names under `ts.net` that MagicDNS doesn't know (#43). Empty if they
-    /// can't be told, and then `ts.net` is left to control's routes.
-    fn default_resolvers(&self) -> Vec<SocketAddr> {
-        Vec::new()
+    /// default, never this tunnel's (#46), and their service's interface, which queries to them are bound to (#48). For
+    /// names under `ts.net` that MagicDNS doesn't know (#43). None if they can't be told, and then `ts.net` is left to
+    /// control's routes.
+    fn default_resolvers(&self) -> DefaultResolvers {
+        DefaultResolvers::default()
     }
     /// Whether the Mac's own resolving is encrypted, over HTTPS or TLS, as a profile or app sets it up: then names under
     /// `ts.net` that MagicDNS doesn't know are answered as unknown, not asked of [`Os::default_resolvers`] in the clear
@@ -2418,11 +2428,21 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
     let version = lock(&shared.app_info).version.clone();
     let me = this_mac(peer(&me), version.as_deref());
     let mut records = magic_dns_records(shared, &tailnet_dns, &me.device, &peers);
+    let mut bound = None;
     let tailnet_dns = plan::tailnet_dns_in_use(
         tailnet_dns,
         &settings,
         &choice,
-        || (!shared.os.encrypted_dns()).then(|| shared.os.default_resolvers()),
+        || {
+            (!shared.os.encrypted_dns()).then(|| {
+                let default = shared.os.default_resolvers();
+                bound = default.interface.map(|interface| dns::Bound {
+                    interface,
+                    resolvers: default.at.clone(),
+                });
+                default.at
+            })
+        },
         records.names(),
     );
     records.set_domains(&tailnet_dns.magic_domains());
@@ -2463,6 +2483,7 @@ async fn refresh(shared: &Shared) -> Result<(), String> {
         routes,
         addresses: Some(addresses),
         peerapi_only: lock(&shared.peerapi_only).clone(),
+        bound,
     });
     let mut ids: Vec<i64> = std::iter::once(me.device.user_id)
         .chain(peers.iter().map(|p| p.device.user_id))

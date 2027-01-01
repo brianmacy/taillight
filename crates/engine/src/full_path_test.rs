@@ -1933,8 +1933,12 @@ impl Os for DnsMac {
         Some("test-mac".into())
     }
 
-    fn default_resolvers(&self) -> Vec<SocketAddr> {
-        lock(&self.default_resolvers).clone()
+    fn default_resolvers(&self) -> DefaultResolvers {
+        DefaultResolvers {
+            at: lock(&self.default_resolvers).clone(),
+            // The loopback interface, where the test's resolver is: queries to it are bound there (#48).
+            interface: std::num::NonZeroU32::new(1),
+        }
     }
 
     fn encrypted_dns(&self) -> bool {
