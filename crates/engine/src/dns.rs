@@ -681,14 +681,15 @@ async fn exchange_over_tcp(
 
 /// An ordinary socket for `resolver`, which macOS keeps out of the tunnel, bound to `interface` if there is one, as Go
 /// binds its forwarder's to the default route's interface (`netns_darwin.go`): a query for another VPN's resolver then
-/// goes into that VPN, or nowhere, never out on the network beneath it (#48).
+/// goes into that VPN, or nowhere, never out on the network beneath it (#48). A resolver on loopback, a local stub such
+/// as 127.0.0.1, is asked unbound: on another interface it can't be reached.
 fn direct_socket(
     resolver: SocketAddr,
     interface: Option<NonZeroU32>,
     kind: socket2::Type,
 ) -> std::io::Result<socket2::Socket> {
     let socket = socket2::Socket::new(socket2::Domain::for_address(resolver), kind, None)?;
-    if interface.is_some() {
+    if interface.is_some() && !resolver.ip().is_loopback() {
         match resolver {
             SocketAddr::V4(_) => socket.bind_device_by_index_v4(interface)?,
             SocketAddr::V6(_) => socket.bind_device_by_index_v6(interface)?,
@@ -1583,36 +1584,58 @@ mod tests {
     }
 
     /// #48 item 1: the Mac's default resolvers are asked from a socket bound to their service's interface, as Go binds
-    /// its forwarder's to the default route's: over UDP and TCP they answer on it, here the loopback interface, which
-    /// is always interface 1 on macOS; on an interface that isn't there, the query goes nowhere rather than out
-    /// whichever way the routes would send it.
-    #[tokio::test]
-    async fn the_default_resolvers_are_asked_on_their_interface() {
-        let (at, sent) = network_resolver().await;
-        let ask = |interface: u32, over_tcp: bool| {
-            let sent = sent.clone();
-            async move {
-                let mut view = view(magic().with_ts_net_route(&[at]), Routes::default());
-                view.bound = Some(Bound {
-                    interface: NonZeroU32::new(interface).unwrap(),
-                    resolvers: vec![at],
-                });
-                let dns = Dns::default();
-                dns.set_view(view);
-                let before = lock(&sent).len();
-                let reply = dns
-                    .answer(&no_tunnel, &query("found.ts.net"), over_tcp)
-                    .await
-                    .unwrap();
-                (
-                    Packet::parse(&reply).unwrap().answers.len(),
-                    lock(&sent).len() - before,
-                )
+    /// its forwarder's to the default route's: for one that isn't on loopback, a socket for an interface that isn't
+    /// there can't be made, so the query goes nowhere rather than out whichever way the routes would send it. On
+    /// loopback, the interface is left alone ([`a_default_resolver_on_loopback_is_asked_without_the_bind`]).
+    #[test]
+    fn the_default_resolvers_are_asked_on_their_interface() {
+        let missing = NonZeroU32::new(0xfff0);
+        for resolver in ["192.0.2.1:53", "[2001:db8::1]:53"] {
+            for kind in [socket2::Type::DGRAM, socket2::Type::STREAM] {
+                let made = |interface| direct_socket(addr(resolver), interface, kind).is_ok();
+                assert!(made(NonZeroU32::new(1)), "{resolver} {kind:?} on loopback");
+                assert!(!made(missing), "{resolver} {kind:?} on no such interface");
+                assert!(made(None), "{resolver} {kind:?} unbound");
             }
-        };
-        assert_eq!(ask(1, false).await, (2, 1), "on the loopback interface");
-        assert_eq!(ask(0xfff0, false).await, (0, 0), "no such interface");
-        assert_eq!(ask(0xfff0, true).await, (0, 0), "nor over TCP");
+        }
+        for resolver in ["127.0.0.1:53", "[::1]:53"] {
+            assert!(
+                direct_socket(addr(resolver), missing, socket2::Type::STREAM).is_ok(),
+                "{resolver} isn't bound"
+            );
+        }
+    }
+
+    /// An interface of this Mac other than loopback: the first index a socket can be bound to.
+    fn an_interface_other_than_loopback() -> NonZeroU32 {
+        (2..=256)
+            .filter_map(NonZeroU32::new)
+            .find(|&index| {
+                direct_socket(addr("192.0.2.1:53"), Some(index), socket2::Type::DGRAM).is_ok()
+            })
+            .expect("an interface other than loopback")
+    }
+
+    /// #48, the review of 1a8a882: a default resolver on loopback, a local stub such as 127.0.0.1, is asked without the
+    /// bind to its service's interface. Bound to another interface, as `en0`, a connection to 127.0.0.1 can't be made
+    /// ("Can't assign requested address"), so the answer cut off over UDP couldn't be had whole over TCP.
+    #[tokio::test]
+    async fn a_default_resolver_on_loopback_is_asked_without_the_bind() {
+        let (resolver, over_udp) = resolver(1, true, true).await;
+        let mut view = view(corp(resolver), Routes::default());
+        view.bound = Some(Bound {
+            interface: an_interface_other_than_loopback(),
+            resolvers: vec![resolver],
+        });
+        let dns = Dns::default();
+        dns.set_view(view);
+        let reply = dns
+            .answer(&no_tunnel, &query("big.corp.example"), true)
+            .await
+            .unwrap();
+        assert!(!cut_off(&reply), "asked over TCP");
+        assert_eq!(Packet::parse(&reply).unwrap().answers.len(), 1);
+        assert_eq!(over_udp.load(Ordering::Relaxed), 0, "not over UDP");
     }
 
     /// #46: with only a shared device's name under `ts.net` given to macOS, as where the Mac's resolving is
