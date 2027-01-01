@@ -2,7 +2,7 @@
 
 What changed for users, newest first. Earlier versions are described in their release commits.
 
-## Unreleased
+## 0.1.13
 
 - At the end of a window to sign in to a portal, also one ended by a change of network, `block` comes back at once,
   also when the tunnel can't refresh its routes then; before, traffic went on directly until a refresh succeeded (#48).
@@ -18,6 +18,10 @@ What changed for users, newest first. Earlier versions are described in their re
 - `auto` no longer takes a device shared in from another tailnet, unless Tailscale marks it as a suggested exit node:
   all traffic would go through somebody else's device you never chose. Named, it is still used, and with only such a
   device the menu says why none is used (#48).
+- The fork's 0.8.0+brianmacy.42. A device of your tailnet can no longer stop receiving files and DNS over TCP with a
+  long transfer, nor have this Mac send empty packets in a loop (fork #80, #81), and ICMP errors are taken only from the
+  device that the traffic went to (fork #82). When the part of the tunnel that moves packets fails, the tunnel now always
+  ends, so that it is started again; now and then it went on without traffic (fork #87).
 
 ## 0.1.12
 
